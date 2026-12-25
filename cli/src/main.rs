@@ -91,14 +91,15 @@ fn start() -> Result<(), String> {
     }
 
     let began = Instant::now();
-    let picture = Edit::new(&session.linear).render(&look);
+    let fits = export::fits(&session.linear);
+    let picture = Edit::new(session.linear).develop(&look);
     let save = |extension: &str, bytes: Vec<u8>| {
         let path = name.with_extension(extension);
         std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     };
     save("jpg", export::jpeg(&picture)?)?;
     save("tif", export::tiff(&picture))?;
-    save("fits", export::fits(&session.linear))?;
+    save("fits", fits)?;
     eprintln!("Edited in {:.1} s: {}.jpg, .tif, .fits", began.elapsed().as_secs_f32(), name.display());
     Ok(())
 }

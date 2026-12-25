@@ -1,0 +1,217 @@
+// Runs the WebAssembly core. The same worker file serves two jobs: measuring and stacking
+// photos (several workers), and editing the finished stack (one worker).
+import init, { Darkroom, Engine, Inbox, Master, Raw, covered_area, memory_bytes, plan } from "./pkg/astro_wasm.js";
+import type { InitOutput, Span } from "./pkg/astro_wasm.js";
+import type { Reply, Request } from "./rpc";
+
+let wasm: InitOutput;
+let engine: Engine;
+let planText = "";
+let room: Darkroom | undefined;
+
+/** Bytes inside WebAssembly memory. Valid until the next call into the module. */
+function view(s: Span): Uint8Array<ArrayBuffer> {
+  const v = new Uint8Array(wasm.memory.buffer as ArrayBuffer, s.start, s.bytes);
+  s.free();
+  return v;
+}
+
+const CHUNK = 4 * 1024 * 1024;
+let chunk = new ArrayBuffer(CHUNK);
+
+/** Reads and decodes a photo. One small buffer serves all files, because hundreds of file-size
+ *  buffers would fill the phone memory before the browser frees them. */
+async function read(file: Blob): Promise<Raw> {
+  const inbox = new Inbox(file.size);
+  const reader = file.stream().getReader({ mode: "byob" });
+  let mine = chunk;
+  chunk = new ArrayBuffer(0);
+  if (!mine.byteLength) mine = new ArrayBuffer(CHUNK);
+  try {
+    for (let at = 0; ; ) {
+      const { done, value } = await reader.read(new Uint8Array(mine));
+      if (value) mine = value.buffer;
+      if (done || !value) {
+        if (at !== file.size) throw new Error("The file is incomplete.");
+        break;
+      }
+      view(inbox.span()).set(value, at);
+      at += value.length;
+    }
+  } catch (e) {
+    inbox.free();
+    throw e;
+  } finally {
+    chunk = mine;
+  }
+  return new Raw(inbox);
+}
+
+async function open(dir: string, name: string, create = false): Promise<FileSystemSyncAccessHandle> {
+  const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir, { create });
+  return (await folder.getFileHandle(name, { create })).createSyncAccessHandle();
+}
+
+/** Writes parts one after another. Each part is requested only when it is needed. */
+async function save(dir: string, name: string, count: number, part: (i: number) => Uint8Array<ArrayBuffer>) {
+  const file = await open(dir, name, true);
+  try {
+    file.truncate(0);
+    let at = 0;
+    for (let i = 0; i < count; i++) {
+      const bytes = part(i);
+      // In steps, because the browser copies each block before it writes.
+      for (let from = 0; from < bytes.length; from += 2 * CHUNK) {
+        const block = bytes.subarray(from, from + 2 * CHUNK);
+        if (file.write(block, { at: at + from }) !== block.length) throw new Error("The phone storage is full.");
+      }
+      at += bytes.length;
+    }
+    file.flush();
+  } finally {
+    file.close();
+  }
+}
+
+/** Fills the parts from a file written by `save`. */
+async function restore(dir: string, name: string, count: number, part: (i: number) => Uint8Array<ArrayBuffer>) {
+  const file = await open(dir, name);
+  try {
+    let at = 0;
+    for (let i = 0; i < count; i++) {
+      const bytes = part(i);
+      if (file.read(bytes, { at }) !== bytes.length) throw new Error("A saved file is incomplete.");
+      at += bytes.length;
+    }
+  } finally {
+    file.close();
+  }
+}
+
+export type Finished = { master: string; preview: string; width: number; height: number };
+
+const api = {
+  // ------------------------------------------------------------------ measuring
+  async measure(file: Blob): Promise<string> {
+    return engine.measure(await read(file));
+  },
+  takeStats() {
+    const out = { width: engine.stats_width(), frames: engine.stats_frames(), sum: view(engine.stats_sum()).slice().buffer };
+    engine.clear_stats();
+    return out;
+  },
+  mergeStats(width: number, frames: number, sum: ArrayBuffer) {
+    engine.merge_stats(width, frames, new Float32Array(sum));
+  },
+  plan: (analyses: string): string => plan(analyses),
+  findDefects: (text: string): Uint8Array => engine.find_defects(text),
+
+  // ------------------------------------------------------------------- stacking
+  begin(text: string, defects: Uint8Array, pieces: number[], total: number) {
+    planText = text;
+    engine.begin(text, defects, new Uint32Array(pieces), total);
+  },
+  /** Reads a photo, stacks it into this worker's pieces, and returns its pixels for the other workers. */
+  async stack(i: number, file: Blob, prune: boolean, spare: ArrayBuffer | null, compareDir: string | null) {
+    const raw = await read(file);
+    if (compareDir) {
+      const look = JSON.stringify({ background: 0, noise: 0, stars: 1 });
+      const jpeg = Master.single(raw, planText, i).edit().jpeg(look) as Uint8Array<ArrayBuffer>;
+      await save(compareDir, "before.jpg", 1, () => jpeg);
+    }
+    engine.load(i, raw);
+    engine.visit(i, prune);
+    const pixels = view(engine.frame());
+    const out = spare?.byteLength === pixels.length ? spare : new ArrayBuffer(pixels.length);
+    new Uint8Array(out).set(pixels);
+    engine.drop_frame();
+    return out;
+  },
+  /** Stacks a photo that another worker has read. */
+  visit(i: number, prune: boolean, pixels: ArrayBuffer): ArrayBuffer {
+    view(engine.frame()).set(new Uint8Array(pixels));
+    engine.visit(i, prune);
+    engine.drop_frame();
+    return pixels;
+  },
+  async saveCells(dir: string, slot: string, pieces: number[]) {
+    for (const p of pieces) await save(dir, `cells-${slot}-${p}`, 1, () => view(engine.cells(p)));
+  },
+  async loadCells(dir: string, slot: string, pieces: number[]) {
+    for (const p of pieces) await restore(dir, `cells-${slot}-${p}`, 1, () => view(engine.cells(p)));
+  },
+
+  // ------------------------------------------------------------------ finishing
+  cover: (piece: number): Float32Array => engine.cover(piece),
+  coveredArea: (cover: Float32Array, width: number): string => covered_area(cover, width),
+  /** Saves a finished piece. Returns its start position in the full plane. */
+  async savePart(dir: string, piece: number, area: string): Promise<number> {
+    const part = engine.planes(piece, area);
+    await save(dir, `part-${piece}`, 6, (i) => view(part.plane(i)));
+    const start = part.start;
+    part.free();
+    return start;
+  },
+  /** Joins the pieces, then saves the linear stack and a small copy for the sliders. */
+  async finish(dir: string, text: string, area: string, parts: { piece: number; start: number }[], side: number): Promise<Finished> {
+    const master = new Master(text, area);
+    for (const { piece, start } of parts) {
+      const file = await open(dir, `part-${piece}`);
+      const bytes = file.getSize() / 6;
+      for (let i = 0; i < 6 && bytes > 0; i++) {
+        file.read(view(master.plane(i)).subarray(start * 4, start * 4 + bytes), { at: i * bytes });
+      }
+      file.close();
+    }
+    master.complete();
+    const header = master.header();
+    await save(dir, "master.bin", 6, (i) => view(master.plane(i)));
+    const full = master.edit();
+    const small = full.reduced(Math.max(1, Math.round(Math.max(full.width(), full.height()) / side)));
+    const out = { master: header, preview: small.header(), width: full.width(), height: full.height() };
+    full.free();
+    await save(dir, "preview.bin", 6, (i) => view(small.plane(i)));
+    small.free();
+    return out;
+  },
+
+  // -------------------------------------------------------------------- editing
+  async openPreview(dir: string, header: string) {
+    room = Darkroom.from_header(header);
+    await restore(dir, "preview.bin", 6, (i) => view(room!.plane(i)));
+    return { width: room.width(), height: room.height() };
+  },
+  render: (look: string): ArrayBuffer => room!.render(look).buffer as ArrayBuffer,
+  /** Full-size file. Needs a fresh worker, because the memory of a worker never shrinks. */
+  async develop(dir: string, header: string, kind: "jpeg" | "tiff" | "fits", look: string): Promise<ArrayBuffer> {
+    const master = Master.from_header(header);
+    await restore(dir, "master.bin", 6, (i) => view(master.plane(i)));
+    const bytes = kind === "fits" ? master.fits() : master.edit()[kind](look);
+    return bytes.buffer as ArrayBuffer;
+  },
+  memory: (): number => memory_bytes(),
+};
+
+export type Api = typeof api;
+
+const ready = init().then((w) => {
+  wasm = w;
+  engine = new Engine();
+});
+
+onmessage = async ({ data }: MessageEvent<Request>) => {
+  let reply: Reply;
+  const moved: ArrayBuffer[] = [];
+  try {
+    await ready;
+    const value: unknown = await (api[data.name] as (...a: unknown[]) => unknown)(...data.args);
+    for (const v of [value, ...Object.values(value && typeof value === "object" ? value : {})]) {
+      if (v instanceof ArrayBuffer) moved.push(v);
+    }
+    reply = { id: data.id, value };
+  } catch (e) {
+    // A trap means that the core stopped in the middle of its work.
+    reply = { id: data.id, error: e instanceof Error ? e.message : String(e), crash: e instanceof WebAssembly.RuntimeError };
+  }
+  postMessage(reply, { transfer: moved });
+};

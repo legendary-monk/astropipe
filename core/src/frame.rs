@@ -17,14 +17,9 @@ pub struct Meta {
     pub white: f32,
 }
 
-/// Bayer frame. Values are linear: 0 is the black level, 1 is saturation.
-///
-/// Values can be slightly negative. Clipping them would bias the stacked sky level.
-#[derive(Debug, Clone)]
-pub struct Frame {
-    pub width: usize,
-    pub height: usize,
-    pub data: Vec<f32>,
+/// What the file says about the camera.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Source {
     /// Channel (0 red, 1 green, 2 blue) at `(y % 2) * 2 + x % 2`.
     pub pattern: [u8; 4],
     /// Camera white balance multipliers, green normalised to 1.
@@ -34,9 +29,26 @@ pub struct Frame {
     pub meta: Meta,
 }
 
+impl Default for Source {
+    fn default() -> Self {
+        Source { pattern: [0, 1, 1, 2], wb: [1.0; 3], to_srgb: None, meta: Meta::default() }
+    }
+}
+
+/// Bayer frame. Values are linear: 0 is the black level, 1 is saturation.
+///
+/// Values can be slightly negative. Clipping them would bias the stacked sky level.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<f32>,
+    pub source: Source,
+}
+
 impl Frame {
     #[inline]
     pub fn channel_at(&self, x: usize, y: usize) -> usize {
-        self.pattern[(y & 1) * 2 + (x & 1)] as usize
+        self.source.pattern[(y & 1) * 2 + (x & 1)] as usize
     }
 }

@@ -4,7 +4,7 @@ use astro_core::analyse::{Analysis, analyse};
 use astro_core::decode::decode;
 use astro_core::defects::SensorStats;
 use astro_core::frame::Frame;
-use astro_core::linear::{Linear, assemble, covered_area};
+use astro_core::linear::{Linear, covered_area};
 use astro_core::register::{Plan, plan};
 use astro_core::stack::{Pass, Sampling, Strip};
 use rayon::prelude::*;
@@ -36,7 +36,6 @@ pub fn run(
     // Measure every frame. An unreadable file counts as a frame without stars.
     let mut stats = SensorStats::default();
     let mut measured = Vec::with_capacity(count);
-    let mut first: Option<Frame> = None;
     let mut fault = None;
     for start in (0..count).step_by(batch) {
         let ids: Vec<usize> = (start..count.min(start + batch)).collect();
@@ -44,15 +43,13 @@ pub fn run(
             .par_iter()
             .map(|&i| {
                 let frame = load(i).and_then(decode)?;
-                let (analysis, residual) = analyse(&frame);
-                Ok::<_, String>((analysis, residual, Frame { data: Vec::new(), ..frame }))
+                Ok::<_, String>(analyse(&frame))
             })
             .collect();
         for r in done {
             measured.push(match r {
-                Ok((analysis, residual, header)) => {
+                Ok((analysis, residual)) => {
                     stats.add(&residual);
-                    first.get_or_insert(header);
                     analysis
                 }
                 Err(e) => {
@@ -63,10 +60,12 @@ pub fn run(
         }
         progress("Measured", measured.len());
     }
-    let first = first.ok_or_else(|| fault.unwrap_or_else(|| "No frames selected.".into()))?;
+    if let Some(fault) = fault.filter(|_| measured.iter().all(|a| a.width == 0)) {
+        return Err(fault);
+    }
 
     let plan = plan(&measured)?;
-    let defects = stats.finish(plan.drift > 20.0);
+    let defects = stats.finish(plan.moving());
     let sampling = options.sampling.unwrap_or(Sampling::for_frames(plan.accepted()));
 
     let threads = rayon::current_num_threads();
@@ -83,7 +82,9 @@ pub fn run(
                 .par_iter()
                 .map(|&i| {
                     let mut frame = load(i).and_then(decode)?;
-                    defects.correct(&mut frame, measured[i].noise);
+                    if let Ok(place) = &plan.frames[i] {
+                        defects.correct(&mut frame, place.noise);
+                    }
                     Ok(frame)
                 })
                 .collect::<Result<_, String>>()?;
@@ -99,9 +100,14 @@ pub fn run(
         }
     }
 
-    let parts: Vec<_> = strips.into_par_iter().map(Strip::finish).collect();
-    let views: Vec<_> = parts.iter().map(Vec::as_slice).collect();
-    let area = covered_area(&views, plan.width);
-    let linear = assemble(&views, plan.width, area, used.len(), &first);
+    let area = covered_area(&strips.iter().flat_map(Strip::cover).collect::<Vec<_>>(), plan.width);
+    let mut linear = Linear::new(&area, used.len(), plan.source.clone());
+    for strip in strips {
+        let (row, planes) = strip.planes(&area);
+        for (i, part) in planes.iter().enumerate() {
+            linear.plane_mut(i)[row * area.width..][..part.len()].copy_from_slice(part);
+        }
+    }
+    linear.complete();
     Ok(Session { linear, plan, sampling })
 }

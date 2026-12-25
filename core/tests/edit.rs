@@ -1,5 +1,6 @@
 use astro_core::edit::{Edit, Look, Picture};
 use astro_core::export;
+use astro_core::frame::Source;
 use astro_core::linear::Linear;
 use astro_synth::rng::Rng;
 
@@ -26,8 +27,8 @@ fn stack(gradient: f32, nebula: f32) -> Linear {
         }
     }
     let variance = [0; 3].map(|_| vec![NOISE * NOISE; W * H]);
-    let (wb, meta) = ([2.0, 1.0, 1.5], Default::default());
-    Linear { width: W, height: H, origin: [0, 0], rgb, variance, wb, to_srgb: None, frames: 100, meta }
+    let source = Source { wb: [2.0, 1.0, 1.5], ..Default::default() };
+    Linear { width: W, height: H, origin: [0, 0], rgb, variance, frames: 100, source }
 }
 
 /// Median brightness per channel of a square without stars.
@@ -45,7 +46,7 @@ fn grey(p: [f32; 3]) -> f32 {
 
 #[test]
 fn removes_the_gradient_and_keeps_the_nebula() {
-    let p = Edit::new(&stack(0.02, 0.01)).render(&Look::default());
+    let p = Edit::new(stack(0.02, 0.01)).render(&Look::default());
     let corners = [(5, 5), (605, 5), (5, 445), (605, 445)].map(|(x, y)| patch(&p, x, y));
     let nebula = patch(&p, 445, 285);
     println!("corners {corners:?} nebula {nebula:?}");
@@ -62,7 +63,7 @@ fn removes_the_gradient_and_keeps_the_nebula() {
 
 #[test]
 fn stars_have_no_dark_rings() {
-    let p = Edit::new(&stack(0.0, 0.0)).render(&Look::default());
+    let p = Edit::new(stack(0.0, 0.0)).render(&Look::default());
     let at = |x: usize, y: usize| p.rgb[(y * W + x) * 3 + 1] as f32 / 65535.0;
     let sky = patch(&p, 205, 205)[1];
     for (sx, sy) in [(220i32, 220i32), (300, 140), (420, 380)] {
@@ -79,7 +80,7 @@ fn stars_have_no_dark_rings() {
 
 #[test]
 fn sliders_do_what_they_say() {
-    let edit = Edit::new(&stack(0.02, 0.01));
+    let edit = Edit::new(stack(0.02, 0.01));
     let look = Look::default();
     let render = |l: Look| edit.render(&l);
     let sky = |p: &Picture| grey(patch(p, 205, 205));
@@ -108,7 +109,7 @@ fn sliders_do_what_they_say() {
 
 #[test]
 fn preview_matches_the_full_picture() {
-    let edit = Edit::new(&stack(0.02, 0.01));
+    let edit = Edit::new(stack(0.02, 0.01));
     let (full, small) = (edit.render(&Look::default()), edit.reduced(2).render(&Look::default()));
     assert_eq!((small.width, small.height), (W / 2, H / 2));
     for (x, y) in [(5, 5), (605, 445), (445, 285)] {
@@ -127,19 +128,17 @@ fn small_and_empty_images_do_not_crash() {
             origin: [0, 0],
             rgb: plane(),
             variance: plane(),
-            wb: [1.0; 3],
-            to_srgb: None,
             frames: 1,
-            meta: Default::default(),
+            source: Default::default(),
         };
-        assert_eq!(Edit::new(&l).render(&Look::default()).rgb.len(), w * h * 3);
+        assert_eq!(Edit::new(l.clone()).render(&Look::default()).rgb.len(), w * h * 3);
     }
 }
 
 #[test]
 fn exports_have_the_right_size() {
     let l = stack(0.0, 0.0);
-    let p = Edit::new(&l).render(&Look::default());
+    let p = Edit::new(l.clone()).render(&Look::default());
     assert_eq!(export::tiff(&p).len(), 8 + 2 + 120 + 4 + 6 + W * H * 6);
     let fits = export::fits(&l);
     assert_eq!(fits.len() % 2880, 0);

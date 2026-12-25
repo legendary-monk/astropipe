@@ -38,3 +38,11 @@ jobs:
       - run: npm ci --prefix web
       - run: scripts/build-wasm.sh
       - run: npm run build --prefix web
+      - name: End-to-end test in a browser
+        run: |
+          cargo run --release -p astro-synth --example write_frames -- /tmp/photos 70 1024 768 2500
+          echo "not a photo" > /tmp/photos/broken.dng
+          cargo run --release -p astro-pipe -- /tmp/photos -o /tmp/reference
+          cp /tmp/reference.jpg /tmp/photos/copy.jpg
+          cd web && npx playwright install --with-deps chromium
+          npm run e2e -- /tmp/photos /tmp/reference.fits

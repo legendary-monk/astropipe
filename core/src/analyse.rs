@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::frame::Frame;
+use crate::frame::{Frame, Source};
 use crate::surface::Surface;
 
 /// Background mesh cell size in pixels. Even, so every cell starts on the same Bayer phase.
@@ -12,6 +12,7 @@ const MAX_STARS: usize = 480;
 const RADIUS: usize = 4;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(from = "[f32; 5]", into = "[f32; 5]")]
 pub struct Star {
     pub x: f32,
     pub y: f32,
@@ -19,6 +20,19 @@ pub struct Star {
     pub fwhm: f32,
     /// 0 is round. 0.5 means the long axis is twice the short axis.
     pub elongation: f32,
+}
+
+// Plain numbers keep a list of 1000 frames small.
+impl From<[f32; 5]> for Star {
+    fn from([x, y, flux, fwhm, elongation]: [f32; 5]) -> Self {
+        Star { x, y, flux, fwhm, elongation }
+    }
+}
+
+impl From<Star> for [f32; 5] {
+    fn from(s: Star) -> Self {
+        [s.x, s.y, s.flux, s.fwhm, s.elongation]
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -34,6 +48,7 @@ pub struct Analysis {
     pub stars: Vec<Star>,
     pub fwhm: f32,
     pub elongation: f32,
+    pub source: Source,
 }
 
 pub fn median(v: &mut [f32]) -> f32 {
@@ -170,6 +185,7 @@ pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
     let brightest = &out.stars[..out.stars.len().min(100)];
     out.fwhm = median(&mut brightest.iter().map(|s| s.fwhm).collect::<Vec<_>>());
     out.elongation = median(&mut brightest.iter().map(|s| s.elongation).collect::<Vec<_>>());
+    out.source = frame.source.clone();
     (out, residual)
 }
 

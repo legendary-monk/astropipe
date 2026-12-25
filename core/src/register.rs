@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::analyse::{Analysis, median};
+use crate::frame::Source;
 use crate::geometry::*;
 use crate::surface::Surface;
 use crate::track::{Grid, Sighting, track};
@@ -30,6 +31,8 @@ pub struct Placement {
     pub weight: f32,
     /// Alignment error in pixels RMS.
     pub error: f32,
+    /// Noise of the unscaled frame, per channel.
+    pub noise: [f32; 3],
     /// Sky brightness over this frame, per channel.
     pub gradient: [Surface; 3],
 }
@@ -46,9 +49,16 @@ pub struct Plan {
     pub gradient: [Surface; 3],
     /// Largest sky movement at the frame centre, in pixels.
     pub drift: f32,
+    /// Camera data of the reference frame. Other files can hold different settings.
+    pub source: Source,
 }
 
 impl Plan {
+    /// The sky moved far enough to tell sensor offsets from faint stars.
+    pub fn moving(&self) -> bool {
+        self.drift > 20.0
+    }
+
     pub fn accepted(&self) -> usize {
         self.frames.iter().filter(|f| f.is_ok()).count()
     }
@@ -56,13 +66,38 @@ impl Plan {
 
 const MIN_STARS: usize = 8;
 
-/// Aligns all frames. Frames must be in shooting order.
+/// Aligns all frames. The result has the order of the input.
 pub fn plan(frames: &[Analysis]) -> Result<Plan, String> {
-    let size = most_common_size(frames).ok_or("No frames to align.")?;
+    // Tracking needs shooting order. File names do not always give it: phones restart their
+    // numbering for each series.
+    let order = shooting_order(frames);
+    let sorted: Vec<Analysis> = order.iter().map(|&i| frames[i].clone()).collect();
+    let mut plan = plan_in_order(&sorted)?;
+    plan.reference = order[plan.reference];
+    let mut placed: Vec<_> = order.into_iter().zip(plan.frames).collect();
+    placed.sort_by_key(|(i, _)| *i);
+    plan.frames = placed.into_iter().map(|(_, f)| f).collect();
+    Ok(plan)
+}
+
+/// Sorted by capture time. Frames with the same time keep their order. Unreadable files
+/// have no time and no stars, so their position has no effect.
+fn shooting_order(frames: &[Analysis]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    let time = |i: usize| frames[i].source.meta.taken_at.as_deref();
+    if frames.iter().enumerate().all(|(i, f)| f.stars.is_empty() || time(i).is_some()) {
+        order.sort_by_key(|&i| time(i));
+    }
+    order
+}
+
+fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
+    let most = most_common_kind(frames).ok_or("No frames to align.")?;
+    let size = (most.0, most.1);
     let mut reject: Vec<Option<Reject>> = frames
         .iter()
         .map(|f| match f {
-            f if (f.width, f.height) != size => Some(Reject::WrongSize),
+            f if kind(f) != most => Some(Reject::WrongSize),
             f if f.stars.len() < MIN_STARS => Some(Reject::TooFewStars),
             _ => None,
         })
@@ -158,6 +193,7 @@ pub fn plan(frames: &[Analysis]) -> Result<Plan, String> {
                     scale: scales[i],
                     weight: quality(i) / typical_quality,
                     error: error as f32,
+                    noise: frames[i].noise,
                     gradient: frames[i].gradient,
                 })
             }
@@ -171,6 +207,7 @@ pub fn plan(frames: &[Analysis]) -> Result<Plan, String> {
         gradient: common_gradient(&placed, &camera, size),
         frames: placed,
         drift: drift as f32,
+        source: frames[reference].source.clone(),
     })
 }
 
@@ -201,10 +238,17 @@ fn common_gradient(frames: &[Result<Placement, Reject>], camera: &Camera, size: 
     tiles.map(|t| Surface::fit_tiles(&t, 0.0).without_mean())
 }
 
-fn most_common_size(frames: &[Analysis]) -> Option<(usize, usize)> {
-    let mut count: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    frames.iter().for_each(|f| *count.entry((f.width, f.height)).or_default() += 1);
-    count.into_iter().max_by_key(|&(size, n)| (n, size)).map(|(size, _)| size)
+/// Frames can only be combined when size and colour layout are equal.
+type Kind = (usize, usize, [u8; 4]);
+
+fn kind(f: &Analysis) -> Kind {
+    (f.width, f.height, f.source.pattern)
+}
+
+fn most_common_kind(frames: &[Analysis]) -> Option<Kind> {
+    let mut count: BTreeMap<Kind, usize> = BTreeMap::new();
+    frames.iter().filter(|f| f.width > 0).for_each(|f| *count.entry(kind(f)).or_default() += 1);
+    count.into_iter().max_by_key(|&(kind, n)| (n, kind)).map(|(kind, _)| kind)
 }
 
 /// A sharp, star-rich frame near the middle of the session. The middle gives the largest

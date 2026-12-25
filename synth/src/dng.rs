@@ -10,6 +10,8 @@ pub struct Dng<'a> {
     pub white: u16,
     pub exposure_s: f32,
     pub iso: u16,
+    /// Seconds after 2026-01-01 00:00.
+    pub taken_s: u32,
 }
 
 /// XYZ to camera colour, times 10000. The filters overlap, as on a real sensor.
@@ -17,7 +19,7 @@ const SENSOR: [i32; 9] = [23985, -8545, -3905, -4458, 13267, 891, -2006, 3160, 8
 
 enum Val {
     Byte(Vec<u8>),
-    Ascii(&'static str),
+    Ascii(String),
     Short(Vec<u16>),
     Long(Vec<u32>),
     Rational(Vec<(u32, u32)>),
@@ -77,12 +79,14 @@ pub fn encode(d: &Dng) -> Vec<u8> {
     let pixels_at = out.len() as u32;
     out.extend(d.data.iter().flat_map(|v| v.to_le_bytes()));
 
+    let t = d.taken_s;
+    let taken_at = format!("2026:01:{:02} {:02}:{:02}:{:02}", 1 + t / 86400, t / 3600 % 24, t / 60 % 60, t % 60);
     let exif = write_ifd(
         &mut out,
         vec![
             (33434, Val::Rational(vec![((d.exposure_s * 1000.0) as u32, 1000)])),
             (34855, Val::Short(vec![d.iso])),
-            (36867, Val::Ascii("2026:01:01 22:00:00")),
+            (36867, Val::Ascii(taken_at)),
             (37386, Val::Rational(vec![(4710, 1000)])),
         ],
     );
@@ -95,8 +99,8 @@ pub fn encode(d: &Dng) -> Vec<u8> {
             (258, Val::Short(vec![16])),
             (259, Val::Short(vec![1])),
             (262, Val::Short(vec![32803])),
-            (271, Val::Ascii("Synthetic")),
-            (272, Val::Ascii("Star Field")),
+            (271, Val::Ascii("Synthetic".into())),
+            (272, Val::Ascii("Star Field".into())),
             (273, Val::Long(vec![pixels_at])),
             (274, Val::Short(vec![1])),
             (277, Val::Short(vec![1])),
@@ -106,7 +110,7 @@ pub fn encode(d: &Dng) -> Vec<u8> {
             (33422, Val::Byte(d.pattern.to_vec())),
             (34665, Val::Long(vec![exif])),
             (50706, Val::Byte(vec![1, 4, 0, 0])),
-            (50708, Val::Ascii("Synthetic Star Field")),
+            (50708, Val::Ascii("Synthetic Star Field".into())),
             (50714, Val::Short(vec![d.black])),
             (50717, Val::Short(vec![d.white])),
             (50721, Val::SRational(SENSOR.map(|n| (n, 10000)).to_vec())),
