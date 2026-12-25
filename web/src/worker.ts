@@ -175,11 +175,28 @@ const api = {
     return out;
   },
 
+  /** Opens one picture and saves it like a finished stack. */
+  async importPicture(dir: string, file: Blob, side: number): Promise<Finished & { frames: number }> {
+    const inbox = new Inbox(file.size);
+    view(inbox.span()).set(new Uint8Array(await file.arrayBuffer()));
+    const master = Master.open(inbox);
+    const header = master.header();
+    await save(dir, "master.bin", 6, (i) => view(master.plane(i)));
+    const full = master.edit();
+    const small = full.reduced(Math.max(1, Math.round(Math.max(full.width(), full.height()) / side)));
+    const out = { master: header, preview: small.header(), width: full.width(), height: full.height() };
+    full.free();
+    await save(dir, "preview.bin", 6, (i) => view(small.plane(i)));
+    const before = small.original() as Uint8Array<ArrayBuffer>;
+    await save(dir, "before.jpg", 1, () => before);
+    return { ...out, frames: (JSON.parse(header) as { frames: number }).frames };
+  },
+
   // -------------------------------------------------------------------- editing
   async openPreview(dir: string, header: string) {
     room = Darkroom.from_header(header);
     await restore(dir, "preview.bin", 6, (i) => view(room!.plane(i)));
-    return { width: room.width(), height: room.height() };
+    return { width: room.width(), height: room.height(), corners: room.has_flat() };
   },
   render: (look: string): ArrayBuffer => room!.render(look).buffer as ArrayBuffer,
   /** Full-size file. Needs a fresh worker, because the memory of a worker never shrinks. */

@@ -2,7 +2,7 @@
 // Usage: node e2e/run.mjs PHOTO_FOLDER REFERENCE.fits [SCREENSHOT_FOLDER]
 // REFERENCE.fits is the stack that the command-line tool makes from the same photos.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, devices } from "playwright";
@@ -76,7 +76,7 @@ try {
   await page.setInputFiles("#again", photos);
   await page.locator("#result").waitFor({ timeout: 120_000 });
   await visible(page, `Made from ${raw.length - 1} of ${raw.length} photos`);
-  await page.waitForFunction(() => document.querySelector("#busy").textContent === "" && document.querySelector("#before").src);
+  await page.waitForFunction(() => document.querySelector("#busy").textContent === "" && document.querySelector("#view").width > 300);
   console.log(`resumed at ${complete}% of stacking`);
   await shot(page, "result");
   assert.match(await page.locator("#result-rejects").textContent(), /broken\.dng: Not a readable RAW photo/);
@@ -89,11 +89,40 @@ try {
   });
   const idle = () => page.waitForFunction(() => document.querySelector("#busy").textContent === "");
   const automatic = await pixels();
+  await page.getByRole("tab", { name: "Light" }).click();
   await page.locator("#stretch").fill("0.9");
   await idle();
-  assert.notEqual(await pixels(), automatic);
+  const lifted = await pixels();
+  assert.notEqual(lifted, automatic);
+  await shot(page, "light");
+  await page.getByRole("button", { name: "Undo" }).click();
+  await idle();
+  assert.equal(await pixels(), automatic);
+  await page.getByRole("button", { name: "Redo" }).click();
+  await idle();
+  assert.equal(await pixels(), lifted);
   await page.getByText("Reset to automatic").click();
   await idle();
+  assert.equal(await pixels(), automatic);
+
+  // Crop with a handle. The full picture returns while the crop tool is open.
+  const size = () => page.evaluate(() => [document.querySelector("#view").width, document.querySelector("#view").height]);
+  const full = await size();
+  await page.getByRole("tab", { name: "Crop" }).click();
+  const corner = await page.locator('[data-corner="lt"]').boundingBox();
+  await page.mouse.move(corner.x + corner.width / 2, corner.y + corner.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(corner.x + 90, corner.y + 90, { steps: 4 });
+  await page.mouse.up();
+  await shot(page, "crop");
+  await page.getByRole("tab", { name: "Sky" }).click();
+  await idle();
+  const cropped = await size();
+  assert(cropped[0] < full[0] * 0.95 && cropped[1] < full[1] * 0.95, `crop ${full} to ${cropped}`);
+  await shot(page, "sky");
+  await page.getByText("Reset to automatic").click();
+  await idle();
+  assert.deepEqual(await size(), full);
   assert.equal(await pixels(), automatic);
 
   // Comparison with one photo while the button is held.
@@ -125,17 +154,35 @@ try {
   console.log(`difference from the command line: median ${typical.toExponential(1)}, 99.9% ${high.toExponential(1)} of the noise`);
   assert(typical < 0.001 && high < 0.5);
 
+  await page.getByText("Technical report").click();
+  assert.match(await page.locator("#report").textContent(), /"camera"/);
+
+  // The files open again as pictures: a JPEG, a 16-bit TIFF, the FITS stack and one RAW photo.
+  const outputs = mkdtempSync(join(tmpdir(), "astro-files-"));
+  const fitsFile = await save("fits");
+  for (const [name, bytes] of [["a.jpg", jpeg], ["b.tif", tiff], ["c.fits", fitsFile], ["d.dng", readFileSync(photos.find((p) => p.endsWith(".dng") && !p.endsWith("broken.dng")))]]) {
+    writeFileSync(join(outputs, name), bytes);
+    await page.getByText("Open another picture").click();
+    await page.setInputFiles("#picture", join(outputs, name));
+    await visible(page, `${name}, `);
+    await idle();
+    await shot(page, `open-${name}`);
+  }
+  await page.getByRole("button", { name: "Nebula" }).click();
+  await idle();
+  assert.equal((await save("jpeg")).readUInt16BE(0), 0xffd8);
+  await page.getByText("Open another picture").click();
+  await page.setInputFiles("#picture", photos.find((p) => p.endsWith("broken.dng")));
+  await visible(page, "This file could not be opened");
+
   // The installed app opens the last picture without a network.
   await page.evaluate(() => navigator.serviceWorker.ready);
   await page.close();
   await context.setOffline(true);
   await server.close();
   page = await visit();
-  await page.getByText("Open last picture").click();
-  await visible(page, "Made from");
-  await page.getByText("Technical report").click();
-  console.log(await page.locator("#report").textContent());
-  await shot(page, "report");
+  await page.getByText("Continue with last picture").click();
+  await visible(page, "d.dng, ");
   assert.deepEqual(errors, []);
   console.log("passed");
 } finally {

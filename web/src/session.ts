@@ -25,7 +25,7 @@ const REASONS: Record<string, string> = {
 /** The image is cut into pieces, so the number of workers can change when a session resumes. */
 const PIECES = 6;
 /** Longest side of the preview in pixels. */
-const PREVIEW = 1400;
+export const PREVIEW = 1400;
 
 export const settings = { checkpointSeconds: 90 };
 

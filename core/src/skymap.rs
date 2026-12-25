@@ -185,12 +185,13 @@ impl Lens {
 }
 
 /// Level against the distance from the image centre, 0 to 1.
-struct Profile(Vec<f32>);
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Profile(Vec<f32>);
 
 impl Profile {
     const RINGS: usize = 18;
 
-    fn fit(v: &[f32], radius: impl Fn(usize) -> f64) -> Self {
+    pub fn fit(v: &[f32], radius: impl Fn(usize) -> f64) -> Self {
         let mut rings: Vec<Vec<f32>> = vec![Vec::new(); Self::RINGS];
         for (i, v) in v.iter().enumerate() {
             rings[((radius(i) * Self::RINGS as f64) as usize).min(Self::RINGS - 1)].push(*v);
@@ -207,7 +208,7 @@ impl Profile {
         Profile(out.into_iter().map(Option::unwrap_or_default).collect())
     }
 
-    fn at(&self, r: f64) -> f32 {
+    pub fn at(&self, r: f64) -> f32 {
         let t = (r * Self::RINGS as f64 - 0.5).clamp(0.0, (Self::RINGS - 1) as f64);
         let i = (t as usize).min(Self::RINGS - 2);
         let f = (t - i as f64) as f32;

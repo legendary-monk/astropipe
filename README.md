@@ -1,26 +1,37 @@
 # astro-pipe
 
-Select a set of astrophotos. Get one finished image. Everything runs on your phone or computer; photos are never uploaded.
+A photo editor made only for astrophotography. It runs in the browser of a phone or computer; photos are never uploaded.
 
 Web app: https://astro-pipe.vercel.app. Install it from the browser menu to use it without a network.
 
-Status: early development. Tests use synthetic photos. One real session stacked correctly, but lens shading and coloured rings spoiled the picture; the correction for both is not yet tested on real photos.
-
-The order of work follows normal astrophotography: correct the sensor and the lens, align, stack without satellites and defects, level the sky, balance the colours on the stars, reduce noise, then brighten. Nothing is invented: there is no generative AI.
+Status: early version. Tests use synthetic photos.
 
 ## Use
 
-1. Select all RAW photos (DNG) of one session. JPEG files are not supported.
-2. Keep the page open. If the browser stops it, select the same photos again to continue.
-3. Adjust the sliders if needed, then save the picture.
+1. Open one picture: JPEG, PNG, TIFF, FITS or RAW (DNG). A stack in TIFF or FITS keeps the most detail.
+2. Start from a look, then change the tools: sky, light, colour, stars, crop. Undo and redo work for every step.
+3. Save as JPEG or 16-bit TIFF.
 
-The app needs up to 1.5 GB of free storage for 12 MP photos while it works, and keeps the last picture (about 320 MB).
+| Tool | Why a general photo editor does not have it |
+|---|---|
+| Light pollution removal | Fits the sky glow and ignores nebulae |
+| Dark corner repair | Learns the lens loss from the sky, without flat frames |
+| Colour | Balanced on the average star, not on grey objects |
+| Faint detail | Curve that lifts nebulae and keeps star colours |
+| Nebula contrast, bright cores | Work between the stars, so stars get no dark rings |
+| Star size, star brightness | Act on stars only; zero brightness removes them |
+
+Nothing is invented: there is no generative AI.
+
+Limits of this version: one picture at a time, no brushes or layers, and the zoom shows a reduced preview. Pictures above 26 megapixels are reduced.
+
+The app can also stack RAW photos of one session first. This needs up to 1.5 GB of free storage for 12 MP photos.
 
 ## Layout
 
 | Path | Content |
 |---|---|
-| `core/` | Decoding, stacking and editing (Rust, no I/O) |
+| `core/` | Opening, stacking and editing (Rust, no I/O) |
 | `cli/` | Command-line tool |
 | `synth/` | Synthetic star frames with known truth, for tests |
 | `wasm/` | Browser bindings |

@@ -1,14 +1,14 @@
-import { Remote } from "./rpc";
-import { Runner, matchFiles, settings } from "./session";
+import { Remote, WorkerError } from "./rpc";
+import { PREVIEW, Runner, matchFiles, settings } from "./session";
 import type { Progress, Step } from "./session";
 import { loadState, readFile, saveState, tidy } from "./store";
 import type { Rejected, Result, State } from "./store";
+import { AUTO, GROUPS, LOOKS } from "./tools";
+import type { Look, Slider } from "./tools";
 import { drawTrails } from "./trails";
+import { Viewer } from "./viewer";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
-const SLIDERS = ["stretch", "background", "colour", "noise", "stars"] as const;
-type Look = Record<(typeof SLIDERS)[number], number>;
-const AUTO: Look = { stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5 };
 const STEPS: Record<Step, string> = {
   measure: "Finding stars",
   align: "Aligning",
@@ -58,8 +58,6 @@ function goHome(problem = "") {
     const share = Math.round(((s.done + (s.prune ? s.files.length : 0)) / (2 * s.files.length)) * 100);
     $("unfinished-text").textContent = `${plural(s.summary.selected, "photo")}, first ${s.files[0]?.name}. Stacking is ${share}% complete.`;
   }
-  $("pick").classList.toggle("primary", !s);
-  $("pick").textContent = s ? "Select other photos" : "Select photos";
   $("last").hidden = !state.result;
   $("problem").hidden = !problem;
   $("problem").textContent = problem;
@@ -69,6 +67,43 @@ function goHome(problem = "") {
 
 /** Phones often save a JPEG copy of each RAW photo. */
 const isRaw = (f: File) => !/\.(jpe?g|heic|heif|png|webp|gif|mp4|mov|txt|xmp|tiff?|fits?)$/i.test(f.name);
+
+const picture = $<HTMLInputElement>("picture");
+picture.onchange = () => {
+  const file = picture.files?.[0];
+  picture.value = "";
+  if (file) void openFile(file);
+};
+
+/** Opens one picture in the editor. */
+async function openFile(file: File) {
+  $("problem").hidden = true;
+  const label = document.querySelector<HTMLLabelElement>('label[for="picture"]')!;
+  const text = label.textContent;
+  label.textContent = "Opening. This can take a minute";
+  picture.disabled = true;
+  const worker = new Remote();
+  const dir = `picture-${Date.now()}`;
+  let problem = "";
+  try {
+    const { frames, ...done } = await worker.call("importPicture", dir, file, PREVIEW);
+    state.result = {
+      ...done, dir, area: { x: 0, y: 0 }, imported: file.name,
+      summary: { selected: frames, used: frames, exposure: 0, rejected: [], seconds: 0 },
+    };
+    await saveState(state);
+  } catch (e) {
+    const crash = e instanceof WorkerError && e.crash;
+    problem = crash ? "This picture could not be opened. It is damaged, or too large for the memory of this phone." : e instanceof Error ? e.message : String(e);
+  } finally {
+    worker.close();
+    label.textContent = text;
+    picture.disabled = false;
+  }
+  await tidy(state);
+  if (problem) return goHome(problem);
+  await openResult(state.result!);
+}
 
 const files = $<HTMLInputElement>("files");
 files.onchange = () => {
@@ -153,38 +188,51 @@ $("stop").onclick = async () => {
 // ---------------------------------------------------------------------------------- result
 
 let look: Look = { ...AUTO };
-let beforeUrl = "";
+/** Automatic values for the open picture. */
+let auto: Look = { ...AUTO };
+let tab = "looks";
+let past: Look[] = [], future: Look[] = [];
+/** Last committed look. A slider changes `look` many times before it is released. */
+let kept: Look = look;
+let beforePhoto: HTMLCanvasElement | undefined;
+let shades: Uint8ClampedArray | undefined;
 
-function readLook(): Look {
-  return Object.fromEntries(SLIDERS.map((k) => [k, $<HTMLInputElement>(k).valueAsNumber])) as Look;
-}
-
-function setSliders(l: Look) {
-  SLIDERS.forEach((k) => ($<HTMLInputElement>(k).valueAsNumber = l[k]));
-}
+const viewer = new Viewer($("stage"), $("sheet"), $("crop"), (crop, done) => {
+  look = { ...look, crop };
+  if (done) commit();
+});
+const cropping = () => tab === "frame";
+/** The crop frame needs the complete picture under it. */
+const shown = (): Look => (cropping() ? { ...look, crop: [0, 0, 1, 1] } : look);
 
 async function openResult(r: Result) {
   show("result");
   $("busy").textContent = "Opening";
   darkroom?.close();
   darkroom = new Remote();
-  const canvas = $<HTMLCanvasElement>("view");
   try {
-    const { width, height } = await darkroom.call("openPreview", r.dir, r.preview);
-    [canvas.width, canvas.height] = [width, height];
-    look = { ...AUTO, ...(JSON.parse(localStorage.getItem(`look ${r.dir}`) ?? "{}") as Partial<Look>) };
-    setSliders(look);
-    await render();
+    const { corners } = await darkroom.call("openPreview", r.dir, r.preview);
+    auto = { ...AUTO, corners: corners && r.imported ? 1 : 0 };
+    // A finished picture already has contrast and colour. The full strength would double them.
+    if ((JSON.parse(r.master) as { finished?: boolean }).finished) auto = { ...auto, stretch: 0.4, colour: 0.4 };
+    look = { ...auto, ...(JSON.parse(localStorage.getItem(`look ${r.dir}`) ?? "{}") as Partial<Look>) };
+    kept = look;
+    [past, future] = [[], []];
+    tab = "looks";
+    for (const tool of ["corners"]) $(tool).closest<HTMLElement>(".tool")!.hidden = !corners;
     await prepareCompare(r);
+    refresh();
+    viewer.reset();
+    await render();
   } catch (e) {
     return goHome(`The last picture could not be opened. ${e instanceof Error ? e.message : e}`);
   }
   const s = r.summary;
   const exposure = s.exposure >= 60 ? `, ${plural(Math.round(s.exposure / 60), "minute")} of light` : "";
-  $("facts").textContent = `Made from ${s.used} of ${plural(s.selected, "photo")}${exposure}.`;
+  $("facts").textContent = r.imported ? `${r.imported}, ${r.width} x ${r.height} pixels.` : `Made from ${s.used} of ${plural(s.selected, "photo")}${exposure}.`;
   listRejected("result-rejects", s.rejected);
   const facts = localStorage.getItem("report");
-  $("tech").hidden = !facts;
+  $("tech").hidden = !facts || !!r.imported;
   if (facts) {
     const nav = navigator as { deviceMemory?: number };
     $("report").textContent = JSON.stringify({
@@ -195,15 +243,28 @@ async function openResult(r: Result) {
   }
 }
 
-/** The single photo is half size and shows the full frame. Cut it to the area of the picture. */
+/** The picture before editing. For a stack this is one photo, which is half size and shows the
+ *  full frame, so it is cut to the area of the picture. */
 async function prepareCompare(r: Result) {
   const photo = await createImageBitmap(await readFile(r.dir, "before.jpg"));
-  const cut = document.createElement("canvas");
-  [cut.width, cut.height] = [Math.round(r.width / 2), Math.round(r.height / 2)];
-  cut.getContext("2d")!.drawImage(photo, -r.area.x / 2, -r.area.y / 2);
-  URL.revokeObjectURL(beforeUrl);
-  beforeUrl = URL.createObjectURL(await new Promise<Blob>((ok, no) => cut.toBlob((b) => (b ? ok(b) : no(new Error("No image"))), "image/jpeg", 0.92)));
-  $<HTMLImageElement>("before").src = beforeUrl;
+  beforePhoto = document.createElement("canvas");
+  [beforePhoto.width, beforePhoto.height] = r.imported ? [photo.width, photo.height] : [Math.round(r.width / 2), Math.round(r.height / 2)];
+  beforePhoto.getContext("2d")!.drawImage(photo, -r.area.x / 2, -r.area.y / 2);
+  photo.close();
+}
+
+/** Draws the picture before editing with the same turn and crop. */
+function drawBefore() {
+  if (!beforePhoto) return;
+  const { turn, crop } = shown();
+  const { width: w, height: h } = beforePhoto;
+  const [tw, th] = turn % 2 ? [h, w] : [w, h];
+  const canvas = $<HTMLCanvasElement>("before");
+  [canvas.width, canvas.height] = [Math.round((crop[2] - crop[0]) * tw), Math.round((crop[3] - crop[1]) * th)];
+  const c = canvas.getContext("2d")!;
+  c.translate(tw / 2 - crop[0] * tw, th / 2 - crop[1] * th);
+  c.rotate((turn * Math.PI) / 2);
+  c.drawImage(beforePhoto, -w / 2, -h / 2);
 }
 
 let rendering = false, stale = false;
@@ -217,8 +278,13 @@ async function render() {
     while (stale) {
       stale = false;
       $("busy").textContent = "Updating";
-      const pixels = await darkroom!.call("render", JSON.stringify(look));
-      canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(pixels), canvas.width), 0, 0);
+      const bytes = await darkroom!.call("render", JSON.stringify(shown()));
+      const [width, height] = new Uint32Array(bytes, 0, 2) as unknown as [number, number];
+      shades = new Uint8ClampedArray(bytes, 8);
+      if (canvas.width !== width || canvas.height !== height) [canvas.width, canvas.height] = [width, height];
+      canvas.getContext("2d")!.putImageData(new ImageData(shades as Uint8ClampedArray<ArrayBuffer>, width), 0, 0);
+      viewer.resize(width, height);
+      drawHistogram();
     }
   } finally {
     rendering = false;
@@ -226,20 +292,161 @@ async function render() {
   }
 }
 
-function changeLook(l: Look) {
-  look = l;
-  localStorage.setItem(`look ${state.result!.dir}`, JSON.stringify(look));
-  void render().catch(() => {});
+/** Brightness of all pixels, per colour. Dark is left. */
+function drawHistogram() {
+  const canvas = $<HTMLCanvasElement>("histogram");
+  if (!shades || tab !== "light") return;
+  const c = canvas.getContext("2d")!;
+  const counts = [0, 1, 2].map(() => new Float32Array(128));
+  for (let i = 0; i < shades.length; i += 16) for (let k = 0; k < 3; k++) counts[k]![shades[i + k]! >> 1]!++;
+  const top = Math.sqrt(Math.max(...counts.map((n) => Math.max(...n))));
+  c.clearRect(0, 0, canvas.width, canvas.height);
+  c.globalCompositeOperation = "lighter";
+  counts.forEach((n, k) => {
+    c.fillStyle = ["#c0392b", "#2e9e4f", "#2f6fd6"][k]!;
+    c.beginPath();
+    c.moveTo(0, canvas.height);
+    n.forEach((v, i) => c.lineTo((i / 127) * canvas.width, canvas.height * (1 - Math.sqrt(v) / top)));
+    c.lineTo(canvas.width, canvas.height);
+    c.fill();
+  });
 }
-$("sliders").oninput = () => changeLook(readLook());
-$("sliders").onsubmit = (e) => e.preventDefault();
-$("sliders").onreset = (e) => {
-  e.preventDefault();
-  setSliders(AUTO);
-  changeLook({ ...AUTO });
+
+// ----------------------------------------------------------------------------------- tools
+
+const element = <K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...children: Node[]): HTMLElementTagNameMap[K] => {
+  const e = document.createElement(tag);
+  Object.assign(e, props);
+  e.append(...children);
+  return e;
 };
 
-const compare = (on: boolean) => ($("before").hidden = !on);
+for (const group of GROUPS) {
+  const button = element("button", { type: "button", id: `tab-${group.id}`, textContent: group.label });
+  button.setAttribute("role", "tab");
+  button.setAttribute("aria-controls", `group-${group.id}`);
+  button.onclick = () => openTab(group.id);
+  $("tabs").append(button);
+
+  const box = element("div", { id: `group-${group.id}` });
+  box.setAttribute("role", "tabpanel");
+  box.setAttribute("aria-labelledby", button.id);
+  if (group.id === "light") box.append(element("canvas", { id: "histogram", width: 512, height: 96, ariaLabel: "Brightness distribution" }));
+  for (const t of group.tools) {
+    const input = element("input", { type: "range", id: t.key, min: "0", max: "1", step: "0.02" });
+    input.setAttribute("aria-describedby", `${t.key}-help`);
+    input.oninput = () => {
+      look = { ...look, [t.key]: input.valueAsNumber };
+      showValue(t.key);
+      draw();
+    };
+    input.onchange = commit;
+    box.append(element("div", { className: "tool" },
+      element("div", { className: "name" }, element("label", { htmlFor: t.key, textContent: t.label }), element("output", { id: `${t.key}-value` })),
+      input, element("p", { id: `${t.key}-help`, textContent: t.help })));
+  }
+  $("sliders").append(box);
+}
+
+$("group-looks").append(...LOOKS.map((l) => {
+  const button = element("button", { type: "button", className: "look" }, element("strong", { textContent: l.label }), element("span", { textContent: l.help }));
+  // A look keeps the crop and the corner repair, because those belong to the photo.
+  button.onclick = () => change({ ...auto, ...l.change, corners: look.corners, turn: look.turn, crop: look.crop });
+  return button;
+}));
+
+$("group-frame").append(
+  element("p", { textContent: "Drag the corners. The crop is shown when you open another tool." }),
+  element("button", { type: "button", textContent: "Turn right", onclick: () => change({ ...look, turn: (look.turn + 1) % 4, crop: [0, 0, 1, 1] }) }),
+  element("button", { type: "button", className: "quiet", textContent: "Remove crop", onclick: () => change({ ...look, crop: [0, 0, 1, 1] }) }),
+);
+$("sliders").append(element("button", { type: "button", id: "reset", className: "quiet", textContent: "Reset to automatic", onclick: () => change({ ...auto }) }));
+$("sliders").onsubmit = (e) => e.preventDefault();
+
+$("tabs").onkeydown = (e) => {
+  const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  if (!step) return;
+  const i = GROUPS.findIndex((g) => g.id === tab);
+  openTab(GROUPS[(i + step + GROUPS.length) % GROUPS.length]!.id);
+  $(`tab-${tab}`).focus();
+};
+
+function openTab(id: string) {
+  const crop = cropping();
+  tab = id;
+  refresh();
+  if (crop !== cropping()) draw();
+}
+
+function showValue(key: Slider) {
+  const tool = GROUPS.flatMap((g) => g.tools).find((t) => t.key === key)!;
+  const v = Math.round(look[key] * 100) - (tool.middle ? 50 : 0);
+  $(`${key}-value`).textContent = tool.middle && v > 0 ? `+${v}` : `${v}`;
+}
+
+/** Shows the current look in all controls. */
+function refresh() {
+  for (const g of GROUPS) {
+    const open = g.id === tab;
+    $(`group-${g.id}`).hidden = !open;
+    $(`tab-${g.id}`).setAttribute("aria-selected", String(open));
+    $(`tab-${g.id}`).tabIndex = open ? 0 : -1;
+    for (const t of g.tools) {
+      $<HTMLInputElement>(t.key).valueAsNumber = look[t.key];
+      showValue(t.key);
+    }
+  }
+  $<HTMLButtonElement>("undo").disabled = !past.length;
+  $<HTMLButtonElement>("redo").disabled = !future.length;
+  viewer.showCrop(cropping() ? look.crop : undefined);
+  drawHistogram();
+}
+
+const draw = () => void render().catch((e: unknown) => {
+  if (darkroom) $("busy").textContent = `Not updated: ${e instanceof Error ? e.message : e}`;
+});
+
+/** Makes the current look one step of the history. */
+function commit() {
+  if (JSON.stringify(look) === JSON.stringify(kept)) return;
+  past.push(kept);
+  future = [];
+  keep();
+}
+
+function keep() {
+  kept = look;
+  localStorage.setItem(`look ${state.result!.dir}`, JSON.stringify(look));
+  refresh();
+}
+
+function change(l: Look) {
+  look = l;
+  commit();
+  draw();
+}
+
+function travel(from: Look[], to: Look[]) {
+  const l = from.pop();
+  if (!l) return;
+  to.push(kept);
+  look = l;
+  keep();
+  draw();
+}
+$("undo").onclick = () => travel(past, future);
+$("redo").onclick = () => travel(future, past);
+addEventListener("keydown", (e) => {
+  if ($("result").hidden || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z") return;
+  e.preventDefault();
+  if (e.shiftKey) travel(future, past);
+  else travel(past, future);
+});
+
+const compare = (on: boolean) => {
+  if (on) drawBefore();
+  $("before").hidden = !on;
+};
 const button = $("compare");
 button.onpointerdown = (e) => {
   button.setPointerCapture(e.pointerId);
@@ -255,7 +462,7 @@ type Kind = keyof typeof TYPES;
 
 async function develop(kind: Kind): Promise<File> {
   const r = state.result!;
-  const buttons = [...document.querySelectorAll<HTMLButtonElement>("#result button")];
+  const buttons = [...document.querySelectorAll<HTMLButtonElement>("#result .panel button")].filter((b) => !b.disabled);
   buttons.forEach((b) => (b.disabled = true));
   $("busy").textContent = "Preparing full size";
   const worker = new Remote();

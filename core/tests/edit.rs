@@ -28,7 +28,7 @@ fn stack(gradient: f32, nebula: f32) -> Linear {
     }
     let variance = [0; 3].map(|_| vec![NOISE * NOISE; W * H]);
     let source = Source { wb: [2.0, 1.0, 1.5], ..Default::default() };
-    Linear { width: W, height: H, origin: [0, 0], rgb, variance, frames: 100, source }
+    Linear { width: W, height: H, origin: [0, 0], rgb, variance, frames: 100, source, finished: false }
 }
 
 /// Median brightness per channel of a square without stars.
@@ -130,6 +130,7 @@ fn small_and_empty_images_do_not_crash() {
             variance: plane(),
             frames: 1,
             source: Default::default(),
+            finished: false,
         };
         assert_eq!(Edit::new(l.clone()).render(&Look::default()).rgb.len(), w * h * 3);
     }

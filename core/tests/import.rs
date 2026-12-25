@@ -1,0 +1,94 @@
+use astro_core::edit::{Edit, Look, Picture};
+use astro_core::{export, import};
+use astro_synth::frame_dng;
+use astro_synth::scene::Scene;
+
+/// Median colour of a square, away from bright stars.
+fn patch(p: &Picture, x0: usize, y0: usize) -> [f32; 3] {
+    [0, 1, 2].map(|c| {
+        let mut v: Vec<u16> = (0..1600).map(|i| p.rgb[((y0 + i / 40) * p.width + x0 + i % 40) * 3 + c]).collect();
+        v.sort();
+        v[800] as f32 / 65535.0
+    })
+}
+
+fn spread(p: &Picture) -> f32 {
+    let places =
+        [(5, 5), (p.width - 45, 5), (5, p.height - 45), (p.width - 45, p.height - 45), (p.width / 2, p.height / 2)];
+    let light = places.map(|(x, y)| patch(p, x, y).iter().sum::<f32>() / 3.0);
+    light.iter().copied().fold(0.0, f32::max) - light.iter().copied().fold(1.0, f32::min)
+}
+
+fn dark_corners() -> Scene {
+    let mut scene = Scene::phone(1000, 750, 800, 31);
+    scene.shading = [0.6, 0.5, 0.45];
+    scene.satellite_rate = 0.0;
+    scene
+}
+
+/// The same photo in every format: the corners must become even, and the sky neutral.
+#[test]
+fn repairs_dark_corners_in_every_format() {
+    let raw = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    assert_eq!((raw.width, raw.height), (1000, 750));
+    let mut bright = raw.clone();
+    bright.rgb.iter_mut().flatten().for_each(|v| *v = (*v * 4.0).clamp(0.0, 1.0));
+    bright.finished = true;
+    let photo = Edit::new(bright).original();
+    let files = [
+        ("RAW", frame_dng(&dark_corners(), 0)),
+        ("FITS", export::fits(&raw)),
+        ("TIFF", export::tiff(&photo)),
+        ("JPEG", export::jpeg(&photo).unwrap()),
+    ];
+    for (name, bytes) in files {
+        let edit = Edit::new(import::open(bytes).unwrap_or_else(|e| panic!("{name}: {e}")));
+        assert!(edit.has_flat(), "{name}");
+        let p = edit.render(&Look { corners: 1.0, ..Look::default() });
+        let c = patch(&p, 5, 5);
+        let tint = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+        println!("{name}: spread {:.3}, before {:.3}, tint {tint:.3}", spread(&p), spread(&edit.original()));
+        assert!(spread(&p) < 0.03 && tint < 0.03, "{name}");
+    }
+}
+
+#[test]
+fn an_opened_picture_looks_unchanged_before_editing() {
+    let raw = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    let photo = Edit::new(raw).render(&Look::default());
+    let back = Edit::new(import::open(export::tiff(&photo)).unwrap()).original();
+    let worst = photo.rgb.iter().zip(&back.rgb).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst < 20, "{worst} of 65535");
+}
+
+#[test]
+fn turn_and_crop_select_the_right_part() {
+    let edit = Edit::new(import::open(frame_dng(&dark_corners(), 0)).unwrap());
+    let full = edit.render(&Look::default());
+    let part = edit.render(&Look { turn: 1, crop: [0.5, 0.0, 1.0, 0.2], ..Look::default() });
+    assert_eq!((part.width, part.height), (375, 200));
+    // After a turn to the right, the top right corner was the top left one.
+    assert_eq!(part.rgb[(part.width - 1) * 3..part.width * 3], full.rgb[..3]);
+}
+
+#[test]
+fn stars_disappear_at_zero_brightness() {
+    let scene = dark_corners();
+    let edit = Edit::new(import::open(frame_dng(&scene, 0)).unwrap());
+    let bright = |light: f32| {
+        let p = edit.render(&Look { corners: 1.0, starlight: light, ..Look::default() });
+        p.rgb.chunks(3).filter(|c| c[1] > 26000).count()
+    };
+    let (with, without) = (bright(1.0), bright(0.0));
+    println!("{with} bright pixels with stars, {without} without");
+    assert!(with > 100 && without < with / 50);
+}
+
+#[test]
+fn bad_files_give_an_explanation() {
+    let mut cut = frame_dng(&dark_corners(), 0);
+    cut.truncate(300);
+    for bytes in [vec![], b"not a photo".to_vec(), b"SIMPLE  = T".to_vec(), b"\0\0\0\x18ftypheic0000".to_vec(), cut] {
+        assert!(import::open(bytes).is_err_and(|e| e.len() > 20));
+    }
+}
