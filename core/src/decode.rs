@@ -14,6 +14,7 @@ use rawler::tags::DngTag;
 use crate::frame::{Frame, Meta, Source};
 use crate::geometry::solve;
 use crate::shading;
+use crate::skymap::SkyMap;
 
 /// Decodes a RAW file. The error text is written for the end user.
 pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
@@ -105,6 +106,7 @@ pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
                 white: white[0],
                 shading: false,
             },
+            shading: SkyMap::default(),
         },
     };
     let raw = decoder.ifd(WellKnownIFD::Raw).ok().flatten();

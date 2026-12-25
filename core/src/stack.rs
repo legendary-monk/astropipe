@@ -3,6 +3,7 @@
 use crate::frame::Frame;
 use crate::linear::Rect;
 use crate::register::{Placement, Plan};
+use crate::skymap::SkyMap;
 
 /// How frame pixels reach the output grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,8 +107,6 @@ impl Strip {
         op: impl Fn(&mut Cell, f32, f32, f32) + Copy,
     ) {
         let (w, h) = (frame.width as i32, frame.height as i32);
-        // Pixels with equal rounded values would otherwise reject every other value.
-        let floor = place.noise.map(|n| (0.5 * n * place.scale).powi(2));
         let greens: Vec<(i32, i32)> =
             (0..4).filter(|&i| frame.source.pattern[i] == 1).map(|i| (i as i32 & 1, i as i32 >> 1)).collect();
         let find = |c: u8| {
@@ -116,9 +115,11 @@ impl Strip {
         };
         let lattices = [(0usize, find(0)), (1, greens[0]), (1, greens[greens.len() - 1]), (2, find(2))];
 
+        let camera_sky =
+            plan.rounding.background(&plan.camera_sky, &place.gradient, &plan.source, frame.width, frame.height);
         let corners = |y: usize| -> Vec<Option<Corner>> {
             (0..=self.width.div_ceil(BLOCK))
-                .map(|i| Corner::new(plan, place, frame, [(i * BLOCK) as f64, y as f64]))
+                .map(|i| Corner::new(plan, &camera_sky, place, frame, [(i * BLOCK) as f64, y as f64]))
                 .collect()
         };
         let mut top = corners(self.y0);
@@ -129,6 +130,7 @@ impl Strip {
                     continue;
                 };
                 let x0 = bx * BLOCK;
+                let floor = a.1;
                 let columns = BLOCK.min(self.width - x0);
                 for y in by..(by + BLOCK).min(self.y1) {
                     let t = (y - by) as f32 / BLOCK as f32;
@@ -221,11 +223,12 @@ impl Strip {
 }
 
 /// Values that change slowly over the image: position in the frame (x, y), then the
-/// brightness to subtract from red, green and blue.
-struct Corner([f32; 5]);
+/// brightness to subtract from red, green and blue. The second part is the smallest believable
+/// variance per colour.
+struct Corner([f32; 5], [f32; 3]);
 
 impl Corner {
-    fn new(plan: &Plan, place: &Placement, frame: &Frame, at: [f64; 2]) -> Option<Self> {
+    fn new(plan: &Plan, camera_sky: &SkyMap, place: &Placement, frame: &Frame, at: [f64; 2]) -> Option<Self> {
         let p = place.pose.map(&plan.camera, at)?;
         let (w, h) = (frame.width as f64, frame.height as f64);
         let unit = |p: [f64; 2]| {
@@ -234,10 +237,15 @@ impl Corner {
         };
         let (here, there) = (unit(at), unit(p));
         let sky = |c: usize| {
-            let level = place.gradient[c].at(there.0, there.1) + plan.camera_sky.at(c, p[0], p[1]);
+            let level = place.gradient[c].at(there.0, there.1) + camera_sky.at(c, p[0], p[1]);
             (level * place.scale as f64 - plan.gradient[c].at(here.0, here.1)) as f32
         };
-        Some(Corner([p[0] as f32, p[1] as f32, sky(0), sky(1), sky(2)]))
+        // Pixels with equal rounded values would otherwise reject the next whole number.
+        let floor = [0, 1, 2].map(|c| {
+            let step = frame.step() / plan.source.transmission(c, p[0], p[1]) as f32;
+            ((0.5 * place.noise[c]).max(0.5 * step) * place.scale).powi(2)
+        });
+        Some(Corner([p[0] as f32, p[1] as f32, sky(0), sky(1), sky(2)], floor))
     }
 }
 

@@ -4,6 +4,7 @@
 //! measures this and stores gain maps in the file. The RAW values are not corrected.
 
 use crate::frame::Frame;
+use crate::skymap::SkyMap;
 
 /// A grid of gains for some of the pixels.
 struct GainMap {
@@ -64,19 +65,73 @@ pub fn apply(list: &[u8], mosaic: bool, frame: &mut Frame) -> bool {
     const GAIN_MAP: usize = 9;
     let mut r = Reader(list);
     let mut found = false;
+    let mut probe = Probe::new(frame);
     for _ in 0..r.int().unwrap_or(0) {
         let (Some(id), Some(_version), Some(_flags), Some(size)) = (r.int(), r.int(), r.int(), r.int()) else { break };
         let Some((data, rest)) = r.0.split_at_checked(size) else { break };
         r.0 = rest;
         if let Some(map) = (id == GAIN_MAP).then(|| gain_map(data)).flatten() {
-            multiply(&map, mosaic, frame);
+            multiply(&map, mosaic, frame, &mut probe);
             found = true;
         }
+    }
+    if found {
+        probe.store(frame);
     }
     found
 }
 
-fn multiply(map: &GainMap, mosaic: bool, frame: &mut Frame) {
+/// Remembers the total gain at a few pixels.
+struct Probe {
+    cell: usize,
+    cols: usize,
+    rows: usize,
+    /// One value per position in the Bayer pattern.
+    gain: Vec<[f32; 4]>,
+}
+
+impl Probe {
+    fn new(frame: &Frame) -> Self {
+        let cell = (frame.width.min(frame.height) / 48 * 2).max(8);
+        let (cols, rows) = (frame.width / cell, frame.height / cell);
+        Probe { cell, cols, rows, gain: vec![[1.0; 4]; cols * rows] }
+    }
+
+    /// The Bayer block at the centre of each cell.
+    fn hits(&self, p: usize) -> bool {
+        p % self.cell / 2 == self.cell / 4
+    }
+
+    fn add(&mut self, x: usize, y: usize, gain: f32) {
+        let (col, row) = (x / self.cell, y / self.cell);
+        if self.hits(x) && self.hits(y) && col < self.cols && row < self.rows {
+            self.gain[row * self.cols + col][(y & 1) * 2 + (x & 1)] *= gain;
+        }
+    }
+
+    /// Writes the inverse gain per colour. Joins an earlier list of the same file.
+    fn store(self, frame: &mut Frame) {
+        if self.gain.is_empty() {
+            return;
+        }
+        let pattern = frame.source.pattern;
+        let old = &frame.source.shading;
+        let layers = [0u8, 1, 2].map(|c| {
+            self.gain
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let own = g.iter().zip(pattern).filter(|(_, p)| *p == c);
+                    let (sum, n) = own.fold((0f32, 0f32), |(s, n), (g, _)| (s + g, n + 1.0));
+                    n / sum * old.layers[c as usize].get(i).copied().unwrap_or(1.0)
+                })
+                .collect()
+        });
+        frame.source.shading = SkyMap { cell: self.cell, cols: self.cols, rows: self.rows, layers };
+    }
+}
+
+fn multiply(map: &GainMap, mosaic: bool, frame: &mut Frame, probe: &mut Probe) {
     let (w, h) = (frame.width, frame.height);
     let [top, left, bottom, right] = map.area;
     let [first, count, depth] = map.planes;
@@ -90,6 +145,7 @@ fn multiply(map: &GainMap, mosaic: bool, frame: &mut Frame) {
     let columns: Vec<_> = (0..w).map(|x| place(x, w, 1)).collect();
     for y in (top..bottom.min(h)).step_by(map.pitch[0]) {
         let (r0, r1, fy) = place(y, h, 0);
+        let probed = probe.hits(y);
         for x in (left..right.min(w)).step_by(map.pitch[1]) {
             let plane = if mosaic { 0 } else { frame.channel_at(x, y) };
             if !mosaic && !(first..first + count).contains(&plane) {
@@ -100,6 +156,9 @@ fn multiply(map: &GainMap, mosaic: bool, frame: &mut Frame) {
             let g = |r: usize, c: usize| map.gains[(r * map.points[1] + c) * depth + k];
             let gain =
                 (g(r0, c0) * (1.0 - fx) + g(r0, c1) * fx) * (1.0 - fy) + (g(r1, c0) * (1.0 - fx) + g(r1, c1) * fx) * fy;
+            if probed {
+                probe.add(x, y, gain);
+            }
             let v = &mut frame.data[y * w + x];
             // A saturated pixel holds no more information after a gain.
             *v = (*v * gain).min(1.0);

@@ -4,7 +4,9 @@ Select a set of astrophotos. Get one finished image. Everything runs on your pho
 
 Web app: https://astro-pipe.vercel.app. Install it from the browser menu to use it without a network.
 
-Status: early development, tested on synthetic photos only.
+Status: early development. Tests use synthetic photos. One real session stacked correctly, but lens shading and coloured rings spoiled the picture; the correction for both is not yet tested on real photos.
+
+The order of work follows normal astrophotography: correct the sensor and the lens, align, stack without satellites and defects, level the sky, balance the colours on the stars, reduce noise, then brighten. Nothing is invented: there is no generative AI.
 
 ## Use
 

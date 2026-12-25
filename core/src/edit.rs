@@ -51,6 +51,10 @@ pub struct Edit {
     sigma: Planes,
     /// Sky gradient per channel, as polynomial coefficients.
     sky: [Surface; 3],
+    /// One sensor step in each part of the picture. The lens shading correction makes the steps
+    /// larger in the corners.
+    #[serde(default)]
+    steps: Vec<f32>,
     to_srgb: Option<[[f32; 3]; 3]>,
     tone: Tone,
 }
@@ -62,10 +66,13 @@ struct Tone {
     noise: f32,
     /// Brightness of the brightest stars.
     white: f32,
-    /// One sensor step.
+    /// Typical sensor step.
     #[serde(default)]
     step: f32,
 }
+
+/// Points of [`Edit::steps`].
+const GRID: [usize; 2] = [32, 24];
 
 impl Tone {
     fn measure(planes: &Planes, sigma: &Planes, step: f32) -> Self {
@@ -83,6 +90,17 @@ impl Edit {
     pub fn new(linear: Linear) -> Self {
         let sky = [0, 1, 2].map(|c| Surface::fit(&linear.rgb[c], linear.width, linear.height));
         let gain = star_white_balance(&linear);
+        let place =
+            |i: usize, n: usize, size: usize, from: usize| (i as f64 + 0.5) / n as f64 * size as f64 + from as f64;
+        let steps: Vec<f32> = (0..GRID[0] * GRID[1])
+            .map(|i| {
+                let x = place(i % GRID[0], GRID[0], linear.width, linear.origin[0]);
+                let y = place(i / GRID[0], GRID[1], linear.height, linear.origin[1]);
+                let largest =
+                    [0, 1, 2].map(|c| 1.0 / linear.source.transmission(c, x, y)).into_iter().fold(0.0, f64::max);
+                linear.source.meta.step() * largest as f32
+            })
+            .collect();
         let Linear { width, height, rgb: mut planes, variance: mut sigma, source, .. } = linear;
         for c in 0..3 {
             planes[c].iter_mut().for_each(|v| *v *= gain[c]);
@@ -91,10 +109,11 @@ impl Edit {
         Edit {
             width,
             height,
-            tone: Tone::measure(&planes, &sigma, source.meta.step()),
+            tone: Tone::measure(&planes, &sigma, median(&mut steps.clone())),
             planes,
             sigma,
             sky: [0, 1, 2].map(|c| sky[c].scaled(gain[c])),
+            steps,
             to_srgb: source.to_srgb,
         }
     }
@@ -125,6 +144,7 @@ impl Edit {
             planes: [0, 1, 2].map(|c| shrink(&self.planes[c], false)),
             sigma: [0, 1, 2].map(|c| shrink(&self.sigma[c], true)),
             sky: self.sky,
+            steps: self.steps.clone(),
             to_srgb: self.to_srgb,
             tone: self.tone,
         }
@@ -145,7 +165,7 @@ impl Edit {
         for (p, sky) in rgb.iter_mut().zip(&self.sky) {
             sky.subtract(p, w, h, look.background.clamp(0.0, 1.0));
         }
-        denoise(&mut rgb, &noise, w, h, look.noise, self.tone.step);
+        denoise(&mut rgb, &noise, w, h, look.noise, &self.steps);
         drop(noise);
         if let Some(m) = &self.to_srgb {
             each_pixel(&mut rgb, |p| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2]));
@@ -302,7 +322,7 @@ const COLOUR_FLOOR: f32 = 0.25;
 /// Wavelet noise reduction. The stack knows the noise of every pixel, so the threshold
 /// follows the real noise instead of a guess. Colour noise is reduced more than brightness
 /// noise, because the eye sees little fine colour detail.
-fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32, step: f32) {
+fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32, steps: &[f32]) {
     let amount = amount.clamp(0.0, 1.0);
     if amount == 0.0 || w < 64 || h < 64 {
         return;
@@ -330,8 +350,9 @@ fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32, ste
         if c > 0 {
             // Wide colour differences far below one sensor step come from rounding.
             let sky = median(&mut plane.iter().step_by(17).copied().collect::<Vec<_>>());
-            let t = COLOUR_FLOOR * step * amount.min(0.5) * 2.0;
-            for p in plane.iter_mut() {
+            for (i, p) in plane.iter_mut().enumerate() {
+                let step = steps.get(i / w * GRID[1] / h * GRID[0] + i % w * GRID[0] / w).copied().unwrap_or(0.0);
+                let t = COLOUR_FLOOR * step * amount.min(0.5) * 2.0;
                 let d = *p - sky;
                 // Fades without an edge.
                 *p = sky + d * d * d / (d * d + t * t).max(1e-20);

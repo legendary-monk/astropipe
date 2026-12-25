@@ -212,7 +212,7 @@ fn phone_sessions_give_an_even_sky() {
         let (spread, tint) = (light[n * 98 / 100] - light[n * 2 / 100], tint[n * 98 / 100]);
         let [r, g, _] = block(nebula[0] - 20, nebula[1] - 20);
         println!("map {shading_map}: sky spread {spread:.3}, tint {tint:.3}, nebula {r:.2} {g:.2}");
-        assert!(spread < 0.06 && tint < 0.04);
+        assert!(spread < 0.03 && tint < 0.01);
         assert!(r > light[n / 2] + 0.15 && r > g + 0.1);
     }
 }

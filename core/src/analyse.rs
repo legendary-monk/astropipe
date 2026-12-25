@@ -74,7 +74,6 @@ impl Mesh {
         let mut mesh = Mesh { cell, cols, rows, sky: Default::default(), noise: Default::default() };
         let mut buffers: [Vec<f32>; 3] = Default::default();
         let mut spare = Vec::new();
-        let step = frame.step();
         for row in 0..rows {
             for col in 0..cols {
                 buffers.iter_mut().for_each(Vec::clear);
@@ -94,6 +93,9 @@ impl Mesh {
                     }
                 }
                 for (c, b) in buffers.iter_mut().enumerate() {
+                    // A gain for lens shading also stretches the distance between whole numbers.
+                    let centre = [x0 + cell / 2, y0 + cell / 2].map(|p| p as f64);
+                    let step = frame.step() / frame.source.transmission(c, centre[0], centre[1]) as f32;
                     let mid = median(b);
                     spare.clear();
                     spare.extend(b.iter().map(|v| (v - mid).abs()));

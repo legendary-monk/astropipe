@@ -9,6 +9,7 @@ pub mod frame;
 pub mod geometry;
 pub mod linear;
 pub mod register;
+mod rounding;
 mod shading;
 pub mod skymap;
 pub mod stack;

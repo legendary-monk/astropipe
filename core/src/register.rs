@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::analyse::{Analysis, median};
 use crate::frame::Source;
 use crate::geometry::*;
+use crate::rounding::Rounding;
 use crate::skymap::{SkyMap, camera_background, certainty};
 use crate::surface::Surface;
 use crate::track::{Grid, Sighting, track};
@@ -50,6 +51,8 @@ pub struct Plan {
     pub gradient: [Surface; 3],
     /// Background that belongs to the camera, in frame coordinates.
     pub camera_sky: SkyMap,
+    /// Error from the whole numbers in the file.
+    pub rounding: Rounding,
     /// Length of the path of the sky across the frame centre, in pixels.
     pub drift: f32,
     /// Camera data of the reference frame. Other files can hold different settings.
@@ -212,10 +215,17 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
     }
     let drift = (path[1][0] - path[0][0]).hypot(path[1][1] - path[0][1]);
     let used: Vec<&SkyMap> = placed.iter().zip(frames).filter(|(p, _)| p.is_ok()).map(|(_, f)| &f.map).collect();
-    let camera_sky = camera_background(&used, size.0, size.1, frames[reference].noise, drift as f32);
+    let source = &frames[reference].source;
+    let (camera_sky, rounding) =
+        camera_background(&used, size.0, size.1, frames[reference].noise, drift as f32, source);
     for (p, f) in placed.iter_mut().zip(frames) {
         if let Ok(p) = p {
+            // The rounding error depends on the level, and the level on the rounding error.
             p.gradient = f.map.gradient(&camera_sky, size.0, size.1, f.noise);
+            for _ in 0..2 {
+                let fixed = rounding.background(&camera_sky, &p.gradient, source, size.0, size.1);
+                p.gradient = f.map.gradient(&fixed, size.0, size.1, f.noise);
+            }
         }
     }
     Ok(Plan {
@@ -226,8 +236,9 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
         gradient: common_gradient(&placed, &camera, size),
         frames: placed,
         camera_sky,
+        rounding,
         drift: drift as f32,
-        source: frames[reference].source.clone(),
+        source: source.clone(),
     })
 }
 

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::skymap::SkyMap;
+
 /// Shooting data read from the file. Missing values stay `None`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Meta {
@@ -37,11 +39,22 @@ pub struct Source {
     /// White-balanced camera colour to linear sRGB, when the file describes the sensor.
     pub to_srgb: Option<[[f32; 3]; 3]>,
     pub meta: Meta,
+    /// Share of light that the lens passes, on a coarse grid, from the lens shading map.
+    /// Empty when the file has no map. See [`Source::transmission`].
+    #[serde(default)]
+    pub shading: SkyMap,
+}
+
+impl Source {
+    /// The pixel values are divided by this, and so are their rounding errors.
+    pub fn transmission(&self, c: usize, x: f64, y: f64) -> f64 {
+        if self.shading.cols == 0 { 1.0 } else { self.shading.at(c, x, y).max(0.02) }
+    }
 }
 
 impl Default for Source {
     fn default() -> Self {
-        Source { pattern: [0, 1, 1, 2], wb: [1.0; 3], to_srgb: None, meta: Meta::default() }
+        Source { pattern: [0, 1, 1, 2], wb: [1.0; 3], to_srgb: None, meta: Meta::default(), shading: SkyMap::default() }
     }
 }
 

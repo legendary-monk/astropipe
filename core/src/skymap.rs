@@ -3,6 +3,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::analyse::median;
+use crate::frame::Source;
+use crate::rounding::{self, Rounding, Sample};
 use crate::surface::Surface;
 
 /// Cell size in pixels for an image width. Even, so every cell starts on the same Bayer phase.
@@ -44,7 +46,7 @@ impl SkyMap {
     }
 
     /// Cell centre from -1 to 1 for an image of `w` x `h` pixels.
-    fn centre(&self, i: usize, w: usize, h: usize) -> (f64, f64) {
+    pub fn centre(&self, i: usize, w: usize, h: usize) -> (f64, f64) {
         let at = |i: usize, n: usize| ((2 * i + 1) * self.cell) as f64 / n as f64 - 1.0;
         (at(i % self.cols, w), at(i / self.cols, h))
     }
@@ -69,46 +71,117 @@ impl SkyMap {
 ///
 /// The camera background stays at the same pixels while the stars drift, so the median of all
 /// frames shows it without stars. A wide nebula or the Milky Way also changes little when the
-/// drift is short. Therefore only two parts count as camera background: the part that is
-/// symmetric around the lens axis, and narrow structures that the sky has drifted across.
-/// Everything else stays in the picture.
-pub fn camera_background(frames: &[&SkyMap], w: usize, h: usize, noise: [f32; 3], drift: f32) -> SkyMap {
-    let Some(first) = frames.first() else { return SkyMap::default() };
+/// drift is short. Therefore only three parts count as camera background: the part that is
+/// symmetric around the lens axis, the rounding error that follows from the level, and narrow
+/// structures that the sky has drifted across. Everything else stays in the picture.
+///
+/// The returned map does not contain the rounding error, because that changes with the sky
+/// brightness of each frame.
+pub fn camera_background(
+    frames: &[&SkyMap],
+    w: usize,
+    h: usize,
+    noise: [f32; 3],
+    drift: f32,
+    source: &Source,
+) -> (SkyMap, Rounding) {
+    // More frames make the result no better, only slower.
+    const ENOUGH: usize = 96;
+    let frames: Vec<&SkyMap> = frames.iter().copied().step_by(frames.len().div_ceil(ENOUGH).max(1)).collect();
+    let Some(first) = frames.first() else { return Default::default() };
     let (cols, rows) = (first.cols, first.rows);
+    let cells = cols * rows;
+    let places: Vec<_> = (0..cells).map(|i| first.centre(i, w, h)).collect();
     let mut out = SkyMap { cell: first.cell, cols, rows, layers: Default::default() };
+    let mut rounding = Rounding::default();
     let sure = certainty(drift, w);
     for c in 0..3 {
-        let levels: Vec<f32> = frames.iter().map(|f| median(&mut f.layers[c].clone())).collect();
-        let typical: Vec<f32> = (0..cols * rows)
-            .map(|i| median(&mut frames.iter().zip(&levels).map(|(f, l)| f.layers[c][i] - l).collect::<Vec<_>>()))
-            .collect();
-
-        let radius = |i: usize| {
-            let (x, y) = first.centre(i, w, h);
-            (x * w as f64).hypot(y * h as f64) / (w as f64).hypot(h as f64)
-        };
-        let mut lens = vec![0f32; cols * rows];
-        let mut rest = typical.clone();
-        for _ in 0..6 {
-            let tiles: Vec<_> = (0..cols * rows)
-                .map(|i| {
-                    let (x, y) = first.centre(i, w, h);
-                    (x, y, (typical[i] - lens[i]) as f64)
-                })
-                .collect();
-            let smooth = Surface::fit_tiles(&tiles, 0.05 * noise[c] as f64);
-            let remaining: Vec<f32> =
-                tiles.iter().zip(&typical).map(|(&(x, y, _), v)| v - smooth.at(x, y) as f32).collect();
-            let profile = Profile::fit(&remaining, radius);
-            (0..cols * rows).for_each(|i| lens[i] = profile.at(radius(i)));
-            (0..cols * rows).for_each(|i| rest[i] = remaining[i] - lens[i]);
+        // One sensor step at each cell.
+        let step: Vec<f64> = places.iter().map(|&(x, y)| rounding::local_step(source, c, x, y, w, h)).collect();
+        let mut levels: Vec<f64> = frames.iter().map(|f| median(&mut f.layers[c].clone()) as f64).collect();
+        let base = median(&mut levels.iter().map(|v| *v as f32).collect::<Vec<_>>()) as f64;
+        levels.iter_mut().for_each(|l| *l -= base);
+        let mut lens = Lens::default();
+        let mut rest = Vec::new();
+        for round in 0..4 {
+            // Frame values without the rounding error found so far.
+            let clean = |k: usize, i: usize| {
+                let error = if round == 0 { 0.0 } else { rounding.error(c, lens.total[i] + levels[k], step[i]) };
+                (frames[k].layers[c][i] as f64 - levels[k] - error) as f32
+            };
+            let typical: Vec<f32> =
+                (0..cells).map(|i| median(&mut (0..frames.len()).map(|k| clean(k, i)).collect::<Vec<_>>())).collect();
+            lens = Lens::fit(&typical, &places, w, h, noise[c] as f64);
+            rest = typical.iter().zip(&lens.total).map(|(t, l)| t - *l as f32).collect();
+            if round == 3 || step[0] == 0.0 {
+                break;
+            }
+            let samples = |k: usize, i: usize| Sample {
+                level: lens.total[i] + levels[k],
+                error: frames[k].layers[c][i] as f64 - lens.total[i] - levels[k],
+                step: step[i],
+            };
+            let total = frames.len() * cells;
+            // An odd stride visits all columns.
+            let stride = (total / 4000).max(1) | 1;
+            rounding.learn(c, (0..total).step_by(stride).map(|j| samples(j / cells, j % cells)).collect());
         }
         // Narrow means narrower than the path of the sky.
         let reach = (drift / first.cell as f32).round().clamp(2.0, 8.0) as usize;
         let wide = window_median(&rest, cols, rows, reach);
-        out.layers[c] = (0..cols * rows).map(|i| lens[i] + sure * (rest[i] - wide[i])).collect();
+        out.layers[c] = (0..cells).map(|i| lens.fixed[i] as f32 + sure * (rest[i] - wide[i])).collect();
     }
-    out
+    (out, rounding)
+}
+
+/// Smooth background: a sky gradient that a round lens darkens towards the corners.
+#[derive(Default)]
+struct Lens {
+    total: Vec<f64>,
+    /// The same without the gradient, which can change between frames.
+    fixed: Vec<f64>,
+}
+
+impl Lens {
+    fn fit(v: &[f32], places: &[(f64, f64)], w: usize, h: usize, noise: f64) -> Self {
+        let radius = |i: usize| (places[i].0 * w as f64).hypot(places[i].1 * h as f64) / (w as f64).hypot(h as f64);
+        let fit = |level: &dyn Fn(usize) -> f64| {
+            let tiles: Vec<_> = places.iter().enumerate().map(|(i, p)| (p.0, p.1, level(i))).collect();
+            Surface::fit_tiles(&tiles, 0.05 * noise)
+        };
+        let mut fixed = vec![0f64; v.len()];
+
+        // Lens shading multiplies the gradient. This needs a sky clearly above black.
+        let floor = 0.1 * median(&mut v.to_vec()) as f64;
+        if floor > noise {
+            let mut pass = vec![1f64; v.len()];
+            for _ in 0..6 {
+                let sky = fit(&|i| v[i] as f64 / pass[i]);
+                let level = |i: usize| sky.at(places[i].0, places[i].1).max(floor);
+                let profile =
+                    Profile::fit(&(0..v.len()).map(|i| (v[i] as f64 / level(i)) as f32).collect::<Vec<_>>(), radius);
+                let middle = profile.at(0.5).max(0.05);
+                (0..v.len()).for_each(|i| {
+                    pass[i] = (profile.at(radius(i)) / middle).clamp(0.05, 20.0) as f64;
+                    fixed[i] = level(i) * (pass[i] - 1.0);
+                });
+            }
+        }
+        // What is left adds to the sky, for example a wrong black level.
+        let mut extra = vec![0f32; v.len()];
+        for round in 0..=4 {
+            let smooth = fit(&|i| v[i] as f64 - fixed[i] - extra[i] as f64);
+            let level = |i: usize| smooth.at(places[i].0, places[i].1);
+            if round == 4 {
+                (0..v.len()).for_each(|i| fixed[i] += extra[i] as f64);
+                return Lens { total: (0..v.len()).map(|i| fixed[i] + level(i)).collect(), fixed };
+            }
+            let remaining: Vec<f32> = (0..v.len()).map(|i| (v[i] as f64 - fixed[i] - level(i)) as f32).collect();
+            let profile = Profile::fit(&remaining, radius);
+            (0..v.len()).for_each(|i| extra[i] = profile.at(radius(i)));
+        }
+        unreachable!("the last round returns")
+    }
 }
 
 /// Level against the distance from the image centre, 0 to 1.
