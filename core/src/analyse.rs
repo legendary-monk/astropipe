@@ -1,0 +1,328 @@
+//! Per-frame measurements: sky level, noise and star positions.
+
+use serde::{Deserialize, Serialize};
+
+use crate::frame::Frame;
+use crate::surface::Surface;
+
+/// Background mesh cell size in pixels. Even, so every cell starts on the same Bayer phase.
+const CELL: usize = 64;
+/// Most stars kept per frame.
+const MAX_STARS: usize = 480;
+const RADIUS: usize = 4;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Star {
+    pub x: f32,
+    pub y: f32,
+    pub flux: f32,
+    pub fwhm: f32,
+    /// 0 is round. 0.5 means the long axis is twice the short axis.
+    pub elongation: f32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Analysis {
+    pub width: usize,
+    pub height: usize,
+    /// Median sky level and noise per channel.
+    pub sky: [f32; 3],
+    pub noise: [f32; 3],
+    /// Smooth sky brightness over the frame, per channel.
+    pub gradient: [Surface; 3],
+    /// Brightest first.
+    pub stars: Vec<Star>,
+    pub fwhm: f32,
+    pub elongation: f32,
+}
+
+pub fn median(v: &mut [f32]) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mid = v.len() / 2;
+    *v.select_nth_unstable_by(mid, f32::total_cmp).1
+}
+
+/// Sky level and noise on a coarse mesh, per channel.
+struct Mesh {
+    cols: usize,
+    rows: usize,
+    sky: [Vec<f32>; 3],
+    noise: [Vec<f32>; 3],
+}
+
+impl Mesh {
+    fn new(frame: &Frame) -> Self {
+        let cols = (frame.width / CELL).max(1);
+        let rows = (frame.height / CELL).max(1);
+        let mut mesh = Mesh { cols, rows, sky: Default::default(), noise: Default::default() };
+        let mut buffers: [Vec<f32>; 3] = Default::default();
+        for row in 0..rows {
+            for col in 0..cols {
+                buffers.iter_mut().for_each(Vec::clear);
+                let y0 = row * CELL;
+                let x0 = col * CELL;
+                // Every second Bayer block is enough for a stable median.
+                for y in y0..(y0 + CELL).min(frame.height) {
+                    let skip = (y / 2 % 2) * 2;
+                    for x in (x0 + skip..(x0 + CELL).min(frame.width)).step_by(4) {
+                        for x in x..(x + 2).min(frame.width) {
+                            let v = frame.data[y * frame.width + x];
+                            if v.is_finite() {
+                                buffers[frame.channel_at(x, y)].push(v);
+                            }
+                        }
+                    }
+                }
+                for (c, b) in buffers.iter_mut().enumerate() {
+                    let mid = median(b);
+                    b.iter_mut().for_each(|v| *v = (*v - mid).abs());
+                    mesh.sky[c].push(mid);
+                    mesh.noise[c].push((median(b) * 1.4826).max(1e-6));
+                }
+            }
+        }
+        for c in 0..3 {
+            mesh.sky[c] = mesh.smooth(&mesh.sky[c]);
+            mesh.noise[c] = mesh.smooth(&mesh.noise[c]);
+        }
+        mesh
+    }
+
+    /// 3x3 median, so a bright star or nebula core does not lift the local sky.
+    fn smooth(&self, v: &[f32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(v.len());
+        let mut near = Vec::with_capacity(9);
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                near.clear();
+                for y in r.saturating_sub(1)..(r + 2).min(self.rows) {
+                    near.extend_from_slice(
+                        &v[y * self.cols + c.saturating_sub(1)..y * self.cols + (c + 2).min(self.cols)],
+                    );
+                }
+                out.push(median(&mut near));
+            }
+        }
+        out
+    }
+
+    fn surface(&self, layer: &[f32], noise: f32, w: usize, h: usize) -> Surface {
+        let at = |i: usize, n: usize| ((2 * i + 1) * CELL) as f64 / n as f64 - 1.0;
+        let tiles: Vec<_> =
+            layer.iter().enumerate().map(|(i, v)| (at(i % self.cols, w), at(i / self.cols, h), *v as f64)).collect();
+        // A tile level is the median of a few hundred pixels.
+        Surface::fit_tiles(&tiles, 0.1 * noise as f64)
+    }
+
+    /// Interpolates one mesh layer along a pixel row.
+    fn row(&self, layer: &[f32], y: usize, out: &mut [f32]) {
+        let at = |p: usize, n: usize| {
+            let t = ((p as f32 + 0.5) / CELL as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+            let i = (t as usize).min(n.saturating_sub(2));
+            (i, (i + 1).min(n - 1), t - i as f32)
+        };
+        let (r0, r1, fy) = at(y, self.rows);
+        for (x, o) in out.iter_mut().enumerate() {
+            let (c0, c1, fx) = at(x, self.cols);
+            let top = layer[r0 * self.cols + c0] * (1.0 - fx) + layer[r0 * self.cols + c1] * fx;
+            let low = layer[r1 * self.cols + c0] * (1.0 - fx) + layer[r1 * self.cols + c1] * fx;
+            *o = top * (1.0 - fy) + low * fy;
+        }
+    }
+}
+
+/// Frame minus its smooth sky, divided by the local noise. Zero near stars.
+pub struct Residual {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<f32>,
+}
+
+/// Measures a frame. The residual feeds [`crate::defects::SensorStats`].
+pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
+    let (w, h) = (frame.width, frame.height);
+    let mesh = Mesh::new(frame);
+    let mut residual = Residual { width: w, height: h, data: vec![0.0; w * h] };
+    let mut sky = [vec![0f32; w], vec![0f32; w], vec![0f32; w]];
+    let mut noise = sky.clone();
+    for y in 0..h {
+        let used = [frame.channel_at(0, y), frame.channel_at(1, y)];
+        for c in used {
+            mesh.row(&mesh.sky[c], y, &mut sky[c]);
+            mesh.row(&mesh.noise[c], y, &mut noise[c]);
+        }
+        let src = &frame.data[y * w..][..w];
+        let dst = &mut residual.data[y * w..][..w];
+        for x in 0..w {
+            let c = used[x & 1];
+            let v = (src[x] - sky[c][x]) / noise[c][x];
+            dst[x] = if v.is_finite() { v } else { 0.0 };
+        }
+    }
+
+    let typical = |layers: &[Vec<f32>; 3]| [0, 1, 2].map(|c| median(&mut layers[c].clone()));
+    let mut out =
+        Analysis { width: w, height: h, sky: typical(&mesh.sky), noise: typical(&mesh.noise), ..Default::default() };
+    out.gradient = [0, 1, 2].map(|c| mesh.surface(&mesh.sky[c], out.noise[c], w, h));
+    out.stars = find_stars(&mut residual);
+    let brightest = &out.stars[..out.stars.len().min(100)];
+    out.fwhm = median(&mut brightest.iter().map(|s| s.fwhm).collect::<Vec<_>>());
+    out.elongation = median(&mut brightest.iter().map(|s| s.elongation).collect::<Vec<_>>());
+    (out, residual)
+}
+
+/// Lists the stars, then sets the residual to zero around everything that looks like a star.
+fn find_stars(residual: &mut Residual) -> Vec<Star> {
+    let (w, h) = (residual.width, residual.height);
+    let r = &residual.data;
+    let margin = RADIUS + 3;
+    if w <= 2 * margin || h <= 2 * margin {
+        return Vec::new();
+    }
+
+    // Each 2x2 window holds one red, two green and one blue pixel, so the sum has no
+    // Bayer pattern. Window (x, y) is centred at (x + 0.5, y + 0.5). Its noise is 1.
+    let mut mono = vec![0f32; w * h];
+    for y in 0..h - 1 {
+        let (a, b) = (&r[y * w..][..w], &r[(y + 1) * w..][..w]);
+        for (x, m) in mono[y * w..][..w - 1].iter_mut().enumerate() {
+            *m = (a[x] + a[x + 1] + b[x] + b[x + 1]) * 0.5;
+        }
+    }
+
+    const THRESHOLD: f32 = 7.0;
+    const MASK_THRESHOLD: f32 = 4.0;
+    let mut stars = Vec::new();
+    let mut masked = Vec::new();
+    for y in margin..h - margin {
+        for x in margin..w - margin {
+            let v = mono[y * w + x];
+            if v < MASK_THRESHOLD {
+                continue;
+            }
+            if !is_hot_pixel(r, w, x, y) {
+                masked.push((x, y));
+            }
+            if v < THRESHOLD {
+                continue;
+            }
+            let peak = (y - 2..=y + 2).all(|j| {
+                (x - 2..=x + 2).all(|i| {
+                    let n = mono[j * w + i];
+                    // Ties go to the first pixel in reading order.
+                    n < v || (n == v && (j, i) >= (y, x))
+                })
+            });
+            if peak && !is_hot_pixel(r, w, x, y) {
+                stars.extend(measure(&mono, w, h, x, y));
+            }
+        }
+    }
+    for (x, y) in masked {
+        for j in y - 3..=y + 4 {
+            residual.data[j * w + x - 3..=j * w + x + 4].fill(0.0);
+        }
+    }
+    stars.sort_by(|a: &Star, b| b.flux.total_cmp(&a.flux));
+    spread(stars, w, h)
+}
+
+/// A hot pixel stands alone. The lens always spreads a star over adjacent pixels.
+fn is_hot_pixel(r: &[f32], w: usize, x: usize, y: usize) -> bool {
+    let window = [y * w + x, y * w + x + 1, (y + 1) * w + x, (y + 1) * w + x + 1];
+    let top = window.into_iter().max_by(|&a, &b| r[a].total_cmp(&r[b])).unwrap_or(window[0]);
+    let beside = (r[top - 1] + r[top + 1] + r[top - w] + r[top + w]) / 4.0;
+    beside < 0.12 * r[top]
+}
+
+/// Centroid and shape with a Gaussian window that follows the star.
+fn measure(mono: &[f32], w: usize, h: usize, x0: usize, y0: usize) -> Option<Star> {
+    const WINDOW: f32 = 1.6;
+    let k = 0.5 / (WINDOW * WINDOW);
+    let (mut cx, mut cy) = (x0 as f32, y0 as f32);
+    let mut shape = [0f32; 3];
+    for _ in 0..12 {
+        let (ix, iy) = (cx.round() as usize, cy.round() as usize);
+        if ix < RADIUS || iy < RADIUS || ix + RADIUS >= w || iy + RADIUS >= h {
+            return None;
+        }
+        let (mut sum, mut sx, mut sy) = (0f32, 0f32, 0f32);
+        let mut m = [0f32; 3];
+        for y in iy - RADIUS..=iy + RADIUS {
+            for x in ix - RADIUS..=ix + RADIUS {
+                let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+                let v = mono[y * w + x] * (-(dx * dx + dy * dy) * k).exp();
+                sum += v;
+                sx += v * dx;
+                sy += v * dy;
+                m[0] += v * dx * dx;
+                m[1] += v * dy * dy;
+                m[2] += v * dx * dy;
+            }
+        }
+        if sum <= 0.0 {
+            return None;
+        }
+        // The window halves the apparent offset of a star of its own width.
+        let (dx, dy) = (2.0 * sx / sum, 2.0 * sy / sum);
+        cx += dx;
+        cy += dy;
+        shape = m.map(|v| v / sum);
+        if dx.abs() + dy.abs() < 0.002 {
+            break;
+        }
+    }
+    if (cx - x0 as f32).hypot(cy - y0 as f32) > 2.0 {
+        return None;
+    }
+
+    let mean = (shape[0] + shape[1]) / 2.0;
+    let half = (((shape[0] - shape[1]) / 2.0).powi(2) + shape[2] * shape[2]).sqrt();
+    // Remove the effect of the window on each axis.
+    let axis = |v: f32| {
+        let inv = 1.0 / v.max(0.05) - 1.0 / (WINDOW * WINDOW);
+        (1.0 / inv.max(0.02)).sqrt()
+    };
+    let (long, short) = (axis(mean + half), axis(mean - half));
+
+    let mut flux = 0f32;
+    let (ix, iy) = (cx.round() as usize, cy.round() as usize);
+    for y in iy - RADIUS + 1..iy + RADIUS {
+        flux += mono[y * w + ix - RADIUS + 1..y * w + ix + RADIUS].iter().sum::<f32>();
+    }
+    let elongation = 1.0 - short / long;
+    // A satellite trail is a chain of peaks, each much longer than wide.
+    (flux > 0.0 && elongation < 0.65).then_some(Star {
+        x: cx + 0.5,
+        y: cy + 0.5,
+        flux,
+        fwhm: 2.355 * (long * short).sqrt(),
+        elongation,
+    })
+}
+
+/// Limits the list while keeping stars in every part of the frame.
+fn spread(stars: Vec<Star>, w: usize, h: usize) -> Vec<Star> {
+    if stars.len() <= MAX_STARS {
+        return stars;
+    }
+    const COLS: usize = 8;
+    const ROWS: usize = 6;
+    let mut used = [0usize; COLS * ROWS];
+    let (mut kept, mut rest) = (Vec::new(), Vec::new());
+    for s in stars {
+        let cell = (s.y as usize * ROWS / h).min(ROWS - 1) * COLS + (s.x as usize * COLS / w).min(COLS - 1);
+        if used[cell] < MAX_STARS / (COLS * ROWS) {
+            used[cell] += 1;
+            kept.push(s);
+        } else {
+            rest.push(s);
+        }
+    }
+    let free = MAX_STARS - kept.len();
+    kept.extend(rest.into_iter().take(free));
+    kept.sort_by(|a, b| b.flux.total_cmp(&a.flux));
+    kept
+}

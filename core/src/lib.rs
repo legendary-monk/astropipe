@@ -1,0 +1,14 @@
+//! Astrophoto stacking and editing. No I/O: callers supply bytes and receive pixels.
+
+pub mod analyse;
+pub mod decode;
+pub mod defects;
+pub mod edit;
+pub mod export;
+pub mod frame;
+pub mod geometry;
+pub mod linear;
+pub mod register;
+pub mod stack;
+pub mod surface;
+mod track;

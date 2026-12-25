@@ -1,0 +1,661 @@
+//! Finds the lens model shared by all frames, then the orientation of each frame.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::analyse::{Analysis, median};
+use crate::geometry::*;
+use crate::surface::Surface;
+use crate::track::{Grid, Sighting, track};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reject {
+    WrongSize,
+    TooFewStars,
+    NoMatch,
+    PoorAlignment,
+    Clouds,
+    Blurred,
+}
+
+/// How one frame enters the stack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Placement {
+    pub pose: Pose,
+    /// Brightness factor that matches this frame to the others.
+    pub scale: f32,
+    /// Relative weight. A typical frame has 1.
+    pub weight: f32,
+    /// Alignment error in pixels RMS.
+    pub error: f32,
+    /// Sky brightness over this frame, per channel.
+    pub gradient: [Surface; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Plan {
+    pub width: usize,
+    pub height: usize,
+    pub camera: Camera,
+    /// Index of the frame that defines the output geometry.
+    pub reference: usize,
+    pub frames: Vec<Result<Placement, Reject>>,
+    /// Sky brightness that all frames are matched to, in reference coordinates. Mean zero.
+    pub gradient: [Surface; 3],
+    /// Largest sky movement at the frame centre, in pixels.
+    pub drift: f32,
+}
+
+impl Plan {
+    pub fn accepted(&self) -> usize {
+        self.frames.iter().filter(|f| f.is_ok()).count()
+    }
+}
+
+const MIN_STARS: usize = 8;
+
+/// Aligns all frames. Frames must be in shooting order.
+pub fn plan(frames: &[Analysis]) -> Result<Plan, String> {
+    let size = most_common_size(frames).ok_or("No frames to align.")?;
+    let mut reject: Vec<Option<Reject>> = frames
+        .iter()
+        .map(|f| match f {
+            f if (f.width, f.height) != size => Some(Reject::WrongSize),
+            f if f.stars.len() < MIN_STARS => Some(Reject::TooFewStars),
+            _ => None,
+        })
+        .collect();
+
+    let used: Vec<usize> = (0..frames.len()).filter(|&i| reject[i].is_none()).collect();
+    let lists: Vec<_> = used.iter().map(|&i| frames[i].stars.as_slice()).collect();
+    let mut sightings: Vec<Vec<Sighting>> = vec![Vec::new(); frames.len()];
+    let (tracks, segments) = track(&lists, size.0, size.1);
+    let mut lengths: BTreeMap<u32, usize> = BTreeMap::new();
+    segments.iter().for_each(|s| *lengths.entry(*s).or_default() += 1);
+    let longest = lengths.iter().max_by_key(|&(s, n)| (n, std::cmp::Reverse(s))).map(|(s, _)| *s);
+    for (&i, s) in used.iter().zip(tracks) {
+        if s.is_empty() {
+            reject[i] = Some(Reject::NoMatch);
+        }
+        sightings[i] = s;
+    }
+    let good: Vec<usize> = (0..frames.len()).filter(|&i| reject[i].is_none()).collect();
+    let main: Vec<usize> = used
+        .iter()
+        .zip(&segments)
+        .filter(|(i, s)| Some(**s) == longest && reject[**i].is_none())
+        .map(|(i, _)| *i)
+        .collect();
+    if main.is_empty() {
+        return Err("No frame has enough stars. Check focus and exposure time.".into());
+    }
+
+    let mut camera = fit_camera(&sightings, &good, size);
+    let reference = pick_reference(frames, &main);
+    let mut poses = fit_poses(&sightings, &good, reference, &camera);
+    // Tracks break when the camera moves or a star fades. Match every frame to one star
+    // catalogue, which joins the pieces, and solve again.
+    let mut links = 0;
+    for _ in 0..6 {
+        let now = relink(&mut sightings, frames, &used, reference, &camera, &mut poses);
+        camera = fit_camera(&sightings, &keys(&poses), size);
+        poses = fit_poses(&sightings, &keys(&poses), reference, &camera);
+        if now <= links + links / 100 {
+            break;
+        }
+        links = now;
+    }
+    for &i in &used {
+        reject[i] = if poses.contains_key(&i) { None } else { Some(Reject::NoMatch) };
+    }
+    let good = keys(&poses);
+
+    let mut errors: Vec<f32> = poses.values().map(|p| p.1 as f32).collect();
+    let limit = (3.0 * median(&mut errors)).max(0.7);
+    for &i in &good {
+        match poses.get(&i) {
+            Some((_, e)) if *e as f32 > limit => reject[i] = Some(Reject::PoorAlignment),
+            _ => {}
+        }
+    }
+
+    let scales = brightness(&sightings, reference);
+    let mut widths: Vec<f32> = good.iter().map(|&i| frames[i].fwhm).collect();
+    let typical_fwhm = median(&mut widths);
+    for &i in &good {
+        if reject[i].is_none() {
+            if scales[i] > 2.0 {
+                reject[i] = Some(Reject::Clouds);
+            } else if frames[i].fwhm > 1.6 * typical_fwhm {
+                reject[i] = Some(Reject::Blurred);
+            }
+        }
+    }
+
+    // Weight by signal to noise, reduced for soft frames.
+    let quality = |i: usize| {
+        let noise = frames[i].noise[1] * scales[i];
+        (1.0 / (noise * noise)) * (typical_fwhm / frames[i].fwhm).powi(2).min(1.0)
+    };
+    let mut all: Vec<f32> = (0..frames.len()).filter(|&i| reject[i].is_none()).map(quality).collect();
+    let typical_quality = median(&mut all);
+
+    let centre = [size.0 as f64 / 2.0, size.1 as f64 / 2.0];
+    let mut drift = 0f64;
+    let mut placed = Vec::with_capacity(frames.len());
+    for i in 0..frames.len() {
+        placed.push(match reject[i] {
+            Some(r) => Err(r),
+            None => {
+                let (pose, error) = poses[&i];
+                if let Some(p) = pose.map(&camera, centre) {
+                    drift = drift.max((p[0] - centre[0]).hypot(p[1] - centre[1]));
+                }
+                Ok(Placement {
+                    pose,
+                    scale: scales[i],
+                    weight: quality(i) / typical_quality,
+                    error: error as f32,
+                    gradient: frames[i].gradient,
+                })
+            }
+        });
+    }
+    Ok(Plan {
+        width: size.0,
+        height: size.1,
+        camera,
+        reference,
+        gradient: common_gradient(&placed, &camera, size),
+        frames: placed,
+        drift: drift as f32,
+    })
+}
+
+/// Average sky brightness of all frames, seen in the reference frame.
+///
+/// The gradient stays with the camera or the ground while the stars move. Without a common
+/// level, pixels that received different frames would differ in brightness.
+fn common_gradient(frames: &[Result<Placement, Reject>], camera: &Camera, size: (usize, usize)) -> [Surface; 3] {
+    const STEPS: usize = 12;
+    let (w, h) = (size.0 as f64, size.1 as f64);
+    let mut tiles: [Vec<(f64, f64, f64)>; 3] = Default::default();
+    for i in 0..=STEPS * STEPS + 2 * STEPS {
+        let u = (i % (STEPS + 1)) as f64 / STEPS as f64;
+        let v = (i / (STEPS + 1)) as f64 / STEPS as f64;
+        let (mut sum, mut n) = ([0f64; 3], 0.0);
+        for f in frames.iter().flatten() {
+            let Some(p) = f.pose.map(camera, [u * w, v * h]) else { continue };
+            let (x, y) = (2.0 * p[0] / w - 1.0, 2.0 * p[1] / h - 1.0);
+            if x.abs() <= 1.0 && y.abs() <= 1.0 {
+                (0..3).for_each(|c| sum[c] += f.gradient[c].at(x, y) * f.scale as f64);
+                n += 1.0;
+            }
+        }
+        if n > 0.0 {
+            (0..3).for_each(|c| tiles[c].push((2.0 * u - 1.0, 2.0 * v - 1.0, sum[c] / n)));
+        }
+    }
+    tiles.map(|t| Surface::fit_tiles(&t, 0.0).without_mean())
+}
+
+fn most_common_size(frames: &[Analysis]) -> Option<(usize, usize)> {
+    let mut count: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    frames.iter().for_each(|f| *count.entry((f.width, f.height)).or_default() += 1);
+    count.into_iter().max_by_key(|&(size, n)| (n, size)).map(|(size, _)| size)
+}
+
+/// A sharp, star-rich frame near the middle of the session. The middle gives the largest
+/// overlap with all other frames.
+fn pick_reference(frames: &[Analysis], good: &[usize]) -> usize {
+    let n = good.len();
+    let middle = &good[n * 2 / 5..(n * 3 / 5 + 1).min(n)];
+    let score = |i: usize| frames[i].stars.len() as f32 / frames[i].fwhm.max(0.5);
+    *middle.iter().max_by(|&&a, &&b| score(a).total_cmp(&score(b))).unwrap_or(&good[0])
+}
+
+/// Star pairs seen in two frames.
+type Shared = Vec<([f64; 2], [f64; 2])>;
+
+/// Fits focal length, optical centre and distortion.
+///
+/// Between two frames the sky only rotates. The right lens model makes the star directions
+/// of both frames differ by exactly one rotation.
+fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize)) -> Camera {
+    let w = size.0 as f64;
+    let (cx, cy) = ((size.0 as f64 - 1.0) / 2.0, (size.1 as f64 - 1.0) / 2.0);
+    let build = |p: &[f64; 5]| Camera { f: w * p[0].exp(), k1: p[1], k2: p[2], cx: cx + p[3] * w, cy: cy + p[4] * w };
+
+    let count = good.len().min(14);
+    let keys: Vec<usize> = (0..count).map(|k| good[k * (good.len() - 1) / (count - 1).max(1)]).collect();
+    let mut pairs: Vec<Shared> = Vec::new();
+    for (n, &a) in keys.iter().enumerate() {
+        let index: BTreeMap<u32, [f64; 2]> = sightings[a].iter().map(|s| (s.track, s.p)).collect();
+        for &b in &keys[n + 1..] {
+            let shared: Shared = sightings[b].iter().filter_map(|s| Some((*index.get(&s.track)?, s.p))).collect();
+            if shared.len() >= 12 {
+                pairs.push(shared);
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return build(&[0.72f64.ln(), 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    let cost = |p: &[f64; 5]| {
+        let camera = build(p);
+        let (mut sum, mut n) = (0.0, 0.0);
+        for shared in &pairs {
+            let rays: Vec<(V3, V3)> = shared.iter().map(|&(a, b)| (camera.ray(a), camera.ray(b))).collect();
+            let r = fit_rotation(rays.iter().map(|&(a, b)| (a, b, 1.0)));
+            for (a, b) in rays {
+                let q = apply(&r, a);
+                let e2 = (0..3).map(|i| (q[i] - b[i]).powi(2)).sum::<f64>() * camera.f * camera.f;
+                // Grows slowly for large errors, so wrong matches have little effect.
+                sum += (1.0 + e2).ln();
+                n += 1.0;
+            }
+        }
+        // Weak preference for a plain lens when the data cannot decide.
+        sum / n + 1e-3 * ((p[1] / 0.1).powi(2) + (p[2] / 0.1).powi(2) + (p[3] / 0.01).powi(2) + (p[4] / 0.01).powi(2))
+    };
+
+    let start = [0.45, 0.6, 0.72, 0.9, 1.3, 2.0, 4.0, 10.0, 30.0]
+        .map(|f: f64| [f.ln(), 0.0, 0.0, 0.0, 0.0])
+        .into_iter()
+        .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+        .unwrap_or_default();
+    let mut best = start;
+    // Restarts help the simplex leave a flat valley.
+    for _ in 0..3 {
+        best = nelder_mead(&cost, best, [0.1, 0.03, 0.03, 0.003, 0.003], 400);
+    }
+    build(&best)
+}
+
+/// Downhill simplex search.
+fn nelder_mead<const N: usize>(
+    cost: &impl Fn(&[f64; N]) -> f64,
+    start: [f64; N],
+    step: [f64; N],
+    rounds: usize,
+) -> [f64; N] {
+    let mut simplex: Vec<([f64; N], f64)> = vec![(start, cost(&start))];
+    for i in 0..N {
+        let mut p = start;
+        p[i] += step[i];
+        simplex.push((p, cost(&p)));
+    }
+    for _ in 0..rounds {
+        simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if simplex[N].1 - simplex[0].1 < 1e-9 {
+            break;
+        }
+        let mut mid = [0.0; N];
+        for (p, _) in &simplex[..N] {
+            (0..N).for_each(|i| mid[i] += p[i] / N as f64);
+        }
+        let worst = simplex[N];
+        let toward = |t: f64| {
+            let mut p = [0.0; N];
+            (0..N).for_each(|i| p[i] = mid[i] + t * (worst.0[i] - mid[i]));
+            (p, cost(&p))
+        };
+        let reflected = toward(-1.0);
+        simplex[N] = if reflected.1 < simplex[0].1 {
+            let expanded = toward(-2.0);
+            if expanded.1 < reflected.1 { expanded } else { reflected }
+        } else if reflected.1 < simplex[N - 1].1 {
+            reflected
+        } else {
+            let contracted = toward(if reflected.1 < worst.1 { -0.5 } else { 0.5 });
+            if contracted.1 < worst.1.min(reflected.1) {
+                contracted
+            } else {
+                let best = simplex[0].0;
+                for (p, c) in &mut simplex[1..] {
+                    (0..N).for_each(|i| p[i] = best[i] + 0.5 * (p[i] - best[i]));
+                    *c = cost(p);
+                }
+                continue;
+            }
+        };
+    }
+    simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
+    simplex[0].0
+}
+
+/// Star catalogue in reference coordinates: direction sum and sighting count per track.
+type Catalogue = BTreeMap<u32, (V3, u32)>;
+
+fn keys(poses: &BTreeMap<usize, (Pose, f64)>) -> Vec<usize> {
+    poses.keys().copied().collect()
+}
+
+/// Finds the orientation of a frame without a starting point, from triangles of stars with
+/// equal angular shape. Angles on the sky do not depend on the position in the image.
+fn search(stars: &[[f64; 2]], catalogue: &Catalogue, camera: &Camera) -> Option<Pose> {
+    const STARS: usize = 90;
+    let here: Vec<V3> = stars.iter().take(STARS).map(|p| camera.ray(*p)).collect();
+    // Stars seen most often, then lowest track number, which means brightest.
+    let mut known: Vec<(&u32, &(V3, u32))> = catalogue.iter().collect();
+    known.sort_by_key(|(id, (_, n))| (std::cmp::Reverse(*n), **id));
+    let known: Vec<V3> = known.into_iter().take(2 * STARS).map(|(_, (v, _))| unit(*v)).collect();
+
+    let (a, b) = (triangles(&here), triangles(&known));
+    let bright = &stars[..stars.len().min(STARS)];
+    let grid = Grid::new(bright);
+    let mut best = (0, None);
+    for (shape, corners) in &a {
+        let start = b.partition_point(|t| t.0[0] < shape[0] * 0.985);
+        for (other, others) in b[start..].iter().take_while(|t| t.0[0] < shape[0] * 1.015) {
+            if (1..3).any(|k| (shape[k] / other[k] - 1.0).abs() > 0.015) {
+                continue;
+            }
+            let r = fit_rotation((0..3).map(|k| (known[others[k]], here[corners[k]], 1.0)));
+            let pose = Pose { r, shift: [0.0, 0.0] };
+            // Cheap test first: all three corners must agree.
+            let agrees = (0..3).all(|k| {
+                let p = stars[corners[k]];
+                pose.project(camera, known[others[k]]).is_some_and(|q| (p[0] - q[0]).hypot(p[1] - q[1]) < 5.0)
+            });
+            if !agrees {
+                continue;
+            }
+            let mut hit: Vec<usize> =
+                known.iter().filter_map(|v| grid.nearest(pose.project(camera, *v)?, 8.0)).collect();
+            hit.sort_unstable();
+            hit.dedup();
+            if hit.len() > best.0 {
+                best = (hit.len(), Some(pose));
+            }
+            if best.0 > STARS / 2 {
+                return best.1;
+            }
+        }
+    }
+    // Chance matches stay well below this in a field of 90 stars.
+    if best.0 >= 12 { best.1 } else { None }
+}
+
+/// Triangles between near neighbours: side lengths, longest first, sorted by the longest.
+/// Each corner is listed at the place of its opposite side.
+fn triangles(rays: &[V3]) -> Vec<([f64; 3], [usize; 3])> {
+    let distance = |a: usize, b: usize| (0..3).map(|i| (rays[a][i] - rays[b][i]).powi(2)).sum::<f64>().sqrt();
+    let mut out = Vec::new();
+    for i in 0..rays.len() {
+        let mut near: Vec<usize> = (0..rays.len()).filter(|&j| j != i).collect();
+        near.sort_by(|&a, &b| distance(i, a).total_cmp(&distance(i, b)));
+        near.truncate(10);
+        for (n, &j) in near.iter().enumerate() {
+            for &k in &near[n + 1..] {
+                let mut sides = [(distance(j, k), i), (distance(i, k), j), (distance(i, j), k)];
+                sides.sort_by(|a, b| b.0.total_cmp(&a.0));
+                out.push((sides.map(|s| s.0), sides.map(|s| s.1)));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.1.cmp(&b.1)));
+    out.dedup_by(|a, b| a.1 == b.1);
+    out
+}
+
+/// Gives each star one identity over the whole session. Returns the number of sightings
+/// that belong to a star already seen elsewhere. Frames that had no match get a second
+/// chance with the pose of their nearest solved neighbour.
+fn relink(
+    sightings: &mut [Vec<Sighting>],
+    frames: &[Analysis],
+    used: &[usize],
+    reference: usize,
+    camera: &Camera,
+    poses: &mut BTreeMap<usize, (Pose, f64)>,
+) -> usize {
+    let mut catalogue = Catalogue::new();
+    let mut next = 0u32;
+    let mut links = 0;
+    let mut order = used.to_vec();
+    order.sort_by_key(|&i| i.abs_diff(reference));
+    for i in order {
+        let stars: Vec<[f64; 2]> = frames[i].stars.iter().map(|s| [s.x as f64, s.y as f64]).collect();
+        let grid = Grid::new(&stars);
+        let link = |catalogue: &Catalogue, pose: &Pose, radius: f64| {
+            let mut best: Vec<Option<(f64, u32)>> = vec![None; stars.len()];
+            for (&id, (v, _)) in catalogue {
+                let Some(p) = pose.project(camera, unit(*v)) else { continue };
+                if let Some(j) = grid.nearest(p, radius) {
+                    let d = (stars[j][0] - p[0]).hypot(stars[j][1] - p[1]);
+                    if best[j].is_none_or(|b| (d, id) < b) {
+                        best[j] = Some((d, id));
+                    }
+                }
+            }
+            let hits = best.iter().zip(&stars).zip(&frames[i].stars);
+            hits.filter_map(|((b, p), s)| b.map(|(_, track)| Sighting { track, p: *p, flux: s.flux }))
+                .collect::<Vec<_>>()
+        };
+
+        // A frame without a pose starts from the solved frame before it, then after it.
+        // Only one of them is right when the camera moved in between.
+        let starts: Vec<(Pose, f64)> = match poses.get(&i) {
+            Some(p) => vec![(p.0, 5.0)],
+            None => {
+                let near = [poses.range(..i).next_back(), poses.range(i..).next()];
+                near.into_iter().flatten().map(|(_, p)| (p.0, 10.0)).collect()
+            }
+        };
+        let mut pose = Pose::REFERENCE;
+        let mut seen = Vec::new();
+        if i != reference {
+            let attempt = |(mut pose, wide): (Pose, f64)| {
+                let mut fit = None;
+                let mut seen = Vec::new();
+                for radius in [wide, 4.0, 2.0] {
+                    seen = link(&catalogue, &pose, radius);
+                    let found = fit_pose(&seen, &catalogue, camera, Some(pose), 1)?;
+                    pose = found.0;
+                    fit = Some(found);
+                }
+                Some((seen, fit?))
+            };
+            let best = starts.into_iter().filter_map(attempt).max_by_key(|(seen, _)| seen.len());
+            // The camera moved a lot: search the whole catalogue.
+            let best = best.or_else(|| attempt((search(&stars, &catalogue, camera)?, 12.0)));
+            let Some((found, fit)) = best else {
+                poses.remove(&i);
+                sightings[i].clear();
+                continue;
+            };
+            pose = fit.0;
+            seen = found;
+            poses.insert(i, fit);
+            links += seen.len();
+        }
+        let mut taken = vec![false; stars.len()];
+        for s in &seen {
+            if let Some(j) = grid.nearest(s.p, 0.0) {
+                taken[j] = true;
+            }
+        }
+        for (j, s) in frames[i].stars.iter().enumerate() {
+            if !taken[j] {
+                seen.push(Sighting { track: next, p: stars[j], flux: s.flux });
+                next += 1;
+            }
+        }
+        add_to(&mut catalogue, &seen, &pose, camera);
+        sightings[i] = seen;
+    }
+    links
+}
+
+fn add_to(catalogue: &mut Catalogue, seen: &[Sighting], pose: &Pose, camera: &Camera) {
+    for s in seen {
+        let v = pose.unproject(camera, s.p);
+        // A wrong match would spoil the entry.
+        let e = catalogue.entry(s.track).or_insert(([0.0; 3], 0));
+        if e.1 > 0 {
+            let d = unit(e.0);
+            if (0..3).map(|i| (d[i] - v[i]).powi(2)).sum::<f64>().sqrt() * camera.f > 2.0 {
+                continue;
+            }
+        }
+        (0..3).for_each(|i| e.0[i] += v[i]);
+        e.1 += 1;
+    }
+}
+
+/// Pose and RMS error per frame.
+fn fit_poses(
+    sightings: &[Vec<Sighting>],
+    good: &[usize],
+    reference: usize,
+    camera: &Camera,
+) -> BTreeMap<usize, (Pose, f64)> {
+    let mut poses = BTreeMap::from([(reference, (Pose::REFERENCE, 0.0))]);
+    let mut catalogue = Catalogue::new();
+    add_to(&mut catalogue, &sightings[reference], &Pose::REFERENCE, camera);
+
+    // From the reference outward, so each frame shares stars with solved frames.
+    let mut order: Vec<usize> = good.iter().copied().filter(|&i| i != reference).collect();
+    order.sort_by_key(|&i| i.abs_diff(reference));
+    for i in order {
+        if let Some(fit) = fit_pose(&sightings[i], &catalogue, camera, None, 1) {
+            add_to(&mut catalogue, &sightings[i], &fit.0, camera);
+            poses.insert(i, fit);
+        }
+    }
+
+    // The catalogue is now an average over many frames. Fit all frames to it again.
+    for _ in 0..2 {
+        let mut fresh = Catalogue::new();
+        for (&i, (pose, _)) in &poses {
+            add_to(&mut fresh, &sightings[i], pose, camera);
+        }
+        let least = 3.min(poses.len() as u32);
+        for (&i, fit) in poses.iter_mut() {
+            if let Some(better) = fit_pose(&sightings[i], &fresh, camera, Some(fit.0), least) {
+                *fit = better;
+            }
+        }
+    }
+    // Keep the output geometry equal to the reference frame.
+    if let Some((base, _)) = poses.get(&reference).copied() {
+        for (pose, _) in poses.values_mut() {
+            pose.r = multiply(&pose.r, &transpose(&base.r));
+        }
+    }
+    poses
+}
+
+fn transpose(m: &M3) -> M3 {
+    [0, 1, 2].map(|i| [m[0][i], m[1][i], m[2][i]])
+}
+
+/// Gauss-Newton fit of three rotation angles and the stabiliser shift.
+fn fit_pose(
+    seen: &[Sighting],
+    catalogue: &Catalogue,
+    camera: &Camera,
+    start: Option<Pose>,
+    least: u32,
+) -> Option<(Pose, f64)> {
+    let pairs: Vec<(V3, [f64; 2])> = seen
+        .iter()
+        .filter_map(|s| catalogue.get(&s.track).filter(|e| e.1 >= least).map(|e| (unit(e.0), s.p)))
+        .collect();
+    if pairs.len() < MIN_STARS {
+        return None;
+    }
+    let mut pose = start.unwrap_or_else(|| Pose {
+        r: fit_rotation(pairs.iter().map(|&(v, p)| (v, camera.ray(p), 1.0))),
+        shift: [0.0, 0.0],
+    });
+    let moved = |pose: &Pose, d: &[f64; 5]| Pose {
+        r: multiply(&rotation([d[0], d[1], d[2]]), &pose.r),
+        shift: [pose.shift[0] + d[3], pose.shift[1] + d[4]],
+    };
+    // Steps sized to move the image by a small part of a pixel.
+    let h = [0.01 / camera.f, 0.01 / camera.f, 0.01 / camera.f, 0.01, 0.01];
+    // The shift is almost the same as a small rotation in a narrow field. This term
+    // (3 px typical) keeps the split between them well defined.
+    let hold = 1.0 / 9.0;
+
+    for _ in 0..8 {
+        let mut a = [[0f64; 5]; 5];
+        let mut b = [0f64; 5];
+        for k in 0..2 {
+            a[3 + k][3 + k] += hold;
+            b[3 + k] -= hold * pose.shift[k];
+        }
+        let steps: Vec<Pose> = (0..5)
+            .map(|i| {
+                let mut d = [0.0; 5];
+                d[i] = h[i];
+                moved(&pose, &d)
+            })
+            .collect();
+        for &(v, p) in &pairs {
+            let Some(q) = pose.project(camera, v) else { continue };
+            let e = [p[0] - q[0], p[1] - q[1]];
+            let weight = 1.0 / (1.0 + (e[0] * e[0] + e[1] * e[1]) / 0.25);
+            let mut j = [[0f64; 2]; 5];
+            for i in 0..5 {
+                let Some(m) = steps[i].project(camera, v) else { continue };
+                j[i] = [(m[0] - q[0]) / h[i], (m[1] - q[1]) / h[i]];
+            }
+            for r in 0..5 {
+                for c in 0..5 {
+                    a[r][c] += weight * (j[r][0] * j[c][0] + j[r][1] * j[c][1]);
+                }
+                b[r] += weight * (j[r][0] * e[0] + j[r][1] * e[1]);
+            }
+        }
+        // Solve in pixel units; radians would make the matrix badly scaled.
+        for r in 0..3 {
+            b[r] /= camera.f;
+            for c in 0..5 {
+                a[r][c] /= camera.f;
+                a[c][r] /= camera.f;
+            }
+        }
+        let mut d = solve(a, b)?;
+        (0..3).for_each(|i| d[i] /= camera.f);
+        pose = moved(&pose, &d);
+        if d[..3].iter().all(|v| v.abs() * camera.f < 1e-4) && d[3..].iter().all(|v| v.abs() < 1e-4) {
+            break;
+        }
+    }
+
+    let errors: Vec<f64> =
+        pairs.iter().filter_map(|&(v, p)| pose.project(camera, v).map(|q| (p[0] - q[0]).hypot(p[1] - q[1]))).collect();
+    let close: Vec<f64> = errors.iter().copied().filter(|e| *e < 2.0).collect();
+    if close.len() < MIN_STARS || close.len() * 2 < pairs.len() {
+        return None;
+    }
+    Some((pose, (close.iter().map(|e| e * e).sum::<f64>() / close.len() as f64).sqrt()))
+}
+
+/// Factor per frame that matches its star brightness to the typical frame.
+fn brightness(sightings: &[Vec<Sighting>], reference: usize) -> Vec<f32> {
+    let mut flux: BTreeMap<u32, f32> = sightings[reference].iter().map(|s| (s.track, s.flux)).collect();
+    let factor = |seen: &[Sighting], flux: &BTreeMap<u32, f32>| {
+        let mut r: Vec<f32> = seen.iter().filter_map(|s| Some(flux.get(&s.track)? / s.flux)).collect();
+        if r.len() < MIN_STARS { None } else { Some(median(&mut r)) }
+    };
+    let mut out = vec![1.0; sightings.len()];
+    let mut order: Vec<usize> = (0..sightings.len()).collect();
+    order.sort_by_key(|&i| i.abs_diff(reference));
+    for i in order {
+        if let Some(f) = factor(&sightings[i], &flux) {
+            out[i] = f;
+            // Stars that rise into the field extend the comparison list.
+            for s in &sightings[i] {
+                flux.entry(s.track).or_insert(s.flux * f);
+            }
+        }
+    }
+    out
+}
