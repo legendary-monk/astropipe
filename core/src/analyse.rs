@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::frame::Frame;
+use crate::surface::Surface;
 
 /// Background mesh cell size in pixels. Even, so every cell starts on the same Bayer phase.
 const CELL: usize = 64;
@@ -27,6 +28,8 @@ pub struct Analysis {
     /// Median sky level and noise per channel.
     pub sky: [f32; 3],
     pub noise: [f32; 3],
+    /// Smooth sky brightness over the frame, per channel.
+    pub gradient: [Surface; 3],
     /// Brightest first.
     pub stars: Vec<Star>,
     pub fwhm: f32,
@@ -105,6 +108,14 @@ impl Mesh {
         out
     }
 
+    fn surface(&self, layer: &[f32], noise: f32, w: usize, h: usize) -> Surface {
+        let at = |i: usize, n: usize| ((2 * i + 1) * CELL) as f64 / n as f64 - 1.0;
+        let tiles: Vec<_> =
+            layer.iter().enumerate().map(|(i, v)| (at(i % self.cols, w), at(i / self.cols, h), *v as f64)).collect();
+        // A tile level is the median of a few hundred pixels.
+        Surface::fit_tiles(&tiles, 0.1 * noise as f64)
+    }
+
     /// Interpolates one mesh layer along a pixel row.
     fn row(&self, layer: &[f32], y: usize, out: &mut [f32]) {
         let at = |p: usize, n: usize| {
@@ -154,6 +165,7 @@ pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
     let typical = |layers: &[Vec<f32>; 3]| [0, 1, 2].map(|c| median(&mut layers[c].clone()));
     let mut out =
         Analysis { width: w, height: h, sky: typical(&mesh.sky), noise: typical(&mesh.noise), ..Default::default() };
+    out.gradient = [0, 1, 2].map(|c| mesh.surface(&mesh.sky[c], out.noise[c], w, h));
     out.stars = find_stars(&mut residual);
     let brightest = &out.stars[..out.stars.len().min(100)];
     out.fwhm = median(&mut brightest.iter().map(|s| s.fwhm).collect::<Vec<_>>());

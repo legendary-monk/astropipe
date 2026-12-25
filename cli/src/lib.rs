@@ -90,7 +90,7 @@ pub fn run(
             strips.par_iter_mut().for_each(|strip| {
                 for (&i, frame) in ids.iter().zip(&frames) {
                     if let Ok(place) = &plan.frames[i] {
-                        strip.visit(frame, measured[i].sky, &plan.camera, place, sampling, pass);
+                        strip.visit(frame, &plan.camera, &plan.gradient, place, sampling, pass);
                     }
                 }
             });

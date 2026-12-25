@@ -1,4 +1,5 @@
 use astro_core::stack::Sampling;
+use astro_core::surface::Surface;
 use astro_pipe::{Options, Session, run};
 use astro_synth::frame_dng;
 use astro_synth::scene::Scene;
@@ -114,4 +115,61 @@ fn stars_stay_sharp_and_keep_their_brightness() {
         let area = (l.width * l.height) as f64 / (scene.width * scene.height) as f64;
         assert!(a.stars.len() as f64 > 1.3 * one.stars.len() as f64 * area);
     }
+}
+
+/// Outlier removal must not cut the peaks of real stars.
+#[test]
+fn star_brightness_matches_the_scene() {
+    let mut scene = Scene::phone(1000, 750, 1500, 21);
+    scene.satellite_rate = 0.0;
+    scene.gradient = 0.0;
+    for sampling in [Sampling::Interpolate, Sampling::Drizzle] {
+        let s = stack(&scene, 60, Options { sampling: Some(sampling), ..Default::default() });
+        let l = &s.linear;
+        let mut ratios = Vec::new();
+        for star in scene.stars.iter().filter(|s| (400.0..6000.0).contains(&s.flux[1])) {
+            let Some(p) = scene.project(star.dir, s.plan.reference) else { continue };
+            let (x, y) = (p[0].round() - l.origin[0] as f64, p[1].round() - l.origin[1] as f64);
+            if x < 12.0 || y < 12.0 || x > l.width as f64 - 12.0 || y > l.height as f64 - 12.0 {
+                continue;
+            }
+            let (x, y) = (x as usize, y as usize);
+            let sum: f32 =
+                (y - 4..=y + 4).map(|j| l.rgb[1][j * l.width + x - 4..=j * l.width + x + 4].iter().sum::<f32>()).sum();
+            ratios.push(sum * (scene.white - scene.black) / star.flux[1]);
+        }
+        ratios.sort_by(f32::total_cmp);
+        let typical = ratios[ratios.len() / 2];
+        println!("{sampling:?}: {typical:.3} of true brightness, {} stars", ratios.len());
+        assert!((typical - 1.0).abs() < 0.03);
+    }
+}
+
+/// Light pollution stays with the ground. After a tripod move it falls on other stars, and
+/// without a common sky level the frame borders would show in the stack.
+#[test]
+fn sky_stays_even_after_a_tripod_move() {
+    let mut scene = Scene::phone(1000, 750, 1500, 21);
+    scene.satellite_rate = 0.0;
+    scene.gradient = 1.2;
+    let load = |i: usize| Ok(frame_dng(&scene, if i < 40 { i } else { i + 600 }));
+    let options = Options { sampling: Some(Sampling::Drizzle), ..Default::default() };
+    let s = run(80, &load, &options, &|_, _| {}).unwrap();
+    assert_eq!(s.plan.accepted(), 80);
+
+    let (l, green) = (&s.linear, &s.linear.rgb[1]);
+    let smooth = Surface::fit(green, l.width, l.height);
+    let unit = |block: usize, size: usize| (block * 32 + 16) as f64 / size as f64 - 1.0;
+    let mut uneven = Vec::new();
+    for (by, bx) in (0..l.height / 16).flat_map(|y| (0..l.width / 16).map(move |x| (y, x))) {
+        let mut block: Vec<f32> = (0..256).map(|k| green[(by * 16 + k / 16) * l.width + bx * 16 + k % 16]).collect();
+        block.sort_by(f32::total_cmp);
+        let level = smooth.at(unit(bx, l.width), unit(by, l.height));
+        uneven.push((block[128] as f64 - level).abs() * (scene.white - scene.black) as f64);
+    }
+    uneven.sort_by(f64::total_cmp);
+    let p95 = uneven[uneven.len() * 95 / 100];
+    println!("uneven sky {p95:.2} sensor units");
+    // 1.2 with levelling, 10.3 without.
+    assert!(p95 < 2.0);
 }

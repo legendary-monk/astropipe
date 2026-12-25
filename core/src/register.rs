@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyse::{Analysis, median};
 use crate::geometry::*;
+use crate::surface::Surface;
 use crate::track::{Grid, Sighting, track};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +30,8 @@ pub struct Placement {
     pub weight: f32,
     /// Alignment error in pixels RMS.
     pub error: f32,
+    /// Sky brightness over this frame, per channel.
+    pub gradient: [Surface; 3],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +42,8 @@ pub struct Plan {
     /// Index of the frame that defines the output geometry.
     pub reference: usize,
     pub frames: Vec<Result<Placement, Reject>>,
+    /// Sky brightness that all frames are matched to, in reference coordinates. Mean zero.
+    pub gradient: [Surface; 3],
     /// Largest sky movement at the frame centre, in pixels.
     pub drift: f32,
 }
@@ -148,11 +153,52 @@ pub fn plan(frames: &[Analysis]) -> Result<Plan, String> {
                 if let Some(p) = pose.map(&camera, centre) {
                     drift = drift.max((p[0] - centre[0]).hypot(p[1] - centre[1]));
                 }
-                Ok(Placement { pose, scale: scales[i], weight: quality(i) / typical_quality, error: error as f32 })
+                Ok(Placement {
+                    pose,
+                    scale: scales[i],
+                    weight: quality(i) / typical_quality,
+                    error: error as f32,
+                    gradient: frames[i].gradient,
+                })
             }
         });
     }
-    Ok(Plan { width: size.0, height: size.1, camera, reference, frames: placed, drift: drift as f32 })
+    Ok(Plan {
+        width: size.0,
+        height: size.1,
+        camera,
+        reference,
+        gradient: common_gradient(&placed, &camera, size),
+        frames: placed,
+        drift: drift as f32,
+    })
+}
+
+/// Average sky brightness of all frames, seen in the reference frame.
+///
+/// The gradient stays with the camera or the ground while the stars move. Without a common
+/// level, pixels that received different frames would differ in brightness.
+fn common_gradient(frames: &[Result<Placement, Reject>], camera: &Camera, size: (usize, usize)) -> [Surface; 3] {
+    const STEPS: usize = 12;
+    let (w, h) = (size.0 as f64, size.1 as f64);
+    let mut tiles: [Vec<(f64, f64, f64)>; 3] = Default::default();
+    for i in 0..=STEPS * STEPS + 2 * STEPS {
+        let u = (i % (STEPS + 1)) as f64 / STEPS as f64;
+        let v = (i / (STEPS + 1)) as f64 / STEPS as f64;
+        let (mut sum, mut n) = ([0f64; 3], 0.0);
+        for f in frames.iter().flatten() {
+            let Some(p) = f.pose.map(camera, [u * w, v * h]) else { continue };
+            let (x, y) = (2.0 * p[0] / w - 1.0, 2.0 * p[1] / h - 1.0);
+            if x.abs() <= 1.0 && y.abs() <= 1.0 {
+                (0..3).for_each(|c| sum[c] += f.gradient[c].at(x, y) * f.scale as f64);
+                n += 1.0;
+            }
+        }
+        if n > 0.0 {
+            (0..3).for_each(|c| tiles[c].push((2.0 * u - 1.0, 2.0 * v - 1.0, sum[c] / n)));
+        }
+    }
+    tiles.map(|t| Surface::fit_tiles(&t, 0.0).without_mean())
 }
 
 fn most_common_size(frames: &[Analysis]) -> Option<(usize, usize)> {

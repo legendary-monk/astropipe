@@ -86,14 +86,14 @@ fn subtract_local_mean(map: &mut [f32], w: usize) {
     let mean = |line: &mut dyn FnMut(usize) -> f32, out: &mut [f32]| {
         let n = out.len();
         let mut sum: f64 = (0..R.min(n)).map(|i| line(i) as f64).sum();
-        for i in 0..n {
+        for (i, o) in out.iter_mut().enumerate() {
             if i + R < n {
                 sum += line(i + R) as f64;
             }
             if i > R {
                 sum -= line(i - R - 1) as f64;
             }
-            out[i] = (sum / ((i + R).min(n - 1) - i.saturating_sub(R) + 1) as f64) as f32;
+            *o = (sum / ((i + R).min(n - 1) - i.saturating_sub(R) + 1) as f64) as f32;
         }
     };
     let mut rows = vec![0f32; map.len()];

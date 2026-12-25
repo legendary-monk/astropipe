@@ -10,4 +10,5 @@ pub mod geometry;
 pub mod linear;
 pub mod register;
 pub mod stack;
+pub mod surface;
 mod track;

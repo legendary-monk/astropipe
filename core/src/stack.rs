@@ -1,8 +1,9 @@
 //! Combines aligned frames. Memory use depends on the image size, not on the frame count.
 
 use crate::frame::Frame;
-use crate::geometry::{Camera, Pose};
+use crate::geometry::Camera;
 use crate::register::Placement;
+use crate::surface::Surface;
 
 /// How frame pixels reach the output grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,20 +83,20 @@ impl Strip {
         Strip { width, y0, y1, cells: vec![[Cell::default(); 3]; width * (y1 - y0)] }
     }
 
-    /// Visits one frame. `sky` is the frame's sky level, which becomes zero in the stack.
-    /// Both passes must see the same frames with the same arguments.
+    /// Visits one frame. The typical sky level becomes zero in the stack.
+    /// `gradient` is the common sky brightness from the plan. Both passes must see the same frames with the same arguments.
     pub fn visit(
         &mut self,
         frame: &Frame,
-        sky: [f32; 3],
         camera: &Camera,
+        gradient: &[Surface; 3],
         place: &Placement,
         sampling: Sampling,
         pass: Pass,
     ) {
         match pass {
-            Pass::Add => self.run(frame, sky, camera, place, sampling, Cell::add),
-            Pass::Prune => self.run(frame, sky, camera, place, sampling, Cell::prune),
+            Pass::Add => self.run(frame, camera, gradient, place, sampling, Cell::add),
+            Pass::Prune => self.run(frame, camera, gradient, place, sampling, Cell::prune),
         }
     }
 
@@ -103,15 +104,13 @@ impl Strip {
     fn run(
         &mut self,
         frame: &Frame,
-        sky: [f32; 3],
         camera: &Camera,
+        gradient: &[Surface; 3],
         place: &Placement,
         sampling: Sampling,
         op: impl Fn(&mut Cell, f32, f32) + Copy,
     ) {
         let (w, h) = (frame.width as i32, frame.height as i32);
-        // Sky per Bayer position.
-        let sky4 = frame.pattern.map(|c| sky[c as usize]);
         let greens: Vec<(i32, i32)> =
             (0..4).filter(|&i| frame.pattern[i] == 1).map(|i| (i as i32 & 1, i as i32 >> 1)).collect();
         let find = |c: u8| {
@@ -120,12 +119,16 @@ impl Strip {
         };
         let lattices = [(0usize, find(0)), (1, greens[0]), (1, greens[greens.len() - 1]), (2, find(2))];
 
-        let mut top = grid_row(camera, &place.pose, self.width, self.y0);
+        let corners = |y: usize| -> Vec<Option<Corner>> {
+            (0..=self.width.div_ceil(BLOCK))
+                .map(|i| Corner::new(camera, gradient, place, frame, [(i * BLOCK) as f64, y as f64]))
+                .collect()
+        };
+        let mut top = corners(self.y0);
         for by in (self.y0..self.y1).step_by(BLOCK) {
-            let low = grid_row(camera, &place.pose, self.width, by + BLOCK);
-            for (bx, corners) in top.windows(2).zip(low.windows(2)).enumerate() {
-                let (Some(a), Some(b), Some(c), Some(d)) = (corners.0[0], corners.0[1], corners.1[0], corners.1[1])
-                else {
+            let low = corners(by + BLOCK);
+            for (bx, (upper, lower)) in top.windows(2).zip(low.windows(2)).enumerate() {
+                let (Some(a), Some(b), Some(c), Some(d)) = (&upper[0], &upper[1], &lower[0], &lower[1]) else {
                     continue;
                 };
                 let x0 = bx * BLOCK;
@@ -133,9 +136,9 @@ impl Strip {
                 for y in by..(by + BLOCK).min(self.y1) {
                     let t = (y - by) as f32 / BLOCK as f32;
                     let mix = |p: f32, q: f32| p + (q - p) * t;
-                    let (mut sx, mut sy) = (mix(a[0], c[0]), mix(a[1], c[1]));
-                    let dx = (mix(b[0], d[0]) - sx) / BLOCK as f32;
-                    let dy = (mix(b[1], d[1]) - sy) / BLOCK as f32;
+                    let left: [f32; 5] = std::array::from_fn(|i| mix(a.0[i], c.0[i]));
+                    let step: [f32; 5] = std::array::from_fn(|i| (mix(b.0[i], d.0[i]) - left[i]) / BLOCK as f32);
+                    let [mut sx, mut sy, mut sky @ ..] = left;
                     let start = (y - self.y0) * self.width + x0;
                     for cell in &mut self.cells[start..start + columns] {
                         match sampling {
@@ -149,7 +152,7 @@ impl Strip {
                                     let near = (1.0 - (sx - px).abs()) * (1.0 - (sy - py).abs());
                                     if v.is_finite() {
                                         let c = frame.pattern[at] as usize;
-                                        op(&mut cell[c], (v - sky4[at]) * place.scale, near * 1.78 * place.weight);
+                                        op(&mut cell[c], v * place.scale - sky[c], near * 1.78 * place.weight);
                                     }
                                 }
                             }
@@ -162,13 +165,14 @@ impl Strip {
                                 }
                                 for (c, (v, n)) in sum.into_iter().enumerate() {
                                     if n > 0.3 {
-                                        op(&mut cell[c], (v / n - sky[c]) * place.scale, place.weight);
+                                        op(&mut cell[c], v / n * place.scale - sky[c], place.weight);
                                     }
                                 }
                             }
                         }
-                        sx += dx;
-                        sy += dy;
+                        sx += step[0];
+                        sy += step[1];
+                        (0..3).for_each(|c| sky[c] += step[2 + c]);
                     }
                 }
             }
@@ -195,11 +199,24 @@ pub struct Sample {
     pub weight: f32,
 }
 
-/// Frame positions of one row of block corners.
-fn grid_row(camera: &Camera, pose: &Pose, width: usize, y: usize) -> Vec<Option<[f32; 2]>> {
-    (0..=width.div_ceil(BLOCK))
-        .map(|i| pose.map(camera, [(i * BLOCK) as f64, y as f64]).map(|p| p.map(|v| v as f32)))
-        .collect()
+/// Values that change slowly over the image: position in the frame (x, y), then the
+/// brightness to subtract from red, green and blue.
+struct Corner([f32; 5]);
+
+impl Corner {
+    fn new(camera: &Camera, common: &[Surface; 3], place: &Placement, frame: &Frame, at: [f64; 2]) -> Option<Self> {
+        let p = place.pose.map(camera, at)?;
+        let (w, h) = (frame.width as f64, frame.height as f64);
+        let unit = |p: [f64; 2]| {
+            // Slightly outside the frame the polynomial is not reliable.
+            ((2.0 * p[0] / w - 1.0).clamp(-1.1, 1.1), (2.0 * p[1] / h - 1.0).clamp(-1.1, 1.1))
+        };
+        let (here, there) = (unit(at), unit(p));
+        let sky = |c: usize| {
+            (place.gradient[c].at(there.0, there.1) * place.scale as f64 - common[c].at(here.0, here.1)) as f32
+        };
+        Some(Corner([p[0] as f32, p[1] as f32, sky(0), sky(1), sky(2)]))
+    }
 }
 
 /// Weighted sum and weight on the sub-grid of one Bayer position.
