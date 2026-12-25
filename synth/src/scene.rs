@@ -73,7 +73,7 @@ impl Scene {
                 continue;
             }
             // Star counts grow by a factor of about 3 per magnitude.
-            let total = 700.0 * rng.uniform().max(1e-3).powf(-1.0) as f32;
+            let total = 90.0 * rng.uniform().max(1e-3).powf(-1.0) as f32;
             let warm = rng.uniform() as f32;
             let flux = [total * (0.35 + 0.4 * warm), total, total * (0.85 - 0.45 * warm)];
             list.push(Star { dir, flux });
