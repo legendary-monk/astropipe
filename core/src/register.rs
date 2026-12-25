@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::analyse::{Analysis, median};
 use crate::frame::Source;
 use crate::geometry::*;
+use crate::rounding::Rounding;
+use crate::skymap::{SkyMap, camera_background, certainty};
 use crate::surface::Surface;
 use crate::track::{Grid, Sighting, track};
 
@@ -33,7 +35,7 @@ pub struct Placement {
     pub error: f32,
     /// Noise of the unscaled frame, per channel.
     pub noise: [f32; 3],
-    /// Sky brightness over this frame, per channel.
+    /// Smooth sky brightness over this frame, without the camera background.
     pub gradient: [Surface; 3],
 }
 
@@ -47,13 +49,22 @@ pub struct Plan {
     pub frames: Vec<Result<Placement, Reject>>,
     /// Sky brightness that all frames are matched to, in reference coordinates. Mean zero.
     pub gradient: [Surface; 3],
-    /// Largest sky movement at the frame centre, in pixels.
+    /// Background that belongs to the camera, in frame coordinates.
+    pub camera_sky: SkyMap,
+    /// Error from the whole numbers in the file.
+    pub rounding: Rounding,
+    /// Length of the path of the sky across the frame centre, in pixels.
     pub drift: f32,
     /// Camera data of the reference frame. Other files can hold different settings.
     pub source: Source,
 }
 
 impl Plan {
+    /// See [`certainty`].
+    pub fn certainty(&self) -> f32 {
+        certainty(self.drift, self.width)
+    }
+
     /// The sky moved far enough to tell sensor offsets from faint stars.
     pub fn moving(&self) -> bool {
         self.drift > 20.0
@@ -178,7 +189,7 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
     let typical_quality = median(&mut all);
 
     let centre = [size.0 as f64 / 2.0, size.1 as f64 / 2.0];
-    let mut drift = 0f64;
+    let mut path = [centre, centre];
     let mut placed = Vec::with_capacity(frames.len());
     for i in 0..frames.len() {
         placed.push(match reject[i] {
@@ -186,7 +197,10 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
             None => {
                 let (pose, error) = poses[&i];
                 if let Some(p) = pose.map(&camera, centre) {
-                    drift = drift.max((p[0] - centre[0]).hypot(p[1] - centre[1]));
+                    for i in 0..2 {
+                        path[0][i] = path[0][i].min(p[i]);
+                        path[1][i] = path[1][i].max(p[i]);
+                    }
                 }
                 Ok(Placement {
                     pose,
@@ -194,10 +208,25 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
                     weight: quality(i) / typical_quality,
                     error: error as f32,
                     noise: frames[i].noise,
-                    gradient: frames[i].gradient,
+                    gradient: Default::default(),
                 })
             }
         });
+    }
+    let drift = (path[1][0] - path[0][0]).hypot(path[1][1] - path[0][1]);
+    let used: Vec<&SkyMap> = placed.iter().zip(frames).filter(|(p, _)| p.is_ok()).map(|(_, f)| &f.map).collect();
+    let source = &frames[reference].source;
+    let (camera_sky, rounding) =
+        camera_background(&used, size.0, size.1, frames[reference].noise, drift as f32, source);
+    for (p, f) in placed.iter_mut().zip(frames) {
+        if let Ok(p) = p {
+            // The rounding error depends on the level, and the level on the rounding error.
+            p.gradient = f.map.gradient(&camera_sky, size.0, size.1, f.noise);
+            for _ in 0..2 {
+                let fixed = rounding.background(&camera_sky, &p.gradient, source, size.0, size.1);
+                p.gradient = f.map.gradient(&fixed, size.0, size.1, f.noise);
+            }
+        }
     }
     Ok(Plan {
         width: size.0,
@@ -206,8 +235,10 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
         reference,
         gradient: common_gradient(&placed, &camera, size),
         frames: placed,
+        camera_sky,
+        rounding,
         drift: drift as f32,
-        source: frames[reference].source.clone(),
+        source: source.clone(),
     })
 }
 

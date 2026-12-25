@@ -171,3 +171,48 @@ fn sky_stays_even_after_a_tripod_move() {
     // 1.2 with levelling, 10.3 without.
     assert!(p95 < 2.0);
 }
+
+/// Lens shading and rounded values together: the sky must not show a bright centre, bright
+/// corners or coloured rings. The nebula must stay.
+#[test]
+fn phone_sessions_give_an_even_sky() {
+    for shading_map in [false, true] {
+        let mut scene = Scene::real_phone(1600, 1200, 1500, 31);
+        scene.glows.truncate(1);
+        scene.glows[0].level = [4.0, 1.5, 1.5];
+        scene.shading_map = shading_map;
+        let s = stack(&scene, 60, Options::default());
+        assert_eq!(s.plan.accepted(), 60);
+        let nebula = scene.project(scene.glows[0].dir, s.plan.reference).unwrap();
+        let nebula = [0, 1].map(|i| (nebula[i] - s.linear.origin[i] as f64) as usize);
+        let p = astro_core::edit::Edit::new(s.linear).develop(&Default::default());
+
+        // Typical colour of blocks of 40 pixels.
+        let block = |x0: usize, y0: usize| {
+            [0, 1, 2].map(|c| {
+                let mut v: Vec<u16> =
+                    (0..1600).map(|i| p.rgb[((y0 + i / 40) * p.width + x0 + i % 40) * 3 + c]).collect();
+                v.sort();
+                v[800] as f32 / 65535.0
+            })
+        };
+        let (mut light, mut tint) = (Vec::new(), Vec::new());
+        for y in (0..p.height - 40).step_by(40) {
+            for x in (0..p.width - 40).step_by(40) {
+                if x.abs_diff(nebula[0]) > 200 || y.abs_diff(nebula[1]) > 200 {
+                    let [r, g, b] = block(x, y);
+                    light.push((r + g + b) / 3.0);
+                    tint.push(r.max(g).max(b) - r.min(g).min(b));
+                }
+            }
+        }
+        light.sort_by(f32::total_cmp);
+        tint.sort_by(f32::total_cmp);
+        let n = light.len();
+        let (spread, tint) = (light[n * 98 / 100] - light[n * 2 / 100], tint[n * 98 / 100]);
+        let [r, g, _] = block(nebula[0] - 20, nebula[1] - 20);
+        println!("map {shading_map}: sky spread {spread:.3}, tint {tint:.3}, nebula {r:.2} {g:.2}");
+        assert!(spread < 0.03 && tint < 0.01);
+        assert!(r > light[n / 2] + 0.15 && r > g + 0.1);
+    }
+}

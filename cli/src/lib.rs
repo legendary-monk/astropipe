@@ -65,7 +65,7 @@ pub fn run(
     }
 
     let plan = plan(&measured)?;
-    let defects = stats.finish(plan.moving());
+    let defects = stats.finish(plan.moving(), plan.certainty());
     let sampling = options.sampling.unwrap_or(Sampling::for_frames(plan.accepted()));
 
     let threads = rayon::current_num_threads();
@@ -91,7 +91,7 @@ pub fn run(
             strips.par_iter_mut().for_each(|strip| {
                 for (&i, frame) in ids.iter().zip(&frames) {
                     if let Ok(place) = &plan.frames[i] {
-                        strip.visit(frame, &plan.camera, &plan.gradient, place, sampling, pass);
+                        strip.visit(frame, &plan, place, sampling, pass);
                     }
                 }
             });

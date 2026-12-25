@@ -43,8 +43,8 @@ impl SensorStats {
     }
 
     /// `moving`: the sky drifted by many pixels, so small constant offsets are sensor
-    /// offsets and not faint stars.
-    pub fn finish(self, moving: bool) -> Defects {
+    /// offsets and not faint stars. `sure`: see [`crate::skymap::certainty`].
+    pub fn finish(self, moving: bool, sure: f32) -> Defects {
         if self.frames < MIN_FRAMES {
             return Defects::default();
         }
@@ -56,34 +56,38 @@ impl SensorStats {
         let len = map.len();
         let hot: Vec<u32> = (w..len.saturating_sub(w))
             .filter(|&i| {
-                let v = map[i].abs();
-                v > 2.0 && {
-                    let beside = [map[i - 1], map[i + 1], map[i - w], map[i + w]];
-                    // Median, so two adjacent hot pixels are both found.
-                    let mut sorted = beside.map(f32::abs);
-                    sorted.sort_by(f32::total_cmp);
-                    (sorted[1] + sorted[2]) / 2.0 < 0.2 * v
-                }
+                // Same colour, so rounding offsets between the colours do not matter.
+                let near = |d: isize| map.get((i as isize + d) as usize).copied().unwrap_or(0.0);
+                let step = 2 * w as isize;
+                let mut beside = [near(-2), near(2), near(-step), near(step)];
+                beside.sort_by(f32::total_cmp);
+                // Median, so two hot pixels close to each other are both found.
+                let level = (beside[1] + beside[2]) / 2.0;
+                (map[i] - level).abs() > 2.0 && beside[2] - beside[1] < 1.0
             })
             .map(|i| i as u32)
             .collect();
 
         if moving {
-            subtract_local_mean(&mut map, w);
+            let smooth = split_local_mean::<8>(&mut map, w);
+            let fine = split_local_mean::<2>(&mut map, w);
             // Keep only offsets well above their own uncertainty. Pure noise becomes zero.
-            let floor = 6.0 / n;
-            map.iter_mut().for_each(|v| *v *= (1.0 - floor / (*v * *v).max(1e-12)).max(0.0));
+            let keep = |v: f32, floor: f32| v * (1.0 - floor / (v * v).max(1e-12)).max(0.0);
+            for ((v, s), f) in map.iter_mut().zip(smooth).zip(fine) {
+                // About 6 pixels of one colour share the `fine` value.
+                *v = keep(*v, 6.0 / n) + sure * (s + keep(f, 10.0 / (6.0 * n)));
+            }
         } else {
             map = Vec::new();
         }
-        Defects { hot, offset: map.into_iter().map(|v| (v * STEPS).round() as i8).collect() }
+        Defects { hot, offset: map.into_iter().map(|v| (v * STEPS).round().clamp(-127.0, 127.0) as i8).collect() }
     }
 }
 
-/// Removes everything wider than a few pixels. A drifting nebula leaves a soft trace in the
-/// map, while real sensor offsets change from pixel to pixel or from row to row.
-fn subtract_local_mean(map: &mut [f32], w: usize) {
-    const R: usize = 8;
+/// Moves everything wider than about `2 * R` pixels to the returned map. Real sensor offsets change
+/// from pixel to pixel or from row to row. The smooth rest holds the edges of rounding rings,
+/// and soft traces of small nebulae when the sky did not drift far.
+fn split_local_mean<const R: usize>(map: &mut [f32], w: usize) -> Vec<f32> {
     let h = map.len() / w;
     let mean = |line: &mut dyn FnMut(usize) -> f32, out: &mut [f32]| {
         let n = out.len();
@@ -102,6 +106,7 @@ fn subtract_local_mean(map: &mut [f32], w: usize) {
     for (src, dst) in map.chunks(w).zip(rows.chunks_mut(w)) {
         mean(&mut |i| src[i], dst);
     }
+    let mut smooth = vec![0f32; map.len()];
     // Sum over rows, one whole row at a time.
     let mut sum = vec![0f64; w];
     let add = |sum: &mut [f64], y: usize, k: f64| {
@@ -116,8 +121,12 @@ fn subtract_local_mean(map: &mut [f32], w: usize) {
             add(&mut sum, y - R - 1, -1.0);
         }
         let n = ((y + R).min(h - 1) - y.saturating_sub(R) + 1) as f64;
-        map[y * w..][..w].iter_mut().zip(&sum).for_each(|(m, s)| *m -= (s / n) as f32);
+        for ((m, s), o) in map[y * w..][..w].iter_mut().zip(&sum).zip(&mut smooth[y * w..]) {
+            *o = (s / n) as f32;
+            *m -= *o;
+        }
     }
+    smooth
 }
 
 #[derive(Debug, Clone, Default)]
