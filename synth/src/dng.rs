@@ -1,0 +1,116 @@
+//! Minimal uncompressed Bayer DNG writer, enough to exercise the real decoder.
+
+pub struct Dng<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub data: &'a [u16],
+    /// TIFF CFA codes (0 red, 1 green, 2 blue), row by row.
+    pub pattern: [u8; 4],
+    pub black: u16,
+    pub white: u16,
+    pub exposure_s: f32,
+    pub iso: u16,
+}
+
+enum Val {
+    Byte(Vec<u8>),
+    Ascii(&'static str),
+    Short(Vec<u16>),
+    Long(Vec<u32>),
+    Rational(Vec<(u32, u32)>),
+    SRational(Vec<(i32, i32)>),
+}
+
+impl Val {
+    fn encode(&self) -> (u16, u32, Vec<u8>) {
+        match self {
+            Val::Byte(v) => (1, v.len() as u32, v.clone()),
+            Val::Ascii(s) => (2, s.len() as u32 + 1, [s.as_bytes(), &[0]].concat()),
+            Val::Short(v) => (3, v.len() as u32, v.iter().flat_map(|x| x.to_le_bytes()).collect()),
+            Val::Long(v) => (4, v.len() as u32, v.iter().flat_map(|x| x.to_le_bytes()).collect()),
+            Val::Rational(v) => {
+                (5, v.len() as u32, v.iter().flat_map(|(n, d)| [n.to_le_bytes(), d.to_le_bytes()].concat()).collect())
+            }
+            Val::SRational(v) => {
+                (10, v.len() as u32, v.iter().flat_map(|(n, d)| [n.to_le_bytes(), d.to_le_bytes()].concat()).collect())
+            }
+        }
+    }
+}
+
+/// Appends one IFD at the end of `out`. Returns its offset.
+fn write_ifd(out: &mut Vec<u8>, mut tags: Vec<(u16, Val)>) -> u32 {
+    tags.sort_by_key(|t| t.0);
+    let start = out.len() as u32;
+    let mut extra_at = start + 2 + 12 * tags.len() as u32 + 4;
+    let mut extra = Vec::new();
+    out.extend((tags.len() as u16).to_le_bytes());
+    for (tag, val) in &tags {
+        let (kind, count, mut bytes) = val.encode();
+        out.extend(tag.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        if bytes.len() <= 4 {
+            bytes.resize(4, 0);
+            out.extend(bytes);
+        } else {
+            bytes.resize(bytes.len().next_multiple_of(2), 0);
+            out.extend(extra_at.to_le_bytes());
+            extra_at += bytes.len() as u32;
+            extra.extend(bytes);
+        }
+    }
+    out.extend(0u32.to_le_bytes());
+    out.extend(extra);
+    start
+}
+
+pub fn encode(d: &Dng) -> Vec<u8> {
+    assert_eq!(d.data.len(), d.width * d.height);
+    let mut out = Vec::with_capacity(d.data.len() * 2 + 1024);
+    out.extend(b"II");
+    out.extend(42u16.to_le_bytes());
+    out.extend(0u32.to_le_bytes()); // Patched below.
+    let pixels_at = out.len() as u32;
+    out.extend(d.data.iter().flat_map(|v| v.to_le_bytes()));
+
+    let exif = write_ifd(
+        &mut out,
+        vec![
+            (33434, Val::Rational(vec![((d.exposure_s * 1000.0) as u32, 1000)])),
+            (34855, Val::Short(vec![d.iso])),
+            (36867, Val::Ascii("2026:01:01 22:00:00")),
+            (37386, Val::Rational(vec![(4710, 1000)])),
+        ],
+    );
+    let root = write_ifd(
+        &mut out,
+        vec![
+            (254, Val::Long(vec![0])),
+            (256, Val::Long(vec![d.width as u32])),
+            (257, Val::Long(vec![d.height as u32])),
+            (258, Val::Short(vec![16])),
+            (259, Val::Short(vec![1])),
+            (262, Val::Short(vec![32803])),
+            (271, Val::Ascii("Synthetic")),
+            (272, Val::Ascii("Star Field")),
+            (273, Val::Long(vec![pixels_at])),
+            (274, Val::Short(vec![1])),
+            (277, Val::Short(vec![1])),
+            (278, Val::Long(vec![d.height as u32])),
+            (279, Val::Long(vec![d.data.len() as u32 * 2])),
+            (33421, Val::Short(vec![2, 2])),
+            (33422, Val::Byte(d.pattern.to_vec())),
+            (34665, Val::Long(vec![exif])),
+            (50706, Val::Byte(vec![1, 4, 0, 0])),
+            (50708, Val::Ascii("Synthetic Star Field")),
+            (50714, Val::Short(vec![d.black])),
+            (50717, Val::Short(vec![d.white])),
+            (50721, Val::SRational([1, 0, 0, 0, 1, 0, 0, 0, 1].map(|n| (n, 1)).to_vec())),
+            (50728, Val::Rational(vec![(1, 2), (1, 1), (2, 3)])),
+            (50778, Val::Short(vec![21])),
+        ],
+    );
+    out[4..8].copy_from_slice(&root.to_le_bytes());
+    out
+}

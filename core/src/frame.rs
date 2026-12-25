@@ -1,0 +1,40 @@
+//! One decoded exposure, held in linear light.
+
+use serde::{Deserialize, Serialize};
+
+/// Shooting data read from the file. Missing values stay `None`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Meta {
+    pub make: String,
+    pub model: String,
+    pub exposure_s: Option<f32>,
+    pub iso: Option<u32>,
+    pub focal_mm: Option<f32>,
+    pub taken_at: Option<String>,
+    /// Sensor bit depth, black level and white level, before scaling.
+    pub bits: usize,
+    pub black: f32,
+    pub white: f32,
+}
+
+/// Bayer frame. Values are linear: 0 is the black level, 1 is saturation.
+///
+/// Values can be slightly negative. Clipping them would bias the stacked sky level.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<f32>,
+    /// Channel (0 red, 1 green, 2 blue) at `(y % 2) * 2 + x % 2`.
+    pub pattern: [u8; 4],
+    /// Camera white balance multipliers, green normalised to 1.
+    pub wb: [f32; 3],
+    pub meta: Meta,
+}
+
+impl Frame {
+    #[inline]
+    pub fn channel_at(&self, x: usize, y: usize) -> usize {
+        self.pattern[(y & 1) * 2 + (x & 1)] as usize
+    }
+}

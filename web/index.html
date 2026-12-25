@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0b0e14" />
+    <title>astro-pipe phone test</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Phone test</h1>
+      <p>Checks if this phone can decode and stack hundreds of RAW frames. Photos stay on the phone.</p>
+      <ol>
+        <li>Select 5 to 200 RAW (DNG) photos. Any scene works.</li>
+        <li>Start the test. Keep the screen on.</li>
+        <li>Copy the report and paste it in the chat.</li>
+      </ol>
+      <label class="button" for="files">Select photos</label>
+      <input id="files" type="file" multiple />
+      <p id="picked" aria-live="polite">No photos selected.</p>
+      <button id="start" disabled>Start test of 200 frames</button>
+      <progress id="bar" max="200" value="0" hidden></progress>
+      <p id="status" role="status"></p>
+      <section id="result" hidden>
+        <h2>Report</h2>
+        <pre id="report" tabindex="0"></pre>
+        <button id="copy">Copy report</button>
+      </section>
+    </main>
+    <script type="module" src="/src/probe.ts"></script>
+  </body>
+</html>

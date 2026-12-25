@@ -1,0 +1,18 @@
+:root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #0b0e14; color: #dfe4ee; }
+body { margin: 0; }
+main { max-width: 36rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
+h1 { font-size: 1.6rem; margin: 0 0 .5rem; }
+h2 { font-size: 1.1rem; }
+ol { padding-left: 1.25rem; }
+button, .button {
+  display: block; box-sizing: border-box; width: 100%; min-height: 3rem; padding: .75rem 1rem;
+  border: 1px solid #4b5872; border-radius: .5rem; background: #1a2130; color: inherit;
+  font: inherit; font-weight: 600; text-align: center; cursor: pointer;
+}
+button#start { background: #f0b45a; border-color: #f0b45a; color: #17110a; }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible, input:focus-visible + p { outline: 2px solid #8fc1ff; outline-offset: 2px; }
+/* Visually hidden, still reachable by keyboard and screen reader. */
+input[type="file"] { position: absolute; width: 1px; height: 1px; opacity: 0; }
+progress { width: 100%; height: .75rem; margin-top: 1rem; accent-color: #f0b45a; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #131824; padding: .75rem; border-radius: .5rem; font-size: .8rem; }
