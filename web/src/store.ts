@@ -32,7 +32,7 @@ export type Session = {
   summary: Summary;
 };
 
-export type Result = Finished & { dir: string; area: { x: number; y: number }; summary: Summary };
+export type Result = Finished & { dir: string; area: { x: number; y: number }; summary: Summary; /** Name of the opened file. Absent for a stack made here. */ imported?: string };
 export type State = { session?: Session; result?: Result };
 
 const root = () => navigator.storage.getDirectory();

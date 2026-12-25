@@ -1,7 +1,7 @@
 {
   "name": "astro-pipe",
   "short_name": "astro-pipe",
-  "description": "Stacks and edits star photos on your phone",
+  "description": "Photo editor for the night sky",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0f1a2e",

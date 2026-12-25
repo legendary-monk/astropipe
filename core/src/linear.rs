@@ -21,6 +21,9 @@ pub struct Linear {
     pub variance: [Vec<f32>; 3],
     pub frames: usize,
     pub source: Source,
+    /// The values come from a finished picture such as a JPEG.
+    #[serde(default)]
+    pub finished: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +76,16 @@ impl Linear {
     pub fn new(area: &Rect, frames: usize, source: Source) -> Self {
         let plane = || [0; 3].map(|_| vec![0f32; area.width * area.height]);
         let origin = [area.x, area.y];
-        Linear { width: area.width, height: area.height, origin, rgb: plane(), variance: plane(), frames, source }
+        Linear {
+            width: area.width,
+            height: area.height,
+            origin,
+            rgb: plane(),
+            variance: plane(),
+            frames,
+            source,
+            finished: false,
+        }
     }
 
     /// Planes 0 to 2 hold the colours, planes 3 to 5 their variances.

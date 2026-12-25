@@ -18,6 +18,11 @@ impl Surface {
 
     /// Fits the sky of a finished stack.
     pub fn fit(plane: &[f32], w: usize, h: usize) -> Self {
+        Self::fit_tiles(&Self::tiles(plane, w, h), 0.0)
+    }
+
+    /// Sky level in 32 x 24 parts of a picture, with positions from -1 to 1.
+    pub fn tiles(plane: &[f32], w: usize, h: usize) -> Vec<(f64, f64, f64)> {
         const COLS: usize = 32;
         const ROWS: usize = 24;
         let mut tiles = Vec::with_capacity(COLS * ROWS);
@@ -40,7 +45,7 @@ impl Surface {
             }
         }
 
-        Self::fit_tiles(&tiles, 0.0)
+        tiles
     }
 
     /// Fits levels at positions from -1 to 1. Ignores tiles that are brighter than the
@@ -49,11 +54,20 @@ impl Surface {
     /// `error` is the typical error of one level. RAW values are integers, so all levels of
     /// an even sky can be equal. Their scatter alone would then reject every other tile.
     pub fn fit_tiles(tiles: &[(f64, f64, f64)], error: f64) -> Self {
+        Self::fit_terms(tiles, error, Self::TERMS)
+    }
+
+    /// The same with a plane, for a sky that has no curves of its own.
+    pub fn fit_plane(tiles: &[(f64, f64, f64)], error: f64) -> Self {
+        Self::fit_terms(tiles, error, 3)
+    }
+
+    fn fit_terms(tiles: &[(f64, f64, f64)], error: f64, most: usize) -> Self {
         let mut s = Surface([0.0; Self::TERMS]);
         let mut weight = vec![1f64; tiles.len()];
         for round in 0..12 {
             // Start with a plane. Curved terms could otherwise follow a nebula.
-            let terms = [3, 3, 6, 6][..].get(round).copied().unwrap_or(Self::TERMS);
+            let terms = [3, 3, 6, 6][..].get(round).copied().unwrap_or(Self::TERMS).min(most);
             let mut a = [[0f64; Self::TERMS]; Self::TERMS];
             let mut b = [0f64; Self::TERMS];
             for (&(x, y, v), &k) in tiles.iter().zip(&weight) {
@@ -88,6 +102,12 @@ impl Surface {
 
     pub fn scaled(&self, k: f32) -> Self {
         Surface(self.0.map(|v| v * k as f64))
+    }
+
+    /// Blend with another surface: 0 is this one, 1 is the other.
+    pub fn mix(&self, other: &Self, amount: f32) -> Self {
+        let k = amount as f64;
+        Surface(std::array::from_fn(|i| self.0[i] * (1.0 - k) + other.0[i] * k))
     }
 
     /// Mean over the image. Odd terms cancel.

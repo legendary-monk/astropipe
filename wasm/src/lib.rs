@@ -252,6 +252,11 @@ impl Master {
         Ok(Master(Linear::new(&parse(area)?, plan.accepted(), plan.source.clone())))
     }
 
+    /// Opens one picture of any supported format.
+    pub fn open(file: Inbox) -> Outcome<Master> {
+        astro_core::import::open(file.0).map(Master).map_err(fail)
+    }
+
     /// Empty stack with the header of a saved one. The planes come from the saved file.
     pub fn from_header(header: &str) -> Outcome<Master> {
         let mut l: Linear = parse(header)?;
@@ -318,9 +323,22 @@ impl Darkroom {
         Darkroom(self.0.reduced(factor))
     }
 
-    /// Preview pixels, 8-bit RGBA.
+    /// Width, height and histogram as 32-bit numbers, then the preview pixels as 8-bit RGBA.
     pub fn render(&self, look: &str) -> Outcome<Vec<u8>> {
-        Ok(self.0.render(&parse::<Look>(look)?).rgba8())
+        let p = self.0.render(&parse::<Look>(look)?);
+        let mut out = Vec::with_capacity(8 + p.histogram.len() * 4 + p.width * p.height * 4);
+        out.extend([p.width as u32, p.height as u32].iter().chain(&p.histogram).flat_map(|v| v.to_le_bytes()));
+        out.extend(p.rgba8());
+        Ok(out)
+    }
+
+    /// The picture before editing, as JPEG.
+    pub fn original(self) -> Outcome<Vec<u8>> {
+        export::jpeg(&self.0.original()).map_err(fail)
+    }
+
+    pub fn has_flat(&self) -> bool {
+        self.0.has_flat()
     }
 
     pub fn jpeg(self, look: &str) -> Outcome<Vec<u8>> {

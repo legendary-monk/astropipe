@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#0f1a2e" />
-    <meta name="description" content="Stacks and edits star photos on your phone. Photos are never uploaded." />
+    <meta name="description" content="Photo editor made for astrophotography. Photos are never uploaded." />
     <title>astro-pipe</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
@@ -13,8 +13,14 @@
   <body>
     <main id="home" class="screen">
       <canvas class="trails" id="home-trails" aria-hidden="true"></canvas>
-      <h1>One clean picture from all your star photos</h1>
-      <p>Select all RAW photos of one session. The app aligns the stars, removes noise and satellites, and edits the picture. Your photos stay on this phone.</p>
+      <h1>The photo editor for the night sky</h1>
+      <p>Open a stacked picture or a single photo. The app removes light pollution and dark corners, balances the colours on the stars, and gives you tools that only star photos need. Your photos stay on this phone.</p>
+
+      <label class="button primary" for="picture">Open a picture</label>
+      <input id="picture" type="file" />
+      <p id="problem" class="problem" role="alert" hidden></p>
+      <button id="last" hidden>Continue with last picture</button>
+      <p class="small">JPEG, PNG, TIFF, FITS, or RAW (DNG). TIFF and FITS keep the most detail. A new picture replaces the last one.</p>
 
       <section id="unfinished" hidden>
         <h2>Unfinished session</h2>
@@ -24,11 +30,12 @@
         <button class="quiet" id="discard">Delete unfinished session</button>
       </section>
 
-      <label class="button primary" id="pick" for="files">Select photos</label>
-      <input id="files" type="file" multiple />
-      <p id="problem" class="problem" role="alert" hidden></p>
-      <button id="last" hidden>Open last picture</button>
-
+      <details id="stacking">
+        <summary>No stacked picture yet?</summary>
+        <p>Select all RAW photos of one session. The app aligns the stars and combines the photos into one clean picture.</p>
+        <label class="button" id="pick" for="files">Stack RAW photos</label>
+        <input id="files" type="file" multiple />
+      </details>
       <details>
         <summary>How to take good photos</summary>
         <ul>
@@ -56,34 +63,35 @@
     </main>
 
     <main id="result" hidden>
-      <div class="picture">
-        <canvas id="view" role="img" aria-label="Finished picture"></canvas>
-        <img id="before" alt="One photo before stacking" hidden />
+      <div class="picture" id="stage">
+        <div id="sheet">
+          <canvas id="view" role="img" aria-label="Your picture"></canvas>
+          <canvas id="before" role="img" aria-label="Picture before editing" hidden></canvas>
+          <div id="crop" hidden>
+            <button class="corner" data-corner="lt" aria-label="Top left corner"></button>
+            <button class="corner" data-corner="rt" aria-label="Top right corner"></button>
+            <button class="corner" data-corner="lb" aria-label="Bottom left corner"></button>
+            <button class="corner" data-corner="rb" aria-label="Bottom right corner"></button>
+          </div>
+        </div>
         <p id="busy" role="status"></p>
       </div>
-      <div class="screen">
-        <button id="compare">Hold to see one photo</button>
-        <p id="facts"></p>
-        <form id="sliders">
-          <label for="stretch">Faint detail</label>
-          <input type="range" id="stretch" min="0" max="1" step="0.02" />
-          <label for="background">Light pollution removal</label>
-          <input type="range" id="background" min="0" max="1" step="0.02" />
-          <label for="colour">Colour</label>
-          <input type="range" id="colour" min="0" max="1" step="0.02" />
-          <label for="noise">Noise reduction</label>
-          <input type="range" id="noise" min="0" max="1" step="0.02" />
-          <label for="stars">Star size</label>
-          <input type="range" id="stars" min="0" max="1" step="0.02" />
-          <button class="quiet" type="reset">Reset to automatic</button>
-        </form>
+      <div class="panel">
+        <div class="bar">
+          <button id="undo">Undo</button>
+          <button id="redo">Redo</button>
+          <button id="compare">Hold for before</button>
+        </div>
+        <div class="tabs" id="tabs" role="tablist" aria-label="Tools"></div>
+        <form id="sliders"></form>
         <button class="primary" id="save-jpeg" data-kind="jpeg">Save picture</button>
         <button id="share" hidden>Share picture</button>
         <details>
           <summary>Files for other editors</summary>
           <button data-kind="tiff">Save edited picture as 16-bit TIFF</button>
-          <button data-kind="fits">Save unedited stack as FITS</button>
+          <button data-kind="fits">Save unedited picture as FITS</button>
         </details>
+        <p id="facts"></p>
         <details id="result-rejects" hidden>
           <summary></summary>
           <ul class="files"></ul>
@@ -93,7 +101,7 @@
           <pre id="report" tabindex="0"></pre>
           <button id="copy">Copy report</button>
         </details>
-        <button class="quiet" id="new">Start a new session</button>
+        <button class="quiet" id="new">Open another picture</button>
       </div>
     </main>
     <script type="module" src="/src/main.ts"></script>
