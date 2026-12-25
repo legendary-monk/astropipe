@@ -7,9 +7,12 @@
     "dev": "vite",
     "check": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "e2e": "node e2e/run.mjs"
   },
   "devDependencies": {
+    "@fontsource-variable/jost": "^5.3.1",
+    "playwright": "1.63.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"
   }

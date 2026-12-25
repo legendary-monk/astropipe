@@ -1,26 +1,29 @@
 //! The finished stack in linear light, before any editing.
 
-use crate::frame::{Frame, Meta};
-use crate::stack::Sample;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone)]
+use crate::analyse::median;
+use crate::frame::{Frame, Source};
+use crate::stack::COVER;
+
+/// Description of a stack. Together with the planes it is the whole result.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Linear {
     pub width: usize,
     pub height: usize,
     /// Position of the top left pixel in the reference frame.
     pub origin: [usize; 2],
     /// Red, green and blue planes. Zero is the typical sky level.
+    #[serde(skip)]
     pub rgb: [Vec<f32>; 3],
     /// Variance of each value.
+    #[serde(skip)]
     pub variance: [Vec<f32>; 3],
-    /// Camera white balance multipliers.
-    pub wb: [f32; 3],
-    pub to_srgb: Option<[[f32; 3]; 3]>,
     pub frames: usize,
-    pub meta: Meta,
+    pub source: Source,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: usize,
     pub y: usize,
@@ -31,19 +34,11 @@ pub struct Rect {
 /// Largest rectangle where the stack has at least this part of its best coverage.
 const MIN_COVERAGE: f32 = 0.35;
 
-/// Largest well-covered rectangle. `samples` holds the full output image, row by row.
-pub fn covered_area(samples: &[&[[Sample; 3]]], width: usize) -> Rect {
-    const STEP: usize = 8;
-    let height: usize = samples.iter().map(|s| s.len() / width).sum();
-    let rows = samples.iter().flat_map(|s| s.chunks(width));
-    // Average green weight per block; single pixels vary too much.
-    let (cols, lines) = (width / STEP, height / STEP);
-    let mut cover = vec![0f32; cols * lines];
-    for (y, row) in rows.enumerate().take(lines * STEP) {
-        for (x, s) in row.iter().enumerate().take(cols * STEP) {
-            cover[y / STEP * cols + x / STEP] += s[1].weight;
-        }
-    }
+/// Largest well-covered rectangle. `cover` joins [`crate::stack::Strip::cover`] of all strips
+/// from top to bottom. `width` is the image width in pixels.
+pub fn covered_area(cover: &[f32], width: usize) -> Rect {
+    let cols = width / COVER;
+    let lines = cover.len() / cols.max(1);
     let best = cover.iter().copied().fold(0f32, f32::max);
     let good = |x: usize, y: usize| cover[y * cols + x] >= MIN_COVERAGE * best && best > 0.0;
 
@@ -70,40 +65,50 @@ pub fn covered_area(samples: &[&[[Sample; 3]]], width: usize) -> Rect {
             }
         }
     }
-    Rect { x: found.x * STEP, y: found.y * STEP, width: found.width * STEP, height: found.height * STEP }
+    Rect { x: found.x * COVER, y: found.y * COVER, width: found.width * COVER, height: found.height * COVER }
 }
 
-/// Copies one area out of the strips and fills the few pixels without data. `source` is any
-/// frame of the session; only its colour data and metadata are used.
-pub fn assemble(samples: &[&[[Sample; 3]]], width: usize, area: Rect, frames: usize, source: &Frame) -> Linear {
-    let size = area.width * area.height;
-    let mut rgb = [0; 3].map(|_| Vec::with_capacity(size));
-    let mut variance = [0; 3].map(|_| Vec::with_capacity(size));
-    let rows = samples.iter().flat_map(|s| s.chunks(width));
-    for row in rows.skip(area.y).take(area.height) {
-        for px in &row[area.x..area.x + area.width] {
-            for c in 0..3 {
-                rgb[c].push(px[c].value);
-                variance[c].push(px[c].variance);
-            }
+impl Linear {
+    /// Room for a stack that arrives in parts.
+    pub fn new(area: &Rect, frames: usize, source: Source) -> Self {
+        let plane = || [0; 3].map(|_| vec![0f32; area.width * area.height]);
+        let origin = [area.x, area.y];
+        Linear { width: area.width, height: area.height, origin, rgb: plane(), variance: plane(), frames, source }
+    }
+
+    /// Planes 0 to 2 hold the colours, planes 3 to 5 their variances.
+    pub fn plane_mut(&mut self, i: usize) -> &mut Vec<f32> {
+        if i < 3 { &mut self.rgb[i] } else { &mut self.variance[i - 3] }
+    }
+
+    /// Fills the few pixels without data. Call once, after all parts have arrived.
+    pub fn complete(&mut self) {
+        for c in 0..3 {
+            fill_gaps(&mut self.rgb[c], self.width);
+            let mut known: Vec<f32> = self.variance[c].iter().copied().filter(|v| v.is_finite()).step_by(7).collect();
+            let typical = median(&mut known);
+            self.variance[c].iter_mut().filter(|v| !v.is_finite()).for_each(|v| *v = 4.0 * typical);
         }
     }
-    for c in 0..3 {
-        fill_gaps(&mut rgb[c], area.width);
-        let mut known: Vec<f32> = variance[c].iter().copied().filter(|v| v.is_finite()).step_by(7).collect();
-        let typical = crate::analyse::median(&mut known);
-        variance[c].iter_mut().filter(|v| !v.is_finite()).for_each(|v| *v = 4.0 * typical);
-    }
-    Linear {
-        width: area.width,
-        height: area.height,
-        origin: [area.x, area.y],
-        rgb,
-        variance,
-        wb: source.wb,
-        to_srgb: source.to_srgb,
-        frames,
-        meta: source.meta.clone(),
+
+    /// One photo at half size, for comparison with the stack. Each output pixel combines the
+    /// four sensor pixels of one colour group.
+    pub fn single(frame: &Frame, noise: [f32; 3]) -> Self {
+        let area = Rect { x: 0, y: 0, width: frame.width / 2, height: frame.height / 2 };
+        let mut out = Linear::new(&area, 1, frame.source.clone());
+        for (i, c) in frame.source.pattern.into_iter().enumerate() {
+            let c = c as usize;
+            let share = if c == 1 { 0.5 } else { 1.0 };
+            for y in 0..area.height {
+                let row = &frame.data[(2 * y + i / 2) * frame.width + i % 2..];
+                for (o, v) in out.rgb[c][y * area.width..][..area.width].iter_mut().zip(row.iter().step_by(2)) {
+                    *o += v * share;
+                }
+            }
+            out.variance[c].fill(noise[c] * noise[c] * share);
+        }
+        out.complete();
+        out
     }
 }
 
@@ -140,14 +145,9 @@ mod tests {
 
     #[test]
     fn finds_the_covered_rectangle() {
-        let (w, h) = (160, 96);
-        let full: Vec<[Sample; 3]> = (0..w * h)
-            .map(|i| {
-                let inside = (32..128).contains(&(i % w)) && (16..80).contains(&(i / w));
-                [Sample { value: 0.0, variance: 1.0, weight: if inside { 10.0 } else { 1.0 } }; 3]
-            })
+        let cover: Vec<f32> = (0..12 * 20)
+            .map(|i| if (4..16).contains(&(i % 20)) && (2..10).contains(&(i / 20)) { 640.0 } else { 64.0 })
             .collect();
-        let (a, b) = full.split_at(w * 40);
-        assert_eq!(covered_area(&[a, b], w), Rect { x: 32, y: 16, width: 96, height: 64 });
+        assert_eq!(covered_area(&cover, 160), Rect { x: 32, y: 16, width: 96, height: 64 });
     }
 }

@@ -82,6 +82,7 @@ name = "astro-wasm"
 version = "0.1.0"
 dependencies = [
  "astro-core",
+ "serde",
  "serde_json",
  "wasm-bindgen",
 ]

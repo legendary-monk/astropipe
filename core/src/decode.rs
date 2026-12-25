@@ -9,7 +9,7 @@ use rawler::imgop::xyz::{FlatColorMatrix, Illuminant};
 use rawler::rawimage::RawPhotometricInterpretation;
 use rawler::rawsource::RawSource;
 
-use crate::frame::{Frame, Meta};
+use crate::frame::{Frame, Meta, Source};
 use crate::geometry::solve;
 
 /// Decodes a RAW file. The error text is written for the end user.
@@ -86,19 +86,21 @@ pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
         width,
         height,
         data,
-        pattern,
-        wb: white_balance(image.wb_coeffs),
-        to_srgb: camera_to_srgb(&image.color_matrix),
-        meta: Meta {
-            make: image.clean_make.clone(),
-            model: image.clean_model.clone(),
-            exposure_s: exif.exposure_time.and_then(ratio),
-            iso: exif.iso_speed_ratings.map(u32::from).or(exif.iso_speed),
-            focal_mm: exif.focal_length.and_then(ratio),
-            taken_at: exif.date_time_original,
-            bits: image.bps,
-            black: black[0],
-            white: white[0],
+        source: Source {
+            pattern,
+            wb: white_balance(image.wb_coeffs),
+            to_srgb: camera_to_srgb(&image.color_matrix),
+            meta: Meta {
+                make: image.clean_make.clone(),
+                model: image.clean_model.clone(),
+                exposure_s: exif.exposure_time.and_then(ratio),
+                iso: exif.iso_speed_ratings.map(u32::from).or(exif.iso_speed),
+                focal_mm: exif.focal_length.and_then(ratio),
+                taken_at: exif.date_time_original,
+                bits: image.bps,
+                black: black[0],
+                white: white[0],
+            },
         },
     })
 }

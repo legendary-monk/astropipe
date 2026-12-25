@@ -2,7 +2,17 @@
 
 Select a set of astrophotos. Get one finished image. Everything runs on your phone or computer; photos are never uploaded.
 
-Status: early development. Stacking and editing work on the command line. The current web page is a phone performance test.
+Web app: https://astro-pipe.vercel.app. Install it from the browser menu to use it without a network.
+
+Status: early development, tested on synthetic photos only.
+
+## Use
+
+1. Select all RAW photos (DNG) of one session. JPEG files are not supported.
+2. Keep the page open. If the browser stops it, select the same photos again to continue.
+3. Adjust the sliders if needed, then save the picture.
+
+The app needs up to 1.5 GB of free storage for 12 MP photos while it works, and keeps the last picture (about 320 MB).
 
 ## Layout
 

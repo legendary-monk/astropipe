@@ -18,5 +18,6 @@ pub fn frame_dng(scene: &scene::Scene, frame: usize) -> Vec<u8> {
         white: scene.white as u16,
         exposure_s: scene.exposure_s as f32,
         iso: 3200,
+        taken_s: 20 * 3600 + (frame as f64 * scene.interval_s) as u32,
     })
 }

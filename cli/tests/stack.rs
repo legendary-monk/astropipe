@@ -1,3 +1,4 @@
+use astro_core::frame::Source;
 use astro_core::stack::Sampling;
 use astro_core::surface::Surface;
 use astro_pipe::{Options, Session, run};
@@ -94,10 +95,7 @@ fn stars_stay_sharp_and_keep_their_brightness() {
             width: l.width,
             height: l.height,
             data,
-            pattern: astro_synth::PATTERN,
-            wb: l.wb,
-            to_srgb: None,
-            meta: l.meta.clone(),
+            source: Source { pattern: astro_synth::PATTERN, ..l.source.clone() },
         };
         let a = astro_core::analyse::analyse(&frame).0;
         println!(

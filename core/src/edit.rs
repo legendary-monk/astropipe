@@ -39,12 +39,15 @@ pub struct Picture {
 
 type Planes = [Vec<f32>; 3];
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Edit {
-    width: usize,
-    height: usize,
+    pub width: usize,
+    pub height: usize,
     /// White-balanced linear planes, gradient still present.
+    #[serde(skip)]
     planes: Planes,
     /// Standard error of each plane value.
+    #[serde(skip)]
     sigma: Planes,
     /// Sky gradient per channel, as polynomial coefficients.
     sky: [Surface; 3],
@@ -53,7 +56,7 @@ pub struct Edit {
 }
 
 /// Values that set the brightness curve. Taken from the full picture, so a preview matches it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct Tone {
     /// Noise of the stack before noise reduction.
     noise: f32,
@@ -73,26 +76,29 @@ impl Tone {
 }
 
 impl Edit {
-    pub fn new(linear: &Linear) -> Self {
+    /// Takes the stack, because a second copy would not fit in the memory of a phone.
+    pub fn new(linear: Linear) -> Self {
         let sky = [0, 1, 2].map(|c| Surface::fit(&linear.rgb[c], linear.width, linear.height));
-        let gain = star_white_balance(linear, &sky);
-        let scaled = |c: usize| linear.rgb[c].iter().map(|v| v * gain[c]).collect();
-        let sigma = |c: usize| linear.variance[c].iter().map(|v| v.sqrt() * gain[c]).collect();
-        let planes = [scaled(0), scaled(1), scaled(2)];
-        let sigma = [sigma(0), sigma(1), sigma(2)];
+        let gain = star_white_balance(&linear, &sky);
+        let Linear { width, height, rgb: mut planes, variance: mut sigma, source, .. } = linear;
+        for c in 0..3 {
+            planes[c].iter_mut().for_each(|v| *v *= gain[c]);
+            sigma[c].iter_mut().for_each(|v| *v = v.sqrt() * gain[c]);
+        }
         Edit {
-            width: linear.width,
-            height: linear.height,
+            width,
+            height,
             tone: Tone::measure(&planes, &sigma),
             planes,
             sigma,
             sky: [0, 1, 2].map(|c| sky[c].scaled(gain[c])),
-            to_srgb: linear.to_srgb,
+            to_srgb: source.to_srgb,
         }
     }
 
-    pub fn size(&self) -> (usize, usize) {
-        (self.width, self.height)
+    /// Planes 0 to 2 hold the colours, planes 3 to 5 their standard errors.
+    pub fn plane_mut(&mut self, i: usize) -> &mut Vec<f32> {
+        if i < 3 { &mut self.planes[i] } else { &mut self.sigma[i - 3] }
     }
 
     /// Smaller copy for a fast preview. Averages `factor` x `factor` pixels.
@@ -121,14 +127,23 @@ impl Edit {
         }
     }
 
+    /// For previews. The stack stays available for the next slider position.
     pub fn render(&self, look: &Look) -> Picture {
+        self.clone().develop(look)
+    }
+
+    /// For the full picture. Frees the stack early to limit memory use.
+    pub fn develop(self, look: &Look) -> Picture {
         let (w, h) = (self.width, self.height);
-        let mut rgb: Planes = [0, 1, 2].map(|c| {
-            let mut p = self.planes[c].clone();
-            self.sky[c].subtract(&mut p, w, h, look.background.clamp(0.0, 1.0));
-            p
-        });
-        denoise(&mut rgb, &self.sigma, w, h, look.noise);
+        let (mut rgb, [mut noise, green, blue]) = (self.planes, self.sigma);
+        for ((r, g), b) in noise.iter_mut().zip(green).zip(blue) {
+            *r = luminance([*r * *r, g * g, b * b]).sqrt();
+        }
+        for (p, sky) in rgb.iter_mut().zip(&self.sky) {
+            sky.subtract(p, w, h, look.background.clamp(0.0, 1.0));
+        }
+        denoise(&mut rgb, &noise, w, h, look.noise);
+        drop(noise);
         if let Some(m) = &self.to_srgb {
             each_pixel(&mut rgb, |p| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2]));
         }
@@ -215,10 +230,10 @@ fn star_white_balance(l: &Linear, sky: &[Surface; 3]) -> [f32; 3] {
         }
     }
     if ratios[0].len() < 30 {
-        return l.wb;
+        return l.source.wb;
     }
     let gain = |r: &mut Vec<f32>, camera: f32| median(r).clamp(camera * 0.6, camera * 1.6);
-    [gain(&mut ratios[0], l.wb[0]), 1.0, gain(&mut ratios[1], l.wb[2])]
+    [gain(&mut ratios[0], l.source.wb[0]), 1.0, gain(&mut ratios[1], l.source.wb[2])]
 }
 
 /// Gives the darker part of the sky the same level in all channels.
@@ -268,7 +283,7 @@ const SCALES: usize = 5;
 /// Wavelet noise reduction. The stack knows the noise of every pixel, so the threshold
 /// follows the real noise instead of a guess. Colour noise is reduced more than brightness
 /// noise, because the eye sees little fine colour detail.
-fn denoise(rgb: &mut Planes, sigma: &Planes, w: usize, h: usize, amount: f32) {
+fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32) {
     let amount = amount.clamp(0.0, 1.0);
     if amount == 0.0 || w < 64 || h < 64 {
         return;
@@ -278,12 +293,11 @@ fn denoise(rgb: &mut Planes, sigma: &Planes, w: usize, h: usize, amount: f32) {
         let l = luminance(p);
         [l, p[0] - l, p[2] - l]
     });
-    let noise: Vec<f32> = (0..w * h).map(|i| luminance([0, 1, 2].map(|c| sigma[c][i] * sigma[c][i])).sqrt()).collect();
     // Stars stand far above the noise and need no cleaning. Left in, they would cause rings.
     // Each plane is cleaned without them, on a patch of the surrounding sky.
     let level = local_level(&rgb[0], w, h);
-    let bright: Vec<f32> = (0..w * h).map(|i| f32::from(rgb[0][i] - level[i] > 3.5 * noise[i])).collect();
-    let mut star = extreme(&bright, w, h, 1, f32::max);
+    let bright = |i: usize| f32::from(rgb[0][i] - level[i] > 3.5 * noise[i]);
+    let mut star = extreme(&(0..w * h).map(bright).collect::<Vec<_>>(), w, h, 1, f32::max);
     // Stars only add light. A darker pixel at the rim is noise.
     star.iter_mut().enumerate().filter(|(i, _)| rgb[0][*i] <= level[*i]).for_each(|(_, s)| *s = 0.0);
     for (c, plane) in rgb.iter_mut().enumerate() {
@@ -293,7 +307,7 @@ fn denoise(rgb: &mut Planes, sigma: &Planes, w: usize, h: usize, amount: f32) {
             kept[i] = plane[i] - level[i];
             plane[i] = level[i];
         }
-        shrink(plane, &noise, w, h, amount * if c == 0 { 4.5 } else { 7.0 });
+        shrink(plane, noise, w, h, amount * if c == 0 { 4.5 } else { 7.0 });
         plane.iter_mut().zip(&kept).for_each(|(p, k)| *p += k);
     }
     each_pixel(rgb, |[l, r, b]| {

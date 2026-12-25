@@ -62,7 +62,7 @@ pub fn fits(l: &Linear) -> Vec<u8> {
         // First row is the top of the picture.
         ("ROWORDER", "'TOP-DOWN'".into()),
     ];
-    if let Some(s) = l.meta.exposure_s {
+    if let Some(s) = l.source.meta.exposure_s {
         cards.push(("EXPTIME", format!("{s:.4}")));
     }
     let mut out = Vec::new();

@@ -2,6 +2,7 @@
 
 use crate::frame::Frame;
 use crate::geometry::Camera;
+use crate::linear::Rect;
 use crate::register::Placement;
 use crate::surface::Surface;
 
@@ -31,7 +32,8 @@ pub enum Pass {
 
 /// Weighted running mean and variance.
 #[derive(Debug, Clone, Copy, Default)]
-struct Cell {
+#[repr(C)]
+pub struct Cell {
     mean: f32,
     /// Weighted sum of squared differences from the mean.
     spread: f32,
@@ -76,6 +78,9 @@ pub struct Strip {
     cells: Vec<[Cell; 3]>,
 }
 
+/// Block size of the coverage map in pixels.
+pub const COVER: usize = 8;
+
 const BLOCK: usize = 16;
 
 impl Strip {
@@ -84,7 +89,8 @@ impl Strip {
     }
 
     /// Visits one frame. The typical sky level becomes zero in the stack.
-    /// `gradient` is the common sky brightness from the plan. Both passes must see the same frames with the same arguments.
+    /// `gradient` is the common sky brightness from the plan. Both passes must see the same
+    /// frames with the same arguments.
     pub fn visit(
         &mut self,
         frame: &Frame,
@@ -112,9 +118,9 @@ impl Strip {
     ) {
         let (w, h) = (frame.width as i32, frame.height as i32);
         let greens: Vec<(i32, i32)> =
-            (0..4).filter(|&i| frame.pattern[i] == 1).map(|i| (i as i32 & 1, i as i32 >> 1)).collect();
+            (0..4).filter(|&i| frame.source.pattern[i] == 1).map(|i| (i as i32 & 1, i as i32 >> 1)).collect();
         let find = |c: u8| {
-            let i = frame.pattern.iter().position(|&p| p == c).unwrap_or(0) as i32;
+            let i = frame.source.pattern.iter().position(|&p| p == c).unwrap_or(0) as i32;
             (i & 1, i >> 1)
         };
         let lattices = [(0usize, find(0)), (1, greens[0]), (1, greens[greens.len() - 1]), (2, find(2))];
@@ -151,7 +157,7 @@ impl Strip {
                                     // Samples close to the output pixel centre count more.
                                     let near = (1.0 - (sx - px).abs()) * (1.0 - (sy - py).abs());
                                     if v.is_finite() {
-                                        let c = frame.pattern[at] as usize;
+                                        let c = frame.source.pattern[at] as usize;
                                         op(&mut cell[c], v * place.scale - sky[c], near * 1.78 * place.weight);
                                     }
                                 }
@@ -180,23 +186,41 @@ impl Strip {
         }
     }
 
-    pub fn finish(self) -> Vec<[Sample; 3]> {
-        let done = |c: Cell| Sample {
-            value: if c.weight > 0.0 { c.mean } else { f32::NAN },
-            variance: if c.weight > 1.5 { c.spread / c.weight / (c.weight - 1.0) } else { f32::INFINITY },
-            weight: c.weight,
-        };
-        self.cells.into_iter().map(|px| px.map(done)).collect()
+    /// Working state, for saving and restoring an unfinished stack.
+    pub fn cells_mut(&mut self) -> &mut [[Cell; 3]] {
+        &mut self.cells
     }
-}
 
-/// Stacked value of one channel.
-#[derive(Debug, Clone, Copy)]
-pub struct Sample {
-    pub value: f32,
-    /// Variance of `value`, measured from the frames.
-    pub variance: f32,
-    pub weight: f32,
+    /// Green sample weight summed over blocks of [`COVER`] pixels. Single pixels vary too much.
+    pub fn cover(&self) -> Vec<f32> {
+        let cols = self.width / COVER;
+        let mut out = vec![0f32; (self.y1 - self.y0) / COVER * cols];
+        for (y, row) in self.cells.chunks(self.width).enumerate() {
+            let Some(line) = out.get_mut(y / COVER * cols..(y / COVER + 1) * cols) else { break };
+            for (sum, block) in line.iter_mut().zip(row.chunks(COVER)) {
+                *sum += block.iter().map(|px| px[1].weight).sum::<f32>();
+            }
+        }
+        out
+    }
+
+    /// Part of the finished image inside `area`: its first row in the area, then red, green
+    /// and blue values, then their variances. Missing values are NaN and infinity.
+    pub fn planes(&self, area: &Rect) -> (usize, [Vec<f32>; 6]) {
+        let rows = self.y0.max(area.y)..self.y1.min(area.y + area.height).max(self.y0.max(area.y));
+        let mut out = [0; 6].map(|_| Vec::with_capacity(rows.len() * area.width));
+        for y in rows.clone() {
+            for px in &self.cells[(y - self.y0) * self.width + area.x..][..area.width] {
+                for (i, c) in px.iter().enumerate() {
+                    out[i].push(if c.weight > 0.0 { c.mean } else { f32::NAN });
+                    // Variance of the mean, measured from the frames.
+                    let known = c.weight > 1.5;
+                    out[3 + i].push(if known { c.spread / c.weight / (c.weight - 1.0) } else { f32::INFINITY });
+                }
+            }
+        }
+        (rows.start.saturating_sub(area.y), out)
+    }
 }
 
 /// Values that change slowly over the image: position in the frame (x, y), then the

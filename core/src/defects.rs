@@ -8,6 +8,8 @@ use crate::frame::Frame;
 
 /// Limit in noise units. One star or satellite then has little effect on the average.
 const LIMIT: f32 = 4.0;
+/// Offsets are at most [`LIMIT`], so one byte holds them with an error far below the noise.
+const STEPS: f32 = 127.0 / LIMIT;
 /// Fewer frames cannot separate defects from noise.
 pub const MIN_FRAMES: u32 = 8;
 
@@ -74,7 +76,7 @@ impl SensorStats {
         } else {
             map = Vec::new();
         }
-        Defects { hot, offset: map }
+        Defects { hot, offset: map.into_iter().map(|v| (v * STEPS).round() as i8).collect() }
     }
 }
 
@@ -121,18 +123,34 @@ fn subtract_local_mean(map: &mut [f32], w: usize) {
 #[derive(Debug, Clone, Default)]
 pub struct Defects {
     pub hot: Vec<u32>,
-    /// Constant offset per pixel in noise units. Empty when unknown.
-    pub offset: Vec<f32>,
+    /// Constant offset per pixel, in steps of 1/[`STEPS`] of the noise. Empty when unknown.
+    pub offset: Vec<i8>,
 }
 
 impl Defects {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + self.hot.len() * 4 + self.offset.len());
+        out.extend((self.hot.len() as u32).to_le_bytes());
+        out.extend(self.hot.iter().flat_map(|i| i.to_le_bytes()));
+        out.extend(self.offset.iter().map(|v| *v as u8));
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let word = |b: &[u8]| Some(u32::from_le_bytes(b.try_into().ok()?));
+        let (count, rest) = bytes.split_at_checked(4)?;
+        let (hot, offset) = rest.split_at_checked(word(count)? as usize * 4)?;
+        let hot = hot.chunks(4).map(word).collect::<Option<_>>()?;
+        Some(Defects { hot, offset: offset.iter().map(|v| *v as i8).collect() })
+    }
+
     /// Removes the offsets and marks hot pixels as missing (NaN).
     pub fn correct(&self, frame: &mut Frame, noise: [f32; 3]) {
         if self.offset.len() == frame.data.len() {
             let w = frame.width;
             for (y, (row, off)) in frame.data.chunks_mut(w).zip(self.offset.chunks(w)).enumerate() {
-                let n = [0, 1].map(|x| noise[frame.pattern[(y & 1) * 2 + x] as usize]);
-                row.iter_mut().zip(off).enumerate().for_each(|(x, (v, o))| *v -= o * n[x & 1]);
+                let n = [0, 1].map(|x| noise[frame.source.pattern[(y & 1) * 2 + x] as usize] / STEPS);
+                row.iter_mut().zip(off).enumerate().for_each(|(x, (v, o))| *v -= *o as f32 * n[x & 1]);
             }
         }
         for &i in &self.hot {
@@ -140,5 +158,18 @@ impl Defects {
                 *v = f32::NAN;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_restore_the_map() {
+        let d = Defects { hot: vec![7, 70_000], offset: vec![-127, 0, 5] };
+        let back = Defects::from_bytes(&d.to_bytes()).unwrap();
+        assert_eq!((back.hot, back.offset), (d.hot, d.offset));
+        assert!(Defects::from_bytes(&[9, 0, 0, 0, 1]).is_none());
     }
 }
