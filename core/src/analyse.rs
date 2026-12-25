@@ -122,7 +122,7 @@ impl Mesh {
     }
 }
 
-/// Frame minus its smooth sky, divided by the local noise.
+/// Frame minus its smooth sky, divided by the local noise. Zero near stars.
 pub struct Residual {
     pub width: usize,
     pub height: usize,
@@ -154,14 +154,15 @@ pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
     let typical = |layers: &[Vec<f32>; 3]| [0, 1, 2].map(|c| median(&mut layers[c].clone()));
     let mut out =
         Analysis { width: w, height: h, sky: typical(&mesh.sky), noise: typical(&mesh.noise), ..Default::default() };
-    out.stars = find_stars(&residual);
+    out.stars = find_stars(&mut residual);
     let brightest = &out.stars[..out.stars.len().min(100)];
     out.fwhm = median(&mut brightest.iter().map(|s| s.fwhm).collect::<Vec<_>>());
     out.elongation = median(&mut brightest.iter().map(|s| s.elongation).collect::<Vec<_>>());
     (out, residual)
 }
 
-fn find_stars(residual: &Residual) -> Vec<Star> {
+/// Lists the stars, then sets the residual to zero around everything that looks like a star.
+fn find_stars(residual: &mut Residual) -> Vec<Star> {
     let (w, h) = (residual.width, residual.height);
     let r = &residual.data;
     let margin = RADIUS + 3;
@@ -180,10 +181,18 @@ fn find_stars(residual: &Residual) -> Vec<Star> {
     }
 
     const THRESHOLD: f32 = 7.0;
+    const MASK_THRESHOLD: f32 = 4.0;
     let mut stars = Vec::new();
+    let mut masked = Vec::new();
     for y in margin..h - margin {
         for x in margin..w - margin {
             let v = mono[y * w + x];
+            if v < MASK_THRESHOLD {
+                continue;
+            }
+            if !is_hot_pixel(r, w, x, y) {
+                masked.push((x, y));
+            }
             if v < THRESHOLD {
                 continue;
             }
@@ -197,6 +206,11 @@ fn find_stars(residual: &Residual) -> Vec<Star> {
             if peak && !is_hot_pixel(r, w, x, y) {
                 stars.extend(measure(&mono, w, h, x, y));
             }
+        }
+    }
+    for (x, y) in masked {
+        for j in y - 3..=y + 4 {
+            residual.data[j * w + x - 3..=j * w + x + 4].fill(0.0);
         }
     }
     stars.sort_by(|a: &Star, b| b.flux.total_cmp(&a.flux));

@@ -19,6 +19,7 @@ pub struct SensorStats {
 }
 
 impl SensorStats {
+    /// Adds one frame. Stars are already masked in the residual.
     pub fn add(&mut self, r: &Residual) {
         if self.sum.is_empty() {
             self.width = r.width;
@@ -66,13 +67,54 @@ impl SensorStats {
             .collect();
 
         if moving {
-            // Shrink each offset by its own uncertainty. Pure noise shrinks to zero.
-            let floor = 1.0 / n;
+            subtract_local_mean(&mut map, w);
+            // Keep only offsets well above their own uncertainty. Pure noise becomes zero.
+            let floor = 6.0 / n;
             map.iter_mut().for_each(|v| *v *= (1.0 - floor / (*v * *v).max(1e-12)).max(0.0));
         } else {
             map = Vec::new();
         }
         Defects { hot, offset: map }
+    }
+}
+
+/// Removes everything wider than a few pixels. A drifting nebula leaves a soft trace in the
+/// map, while real sensor offsets change from pixel to pixel or from row to row.
+fn subtract_local_mean(map: &mut [f32], w: usize) {
+    const R: usize = 8;
+    let h = map.len() / w;
+    let mean = |line: &mut dyn FnMut(usize) -> f32, out: &mut [f32]| {
+        let n = out.len();
+        let mut sum: f64 = (0..R.min(n)).map(|i| line(i) as f64).sum();
+        for i in 0..n {
+            if i + R < n {
+                sum += line(i + R) as f64;
+            }
+            if i > R {
+                sum -= line(i - R - 1) as f64;
+            }
+            out[i] = (sum / ((i + R).min(n - 1) - i.saturating_sub(R) + 1) as f64) as f32;
+        }
+    };
+    let mut rows = vec![0f32; map.len()];
+    for (src, dst) in map.chunks(w).zip(rows.chunks_mut(w)) {
+        mean(&mut |i| src[i], dst);
+    }
+    // Sum over rows, one whole row at a time.
+    let mut sum = vec![0f64; w];
+    let add = |sum: &mut [f64], y: usize, k: f64| {
+        sum.iter_mut().zip(&rows[y * w..][..w]).for_each(|(s, v)| *s += k * *v as f64);
+    };
+    (0..R.min(h)).for_each(|y| add(&mut sum, y, 1.0));
+    for y in 0..h {
+        if y + R < h {
+            add(&mut sum, y + R, 1.0);
+        }
+        if y > R {
+            add(&mut sum, y - R - 1, -1.0);
+        }
+        let n = ((y + R).min(h - 1) - y.saturating_sub(R) + 1) as f64;
+        map[y * w..][..w].iter_mut().zip(&sum).for_each(|(m, s)| *m -= (s / n) as f32);
     }
 }
 

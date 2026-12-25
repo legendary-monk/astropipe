@@ -3,6 +3,8 @@
 pub mod analyse;
 pub mod decode;
 pub mod defects;
+pub mod edit;
+pub mod export;
 pub mod frame;
 pub mod geometry;
 pub mod linear;

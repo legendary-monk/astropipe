@@ -13,6 +13,14 @@ pub struct Star {
     pub flux: [f32; 3],
 }
 
+/// Soft glow, for nebulae and star clouds.
+pub struct Glow {
+    pub dir: V3,
+    /// Radius (one standard deviation) in pixels.
+    pub radius: f64,
+    pub level: [f32; 3],
+}
+
 pub struct Scene {
     pub width: usize,
     pub height: usize,
@@ -41,6 +49,7 @@ pub struct Scene {
     pub satellite_rate: f64,
     pub cloudy: Vec<usize>,
     pub stars: Vec<Star>,
+    pub glows: Vec<Glow>,
     pub seed: u64,
 }
 
@@ -103,8 +112,29 @@ impl Scene {
             satellite_rate: 0.15,
             cloudy: Vec::new(),
             stars: list,
+            glows: Vec::new(),
             seed,
         }
+    }
+
+    /// Adds a nebula with a bright core, a faint cloud, and a diagonal band of star clouds.
+    pub fn with_glows(mut self) -> Self {
+        let mut rng = Rng::new(self.seed ^ 0x6106);
+        let s = self.width as f64 / 1000.0;
+        let at = |x: f64, y: f64| unit([x, y, 1.0]);
+        self.glows.push(Glow { dir: at(-0.2, 0.05), radius: 9.0 * s, level: [14.0, 9.0, 8.0] });
+        self.glows.push(Glow { dir: at(-0.19, 0.06), radius: 28.0 * s, level: [5.0, 2.0, 2.0] });
+        self.glows.push(Glow { dir: at(0.25, 0.2), radius: 35.0 * s, level: [1.5, 2.5, 3.0] });
+        for i in 0..40 {
+            let t = i as f64 / 39.0 * 1.6 - 0.8;
+            let v = 0.6 + 0.8 * rng.uniform() as f32;
+            self.glows.push(Glow {
+                dir: at(t + 0.1 * rng.normal(), -0.35 * t - 0.12 + 0.03 * rng.normal()),
+                radius: (25.0 + 45.0 * rng.uniform()) * s,
+                level: [0.9 * v, 1.6 * v, 0.9 * v],
+            });
+        }
+        self
     }
 
     pub fn shift(&self, frame: usize) -> [f64; 2] {
@@ -164,6 +194,18 @@ impl Scene {
             for x in 0..w {
                 let slope = 1.0 + self.gradient * (x as f32 / w as f32 - 0.5);
                 light[y * w + x] = self.sky[channel(x, y)] * slope * sky_gain;
+            }
+        }
+
+        for glow in &self.glows {
+            let Some([px, py]) = self.project(glow.dir, frame) else { continue };
+            let reach = 4.0 * glow.radius;
+            let k = 0.5 / (glow.radius * glow.radius);
+            for y in (py - reach).max(0.0) as usize..(py + reach).clamp(0.0, h as f64) as usize {
+                for x in (px - reach).max(0.0) as usize..(px + reach).clamp(0.0, w as f64) as usize {
+                    let d2 = (x as f64 - px).powi(2) + (y as f64 - py).powi(2);
+                    light[y * w + x] += glow.level[channel(x, y)] * star_gain * (-d2 * k).exp() as f32;
+                }
             }
         }
 

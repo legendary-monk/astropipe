@@ -95,6 +95,7 @@ fn stars_stay_sharp_and_keep_their_brightness() {
             data,
             pattern: astro_synth::PATTERN,
             wb: l.wb,
+            to_srgb: None,
             meta: l.meta.clone(),
         };
         let a = astro_core::analyse::analyse(&frame).0;

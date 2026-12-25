@@ -58,6 +58,7 @@ name = "astro-core"
 version = "0.1.0"
 dependencies = [
  "astro-synth",
+ "image",
  "rawler",
  "serde",
  "uuid",

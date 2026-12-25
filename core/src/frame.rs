@@ -29,6 +29,8 @@ pub struct Frame {
     pub pattern: [u8; 4],
     /// Camera white balance multipliers, green normalised to 1.
     pub wb: [f32; 3],
+    /// White-balanced camera colour to linear sRGB, when the file describes the sensor.
+    pub to_srgb: Option<[[f32; 3]; 3]>,
     pub meta: Meta,
 }
 

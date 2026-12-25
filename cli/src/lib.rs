@@ -102,6 +102,6 @@ pub fn run(
     let parts: Vec<_> = strips.into_par_iter().map(Strip::finish).collect();
     let views: Vec<_> = parts.iter().map(Vec::as_slice).collect();
     let area = covered_area(&views, plan.width);
-    let linear = assemble(&views, plan.width, area, first.wb, used.len(), first.meta);
+    let linear = assemble(&views, plan.width, area, used.len(), &first);
     Ok(Session { linear, plan, sampling })
 }

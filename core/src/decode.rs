@@ -1,13 +1,16 @@
 //! RAW bytes to a linear Bayer [`Frame`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rawler::RawImageData;
 use rawler::decoders::RawDecodeParams;
+use rawler::imgop::xyz::{FlatColorMatrix, Illuminant};
 use rawler::rawimage::RawPhotometricInterpretation;
 use rawler::rawsource::RawSource;
 
 use crate::frame::{Frame, Meta};
+use crate::geometry::solve;
 
 /// Decodes a RAW file. The error text is written for the end user.
 pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
@@ -85,6 +88,7 @@ pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
         data,
         pattern,
         wb: white_balance(image.wb_coeffs),
+        to_srgb: camera_to_srgb(&image.color_matrix),
         meta: Meta {
             make: image.clean_make.clone(),
             model: image.clean_model.clone(),
@@ -102,4 +106,24 @@ pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
 fn white_balance(c: [f32; 4]) -> [f32; 3] {
     let valid = c[..3].iter().all(|v| v.is_finite() && *v > 0.0);
     if valid { [c[0] / c[1], 1.0, c[2] / c[1]] } else { [1.0; 3] }
+}
+
+/// Inverts the sensor matrix (XYZ to camera), scaled so that white stays white.
+fn camera_to_srgb(matrices: &HashMap<Illuminant, FlatColorMatrix>) -> Option<[[f32; 3]; 3]> {
+    const SRGB_TO_XYZ: [[f64; 3]; 3] =
+        [[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]];
+    let xyz_to_cam = matrices.get(&Illuminant::D65).or_else(|| matrices.values().next()).filter(|m| m.len() == 9)?;
+    let mut to_cam = [0, 1, 2]
+        .map(|r| [0, 1, 2].map(|c| (0..3).map(|k| xyz_to_cam[r * 3 + k] as f64 * SRGB_TO_XYZ[k][c]).sum::<f64>()));
+    for row in &mut to_cam {
+        let sum: f64 = row.iter().sum();
+        if sum <= 0.0 {
+            return None;
+        }
+        row.iter_mut().for_each(|v| *v /= sum);
+    }
+    let columns = [solve(to_cam, [1.0, 0.0, 0.0])?, solve(to_cam, [0.0, 1.0, 0.0])?, solve(to_cam, [0.0, 0.0, 1.0])?];
+    let out = [0, 1, 2].map(|r| [0, 1, 2].map(|c| columns[c][r] as f32));
+    // Extreme values mean a placeholder matrix, which would only amplify noise.
+    out.iter().flatten().all(|v| v.abs() < 4.0).then_some(out)
 }

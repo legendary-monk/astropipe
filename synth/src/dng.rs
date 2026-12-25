@@ -12,6 +12,9 @@ pub struct Dng<'a> {
     pub iso: u16,
 }
 
+/// XYZ to camera colour, times 10000. The filters overlap, as on a real sensor.
+const SENSOR: [i32; 9] = [23985, -8545, -3905, -4458, 13267, 891, -2006, 3160, 8033];
+
 enum Val {
     Byte(Vec<u8>),
     Ascii(&'static str),
@@ -106,7 +109,7 @@ pub fn encode(d: &Dng) -> Vec<u8> {
             (50708, Val::Ascii("Synthetic Star Field")),
             (50714, Val::Short(vec![d.black])),
             (50717, Val::Short(vec![d.white])),
-            (50721, Val::SRational([1, 0, 0, 0, 1, 0, 0, 0, 1].map(|n| (n, 1)).to_vec())),
+            (50721, Val::SRational(SENSOR.map(|n| (n, 10000)).to_vec())),
             (50728, Val::Rational(vec![(1, 2), (1, 1), (2, 3)])),
             (50778, Val::Short(vec![21])),
         ],

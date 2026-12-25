@@ -1,6 +1,6 @@
 //! The finished stack in linear light, before any editing.
 
-use crate::frame::Meta;
+use crate::frame::{Frame, Meta};
 use crate::stack::Sample;
 
 #[derive(Debug, Clone)]
@@ -15,6 +15,7 @@ pub struct Linear {
     pub variance: [Vec<f32>; 3],
     /// Camera white balance multipliers.
     pub wb: [f32; 3],
+    pub to_srgb: Option<[[f32; 3]; 3]>,
     pub frames: usize,
     pub meta: Meta,
 }
@@ -72,15 +73,9 @@ pub fn covered_area(samples: &[&[[Sample; 3]]], width: usize) -> Rect {
     Rect { x: found.x * STEP, y: found.y * STEP, width: found.width * STEP, height: found.height * STEP }
 }
 
-/// Copies one area out of the strips and fills the few pixels without data.
-pub fn assemble(
-    samples: &[&[[Sample; 3]]],
-    width: usize,
-    area: Rect,
-    wb: [f32; 3],
-    frames: usize,
-    meta: Meta,
-) -> Linear {
+/// Copies one area out of the strips and fills the few pixels without data. `source` is any
+/// frame of the session; only its colour data and metadata are used.
+pub fn assemble(samples: &[&[[Sample; 3]]], width: usize, area: Rect, frames: usize, source: &Frame) -> Linear {
     let size = area.width * area.height;
     let mut rgb = [0; 3].map(|_| Vec::with_capacity(size));
     let mut variance = [0; 3].map(|_| Vec::with_capacity(size));
@@ -99,7 +94,17 @@ pub fn assemble(
         let typical = crate::analyse::median(&mut known);
         variance[c].iter_mut().filter(|v| !v.is_finite()).for_each(|v| *v = 4.0 * typical);
     }
-    Linear { width: area.width, height: area.height, origin: [area.x, area.y], rgb, variance, wb, frames, meta }
+    Linear {
+        width: area.width,
+        height: area.height,
+        origin: [area.x, area.y],
+        rgb,
+        variance,
+        wb: source.wb,
+        to_srgb: source.to_srgb,
+        frames,
+        meta: source.meta.clone(),
+    }
 }
 
 fn fill_gaps(plane: &mut [f32], width: usize) {
