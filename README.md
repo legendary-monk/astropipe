@@ -18,6 +18,7 @@ Status: early version. Tests use synthetic photos.
 | Dark corner repair | Learns the lens loss from the sky, without flat frames |
 | Colour | Balanced on the average star, not on grey objects |
 | Faint detail | Curve that lifts nebulae and keeps star colours |
+| Histogram | Black point, midtone and white point per colour, on 32-bit values, with zoom into the shadows |
 | Nebula contrast, bright cores | Work between the stars, so stars get no dark rings |
 | Star size, star brightness | Act on stars only; zero brightness removes them |
 

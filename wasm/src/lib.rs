@@ -323,11 +323,11 @@ impl Darkroom {
         Darkroom(self.0.reduced(factor))
     }
 
-    /// Preview pixels, 8-bit RGBA, after width and height as two 32-bit numbers.
+    /// Width, height and histogram as 32-bit numbers, then the preview pixels as 8-bit RGBA.
     pub fn render(&self, look: &str) -> Outcome<Vec<u8>> {
         let p = self.0.render(&parse::<Look>(look)?);
-        let mut out = Vec::with_capacity(8 + p.width * p.height * 4);
-        out.extend([p.width, p.height].iter().flat_map(|v| (*v as u32).to_le_bytes()));
+        let mut out = Vec::with_capacity(8 + p.histogram.len() * 4 + p.width * p.height * 4);
+        out.extend([p.width as u32, p.height as u32].iter().chain(&p.histogram).flat_map(|v| v.to_le_bytes()));
         out.extend(p.rgba8());
         Ok(out)
     }

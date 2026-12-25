@@ -37,6 +37,8 @@ pub struct Look {
     pub warmth: f32,
     /// How much of a green tint is removed.
     pub green: f32,
+    /// Black point, midtone and white point from 0 to 1: for all colours, then red, green, blue.
+    pub levels: [[f32; 3]; 4],
     /// Quarter turns to the right.
     pub turn: u8,
     /// Left, top, right and bottom edge from 0 to 1, after the turn.
@@ -58,17 +60,25 @@ impl Default for Look {
             detail: 0.0,
             warmth: 0.5,
             green: 0.8,
+            levels: [NO_LEVELS; 4],
             turn: 0,
             crop: [0.0, 0.0, 1.0, 1.0],
         }
     }
 }
 
+/// Levels that change nothing.
+pub const NO_LEVELS: [f32; 3] = [0.0, 0.5, 1.0];
+/// Number of brightness steps in [`Picture::histogram`].
+pub const BINS: usize = 512;
+
 /// Finished picture, sRGB, 16 bits per channel, interleaved.
 pub struct Picture {
     pub width: usize,
     pub height: usize,
     pub rgb: Vec<u16>,
+    /// Pixels per brightness step before the levels, for red, green and blue in turn.
+    pub histogram: Vec<u32>,
 }
 
 type Planes = [Vec<f32>; 3];
@@ -692,7 +702,15 @@ fn structure(rgb: &mut Planes, w: usize, h: usize, look: &Look, scale: usize) {
     }
 }
 
-/// Turns and crops the finished picture.
+/// The histogram transformation of astronomy programs: cuts at the black and white points, then
+/// moves the midtone to half brightness.
+fn level(v: f32, [black, middle, white]: [f32; 3]) -> f32 {
+    let x = ((v - black) / (white - black).max(0.001)).clamp(0.0, 1.0);
+    let m = middle.clamp(0.001, 0.999);
+    (m - 1.0) * x / ((2.0 * m - 1.0) * x - m)
+}
+
+/// Turns and crops the finished picture. Applies the levels.
 fn cut(rgb: &Planes, w: usize, h: usize, look: &Look) -> Picture {
     let turn = look.turn % 4;
     let (tw, th) = if turn % 2 == 1 { (h, w) } else { (w, h) };
@@ -703,6 +721,9 @@ fn cut(rgb: &Planes, w: usize, h: usize, look: &Look) -> Picture {
     };
     let ((x0, x1), (y0, y1)) = (edge(look.crop[0], look.crop[2], tw), edge(look.crop[1], look.crop[3], th));
     let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
+    let mut histogram = vec![0u32; 3 * BINS];
+    let [all, each @ ..] = look.levels;
+    let neutral = look.levels == [NO_LEVELS; 4];
     for y in y0..y1 {
         for x in x0..x1 {
             let i = match turn {
@@ -711,10 +732,17 @@ fn cut(rgb: &Planes, w: usize, h: usize, look: &Look) -> Picture {
                 2 => (h - 1 - y) * w + w - 1 - x,
                 _ => x * w + w - 1 - y,
             };
-            out.extend(rgb.iter().map(|p| (p[i].clamp(0.0, 1.0) * 65535.0 + 0.5) as u16));
+            for (c, p) in rgb.iter().enumerate() {
+                let mut v = p[i].clamp(0.0, 1.0);
+                histogram[c * BINS + ((v * BINS as f32) as usize).min(BINS - 1)] += 1;
+                if !neutral {
+                    v = level(level(v, each[c]), all);
+                }
+                out.push((v * 65535.0 + 0.5) as u16);
+            }
         }
     }
-    Picture { width: x1 - x0, height: y1 - y0, rgb: out }
+    Picture { width: x1 - x0, height: y1 - y0, rgb: out, histogram }
 }
 
 /// Makes stars smaller without making them darker. `power` 0 changes nothing.
@@ -799,6 +827,16 @@ fn extreme(src: &[f32], w: usize, h: usize, r: usize, f: fn(f32, f32) -> f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn levels_move_the_three_points() {
+        for v in [0.0, 0.1, 0.5, 1.0] {
+            assert!((level(v, NO_LEVELS) - v).abs() < 1e-6);
+        }
+        let points = [0.1, 0.25, 0.9];
+        assert_eq!((level(0.05, points), level(0.95, points)), (0.0, 1.0));
+        assert!((level(0.1 + 0.25 * 0.8, points) - 0.5).abs() < 1e-5);
+    }
 
     #[test]
     fn extreme_matches_a_direct_search() {

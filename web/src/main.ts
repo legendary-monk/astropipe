@@ -4,8 +4,9 @@ import type { Progress, Step } from "./session";
 import { loadState, readFile, saveState, tidy } from "./store";
 import type { Rejected, Result, State } from "./store";
 import { AUTO, GROUPS, LOOKS } from "./tools";
-import type { Look, Slider } from "./tools";
+import type { Levels, Look, Slider } from "./tools";
 import { drawTrails } from "./trails";
+import { Histogram } from "./histogram";
 import { Viewer } from "./viewer";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -195,7 +196,6 @@ let past: Look[] = [], future: Look[] = [];
 /** Last committed look. A slider changes `look` many times before it is released. */
 let kept: Look = look;
 let beforePhoto: HTMLCanvasElement | undefined;
-let shades: Uint8ClampedArray | undefined;
 
 const viewer = new Viewer($("stage"), $("sheet"), $("crop"), (crop, done) => {
   look = { ...look, crop };
@@ -280,36 +280,17 @@ async function render() {
       $("busy").textContent = "Updating";
       const bytes = await darkroom!.call("render", JSON.stringify(shown()));
       const [width, height] = new Uint32Array(bytes, 0, 2) as unknown as [number, number];
-      shades = new Uint8ClampedArray(bytes, 8);
+      histogram.counts = new Uint32Array(bytes, 8, 3 * 512);
+      const shades = new Uint8ClampedArray(bytes, 8 + 4 * 3 * 512);
       if (canvas.width !== width || canvas.height !== height) [canvas.width, canvas.height] = [width, height];
-      canvas.getContext("2d")!.putImageData(new ImageData(shades as Uint8ClampedArray<ArrayBuffer>, width), 0, 0);
+      canvas.getContext("2d")!.putImageData(new ImageData(shades, width), 0, 0);
       viewer.resize(width, height);
-      drawHistogram();
+      histogram.draw(look.levels);
     }
   } finally {
     rendering = false;
     $("busy").textContent = "";
   }
-}
-
-/** Brightness of all pixels, per colour. Dark is left. */
-function drawHistogram() {
-  const canvas = $<HTMLCanvasElement>("histogram");
-  if (!shades || tab !== "light") return;
-  const c = canvas.getContext("2d")!;
-  const counts = [0, 1, 2].map(() => new Float32Array(128));
-  for (let i = 0; i < shades.length; i += 16) for (let k = 0; k < 3; k++) counts[k]![shades[i + k]! >> 1]!++;
-  const top = Math.sqrt(Math.max(...counts.map((n) => Math.max(...n))));
-  c.clearRect(0, 0, canvas.width, canvas.height);
-  c.globalCompositeOperation = "lighter";
-  counts.forEach((n, k) => {
-    c.fillStyle = ["#c0392b", "#2e9e4f", "#2f6fd6"][k]!;
-    c.beginPath();
-    c.moveTo(0, canvas.height);
-    n.forEach((v, i) => c.lineTo((i / 127) * canvas.width, canvas.height * (1 - Math.sqrt(v) / top)));
-    c.lineTo(canvas.width, canvas.height);
-    c.fill();
-  });
 }
 
 // ----------------------------------------------------------------------------------- tools
@@ -331,7 +312,6 @@ for (const group of GROUPS) {
   const box = element("div", { id: `group-${group.id}` });
   box.setAttribute("role", "tabpanel");
   box.setAttribute("aria-labelledby", button.id);
-  if (group.id === "light") box.append(element("canvas", { id: "histogram", width: 512, height: 96, ariaLabel: "Brightness distribution" }));
   for (const t of group.tools) {
     const input = element("input", { type: "range", id: t.key, min: "0", max: "1", step: "0.02" });
     input.setAttribute("aria-describedby", `${t.key}-help`);
@@ -347,6 +327,12 @@ for (const group of GROUPS) {
   }
   $("sliders").append(box);
 }
+
+const histogram = new Histogram($("group-histogram"), (levels: Levels[], done) => {
+  look = { ...look, levels };
+  if (done) commit();
+  draw();
+});
 
 $("group-looks").append(...LOOKS.map((l) => {
   const button = element("button", { type: "button", className: "look" }, element("strong", { textContent: l.label }), element("span", { textContent: l.help }));
@@ -399,7 +385,7 @@ function refresh() {
   $<HTMLButtonElement>("undo").disabled = !past.length;
   $<HTMLButtonElement>("redo").disabled = !future.length;
   viewer.showCrop(cropping() ? look.crop : undefined);
-  drawHistogram();
+  histogram.draw(look.levels);
 }
 
 const draw = () => void render().catch((e: unknown) => {

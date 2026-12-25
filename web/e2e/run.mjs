@@ -105,6 +105,43 @@ try {
   await idle();
   assert.equal(await pixels(), automatic);
 
+  // Histogram: a dragged black point darkens the picture, one colour changes alone, undo returns.
+  const average = () => page.evaluate(() => {
+    const c = document.querySelector("#view");
+    const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+    const sum = [0, 0, 0];
+    d.forEach((v, i) => i % 4 < 3 && (sum[i % 4] += v));
+    return sum.map((v) => (v * 4) / d.length);
+  });
+  await page.getByText("Reset to automatic").click();
+  await idle();
+  const plain = await average();
+  await page.getByRole("tab", { name: "Histogram" }).click();
+  await page.getByRole("button", { name: "Zoom shadows" }).click();
+  await page.evaluate(() => scrollTo(0, 0));
+  const point = await page.locator(".point").first().boundingBox();
+  const [px, py] = [point.x + point.width / 2, point.y + 12];
+  await page.mouse.move(px, py);
+  await page.mouse.down();
+  await page.mouse.move(px + 80, py, { steps: 4 });
+  await page.mouse.up();
+  await idle();
+  await shot(page, "histogram");
+  assert(Number(await page.locator("#level-0").inputValue()) > 0.03);
+  const dark = await average();
+  assert(dark.every((v, c) => v < plain[c] - 3), `${plain} to ${dark}`);
+  await page.evaluate(() => scrollTo(0, 0));
+  await page.getByRole("button", { name: "Undo" }).click();
+  await page.getByRole("button", { name: "Red", exact: true }).click();
+  await page.locator("#level-1").fill("0.3");
+  await page.locator("#level-1").blur();
+  await idle();
+  const red = await average();
+  assert(red[0] > plain[0] + 5 && Math.abs(red[1] - plain[1]) < 0.1 && Math.abs(red[2] - plain[2]) < 0.1, `${plain} to ${red}`);
+  await shot(page, "histogram-red");
+  await page.getByText("Reset to automatic").click();
+  await idle();
+
   // Crop with a handle. The full picture returns while the crop tool is open.
   const size = () => page.evaluate(() => [document.querySelector("#view").width, document.querySelector("#view").height]);
   const full = await size();

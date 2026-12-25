@@ -1,16 +1,19 @@
 // The editing tools: names, groups, starting values and looks.
+export type Levels = [number, number, number];
 export type Look = {
   stretch: number; background: number; colour: number; noise: number; stars: number; starlight: number;
   corners: number; sky: number; cores: number; detail: number; warmth: number; green: number;
+  /** Black point, midtone, white point: for all colours, then red, green, blue. */
+  levels: Levels[];
   turn: number;
   /** Left, top, right, bottom from 0 to 1. */
   crop: [number, number, number, number];
 };
-export type Slider = Exclude<keyof Look, "turn" | "crop">;
+export type Slider = Exclude<keyof Look, "turn" | "crop" | "levels">;
 
 export const AUTO: Look = {
   stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1, corners: 0, sky: 0.5,
-  cores: 0, detail: 0, warmth: 0.5, green: 0.8, turn: 0, crop: [0, 0, 1, 1],
+  cores: 0, detail: 0, warmth: 0.5, green: 0.8, levels: [[0, 0.5, 1], [0, 0.5, 1], [0, 0.5, 1], [0, 0.5, 1]], turn: 0, crop: [0, 0, 1, 1],
 };
 
 /** `middle`: the slider changes nothing at its centre, so its value runs from -50 to 50. */
@@ -18,6 +21,7 @@ export type Tool = { key: Slider; label: string; help: string; middle?: boolean 
 
 export const GROUPS: { id: string; label: string; tools: Tool[] }[] = [
   { id: "looks", label: "Looks", tools: [] },
+  { id: "histogram", label: "Histogram", tools: [] },
   { id: "sky", label: "Sky", tools: [
     { key: "background", label: "Light pollution removal", help: "Makes an uneven glow level." },
     { key: "corners", label: "Dark corner repair", help: "Replaces flat frames. Lower it when a large nebula fills the centre." },
