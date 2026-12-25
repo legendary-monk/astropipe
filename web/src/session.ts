@@ -1,13 +1,17 @@
 // Runs one session: measure all photos, align, stack in two passes, finish.
 import { Remote, WorkerError } from "./rpc";
-import { readFile, removeFiles, saveState, tidy, writeFile } from "./store";
+import { VERSION, readFile, removeFiles, saveState, tidy, writeFile } from "./store";
 import type { Rejected, Session, State } from "./store";
 
 export type Step = "measure" | "align" | "stack" | "clean" | "finish";
 export type Progress = { step: Step; done: number; total: number; minutesLeft: number | null; rejected: Rejected[] };
 
-type Analysis = { source: { meta: { exposure_s: number | null } } };
-type Plan = { width: number; height: number; reference: number; frames: ({ Ok: unknown } | { Err: string })[] };
+type Analysis = {
+  sky: number[];
+  noise: number[];
+  source: { meta: { exposure_s: number | null; black: number; white: number; shading: boolean } };
+};
+type Plan = { width: number; height: number; reference: number; drift: number; frames: ({ Ok: unknown } | { Err: string })[] };
 
 const REASONS: Record<string, string> = {
   wrong_size: "Different size or camera",
@@ -128,6 +132,10 @@ export class Runner {
         rejected.push({ name, reason: REASONS[f.Err] ?? f.Err });
       }
     });
+    // Levels in sensor steps show how well the exposure and the RAW files suit stacking.
+    const { sky, noise, source: { meta } } = JSON.parse(analyses[plan.reference]!) as Analysis;
+    const steps = (v: number[]) => v.map((x) => +(x * (meta.white - meta.black)).toFixed(2));
+    Object.assign(this.facts, { skySteps: steps(sky), noiseSteps: steps(noise), shadingMap: meta.shading, drift: Math.round(plan.drift) });
     const [chief, ...others] = this.crew;
     for (const w of others) {
       const s = await w.call("takeStats");
@@ -142,7 +150,7 @@ export class Runner {
     await writeFile(dir, "defects.bin", defects);
     const summary = { selected: files.length, used: used.length, exposure, rejected, seconds: 0 };
     const session: Session = {
-      dir, files: used, reference: plan.reference, prune: false, done: 0, slot: null, running: true, summary,
+      version: VERSION, dir, files: used, reference: plan.reference, prune: false, done: 0, slot: null, running: true, summary,
     };
     summary.seconds = this.lap();
     this.state.session = session;

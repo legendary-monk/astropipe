@@ -151,7 +151,7 @@ impl Engine {
     /// Turns the merged statistics into the defect map.
     pub fn find_defects(&mut self, plan: &str) -> Outcome<Vec<u8>> {
         let plan: Plan = parse(plan)?;
-        Ok(std::mem::take(&mut self.stats).finish(plan.moving()).to_bytes())
+        Ok(std::mem::take(&mut self.stats).finish(plan.moving(), plan.certainty()).to_bytes())
     }
 
     /// Prepares stacking. `pieces` are the numbers of the image pieces for this worker.
@@ -201,7 +201,7 @@ impl Engine {
         let pass = if prune { Pass::Prune } else { Pass::Add };
         let place = place(plan, i)?;
         for (_, strip) in &mut self.pieces {
-            strip.visit(frame, &plan.camera, &plan.gradient, place, sampling, pass);
+            strip.visit(frame, plan, place, sampling, pass);
         }
         Ok(())
     }

@@ -88,6 +88,8 @@ impl Linear {
             let mut known: Vec<f32> = self.variance[c].iter().copied().filter(|v| v.is_finite()).step_by(7).collect();
             let typical = median(&mut known);
             self.variance[c].iter_mut().filter(|v| !v.is_finite()).for_each(|v| *v = 4.0 * typical);
+            // Equal rounded values do not mean that a pixel has no noise.
+            self.variance[c].iter_mut().for_each(|v| *v = v.max(0.1 * typical));
         }
     }
 

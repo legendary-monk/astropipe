@@ -62,16 +62,19 @@ struct Tone {
     noise: f32,
     /// Brightness of the brightest stars.
     white: f32,
+    /// One sensor step.
+    #[serde(default)]
+    step: f32,
 }
 
 impl Tone {
-    fn measure(planes: &Planes, sigma: &Planes) -> Self {
+    fn measure(planes: &Planes, sigma: &Planes, step: f32) -> Self {
         let n = planes[0].len();
         let noise = |i: usize| luminance([0, 1, 2].map(|c| sigma[c][i] * sigma[c][i])).sqrt();
         let mut light: Vec<f32> = (0..n).map(|i| luminance([planes[0][i], planes[1][i], planes[2][i]])).collect();
         let k = (n as f64 * 0.9999) as usize;
         let white = if n == 0 { 1.0 } else { *light.select_nth_unstable_by(k.min(n - 1), f32::total_cmp).1 };
-        Tone { noise: median(&mut (0..n).step_by((n / 50_000).max(1)).map(noise).collect::<Vec<_>>()), white }
+        Tone { noise: median(&mut (0..n).step_by((n / 50_000).max(1)).map(noise).collect::<Vec<_>>()), white, step }
     }
 }
 
@@ -79,7 +82,7 @@ impl Edit {
     /// Takes the stack, because a second copy would not fit in the memory of a phone.
     pub fn new(linear: Linear) -> Self {
         let sky = [0, 1, 2].map(|c| Surface::fit(&linear.rgb[c], linear.width, linear.height));
-        let gain = star_white_balance(&linear, &sky);
+        let gain = star_white_balance(&linear);
         let Linear { width, height, rgb: mut planes, variance: mut sigma, source, .. } = linear;
         for c in 0..3 {
             planes[c].iter_mut().for_each(|v| *v *= gain[c]);
@@ -88,7 +91,7 @@ impl Edit {
         Edit {
             width,
             height,
-            tone: Tone::measure(&planes, &sigma),
+            tone: Tone::measure(&planes, &sigma, source.meta.step()),
             planes,
             sigma,
             sky: [0, 1, 2].map(|c| sky[c].scaled(gain[c])),
@@ -142,7 +145,7 @@ impl Edit {
         for (p, sky) in rgb.iter_mut().zip(&self.sky) {
             sky.subtract(p, w, h, look.background.clamp(0.0, 1.0));
         }
-        denoise(&mut rgb, &noise, w, h, look.noise);
+        denoise(&mut rgb, &noise, w, h, look.noise, self.tone.step);
         drop(noise);
         if let Some(m) = &self.to_srgb {
             each_pixel(&mut rgb, |p| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2]));
@@ -152,6 +155,7 @@ impl Edit {
         stretch(&mut rgb, look.stretch, self.tone);
         shape_stars(&mut rgb, w, h, 1.6 * (1.0 - look.stars.clamp(0.0, 1.0)));
         saturate(&mut rgb, look.colour);
+        natural_stars(&mut rgb, w, h);
 
         let mut out = Vec::with_capacity(w * h * 3);
         for i in 0..w * h {
@@ -197,36 +201,49 @@ fn luminance(p: [f32; 3]) -> f32 {
 
 /// White balance from the average star. A wide field holds stars of all types, and their
 /// average is close to white. The camera value limits how far this can go.
-fn star_white_balance(l: &Linear, sky: &[Surface; 3]) -> [f32; 3] {
+fn star_white_balance(l: &Linear) -> [f32; 3] {
+    const STARS: usize = 400;
     let (w, h) = (l.width, l.height);
     let mut noise: Vec<f32> = l.variance[1].iter().step_by(31).map(|v| v.sqrt()).collect();
     let limit = 25.0 * median(&mut noise);
-    let mut ratios: [Vec<f32>; 2] = Default::default();
-    for y in 3..h.saturating_sub(3) {
-        for x in 3..w.saturating_sub(3) {
+    // Total light per colour within 2 pixels, above the sky at a distance of 5 to 6 pixels.
+    let light = |x: usize, y: usize| {
+        [0, 1, 2].map(|c| {
+            let row = |j: usize, r: usize| &l.rgb[c][j * w + x - r..=j * w + x + r];
+            let mut ring: Vec<f32> = (y - 6..=y + 6)
+                .flat_map(|j| {
+                    let inside = j.abs_diff(y) < 5;
+                    row(j, 6).iter().enumerate().filter(move |(i, _)| !inside || i.abs_diff(6) >= 5).map(|(_, v)| *v)
+                })
+                .collect();
+            (y - 2..=y + 2).map(|j| row(j, 2).iter().sum::<f32>()).sum::<f32>() - 25.0 * median(&mut ring)
+        })
+    };
+    let mut stars = Vec::new();
+    for y in 6..h.saturating_sub(6) {
+        for x in 6..w.saturating_sub(6) {
             let i = y * w + x;
             let v = l.rgb[1][i];
             let peak = v > limit
-                && v < 0.6
-                && l.rgb[0][i] < 0.6
-                && l.rgb[2][i] < 0.6
+                && (0..3).all(|c| l.rgb[c][i] < 0.6)
                 && v >= l.rgb[1][i - 1]
                 && v > l.rgb[1][i + 1]
                 && v >= l.rgb[1][i - w]
                 && v > l.rgb[1][i + w];
-            if !peak {
-                continue;
+            if peak {
+                stars.push((v, x, y));
             }
-            let (u, t) = ((2 * x + 1) as f64 / w as f64 - 1.0, (2 * y + 1) as f64 / h as f64 - 1.0);
-            let sum = [0, 1, 2].map(|c| {
-                let total: f32 =
-                    (y - 2..=y + 2).map(|j| l.rgb[c][j * w + x - 2..=j * w + x + 2].iter().sum::<f32>()).sum();
-                total - 25.0 * sky[c].at(u, t) as f32
-            });
-            if sum.iter().all(|s| *s > 0.0) {
-                ratios[0].push(sum[1] / sum[0]);
-                ratios[1].push(sum[1] / sum[2]);
-            }
+        }
+    }
+    // Faint stars have unreliable colours.
+    stars.sort_by(|a, b| b.0.total_cmp(&a.0));
+    stars.truncate(STARS);
+    let mut ratios: [Vec<f32>; 2] = Default::default();
+    for (_, x, y) in stars {
+        let [r, g, b] = light(x, y);
+        if r > 0.0 && g > 0.0 && b > 0.0 {
+            ratios[0].push(g / r);
+            ratios[1].push(g / b);
         }
     }
     if ratios[0].len() < 30 {
@@ -279,11 +296,13 @@ fn saturate(rgb: &mut Planes, colour: f32) {
 // --------------------------------------------------------------------------------- noise
 
 const SCALES: usize = 5;
+/// Smallest reliable colour difference of the sky, in sensor steps.
+const COLOUR_FLOOR: f32 = 0.25;
 
 /// Wavelet noise reduction. The stack knows the noise of every pixel, so the threshold
 /// follows the real noise instead of a guess. Colour noise is reduced more than brightness
 /// noise, because the eye sees little fine colour detail.
-fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32) {
+fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32, step: f32) {
     let amount = amount.clamp(0.0, 1.0);
     if amount == 0.0 || w < 64 || h < 64 {
         return;
@@ -308,6 +327,16 @@ fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32) {
             plane[i] = level[i];
         }
         shrink(plane, noise, w, h, amount * if c == 0 { 4.5 } else { 7.0 });
+        if c > 0 {
+            // Wide colour differences far below one sensor step come from rounding.
+            let sky = median(&mut plane.iter().step_by(17).copied().collect::<Vec<_>>());
+            let t = COLOUR_FLOOR * step * amount.min(0.5) * 2.0;
+            for p in plane.iter_mut() {
+                let d = *p - sky;
+                // Fades without an edge.
+                *p = sky + d * d * d / (d * d + t * t).max(1e-20);
+            }
+        }
         plane.iter_mut().zip(&kept).for_each(|(p, k)| *p += k);
     }
     each_pixel(rgb, |[l, r, b]| {
@@ -413,6 +442,10 @@ fn blur(src: &[f32], dst: &mut [f32], line: &mut Vec<f32>, w: usize, h: usize, g
 
 // ------------------------------------------------------------------------------- stretch
 
+/// Smallest reliable brightness difference of the sky, in sensor steps. A phone rounds each
+/// value to whole steps, and no number of photos brings the lost part back completely.
+const LIGHT_FLOOR: f32 = 0.1;
+
 /// Lifts the faint part with an arcsinh curve. All channels of a pixel get the same factor,
 /// so stars keep their colour.
 ///
@@ -429,7 +462,7 @@ fn stretch(rgb: &mut Planes, amount: f32, tone: Tone) {
     let at = |q: f64| sample[((sample.len() - 1) as f64 * q) as usize];
     let sky = at(0.4);
     // Spread below the median is noise only; above it there are stars.
-    let spread = (sky - at(0.4 * 0.32)).max(0.35 * tone.noise).max(1e-7);
+    let spread = (sky - at(0.4 * 0.32)).max(0.35 * tone.noise).max(LIGHT_FLOOR * tone.step).max(1e-7);
     let black = sky - 4.0 * spread;
     let white = tone.white.min(1.0).max(sky + 40.0 * spread);
 
@@ -473,6 +506,32 @@ fn shape_stars(rgb: &mut Planes, w: usize, h: usize, power: f32) {
         let shaped = base[i] + star * (star / top).powf(power * sure);
         let k = shaped / light[i];
         rgb.iter_mut().for_each(|p| p[i] *= k);
+    }
+}
+
+/// Limits stars to colours that hot bodies can have. The hottest stars are pale blue and the
+/// coolest are orange. Stronger colours come from the lens, which focuses colours differently.
+fn natural_stars(rgb: &mut Planes, w: usize, h: usize) {
+    if w < 32 || h < 32 {
+        return;
+    }
+    let light: Vec<f32> = (0..w * h).map(|i| luminance([rgb[0][i], rgb[1][i], rgb[2][i]])).collect();
+    let base = local_level(&light, w, h);
+    for i in 0..w * h {
+        let sure = ((light[i] - base[i] - 0.03) / 0.08).clamp(0.0, 1.0);
+        if sure == 0.0 {
+            continue;
+        }
+        let p = [rgb[0][i], rgb[1][i], rgb[2][i]];
+        // Smallest share of red, green and blue next to the strongest channel.
+        let [r, g, b] =
+            if p[2] >= p[0] { [0.6, 0.72, 0.0].map(|k| k * p[2]) } else { [0.0, 0.66, 0.4].map(|k| k * p[0]) };
+        let q = [p[0].max(r), p[1].max(g), p[2].max(b)];
+        // Keep the brightness.
+        let k = light[i] / luminance(q).max(1e-6);
+        for c in 0..3 {
+            rgb[c][i] += (q[c] * k - p[c]) * sure;
+        }
     }
 }
 

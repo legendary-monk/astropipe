@@ -1,10 +1,8 @@
 //! Combines aligned frames. Memory use depends on the image size, not on the frame count.
 
 use crate::frame::Frame;
-use crate::geometry::Camera;
 use crate::linear::Rect;
-use crate::register::Placement;
-use crate::surface::Surface;
+use crate::register::{Placement, Plan};
 
 /// How frame pixels reach the output grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +40,7 @@ pub struct Cell {
 
 impl Cell {
     #[inline]
-    fn add(&mut self, v: f32, w: f32) {
+    fn add(&mut self, v: f32, w: f32, _floor: f32) {
         self.weight += w;
         let d = v - self.mean;
         self.mean += d * w / self.weight;
@@ -50,17 +48,18 @@ impl Cell {
     }
 
     #[inline]
-    fn prune(&mut self, v: f32, w: f32) {
-        // The weight of a typical sample is close to 1, so the weight sum estimates the
-        // sample count. One sample can never exceed (n-1)/sqrt(n) deviations.
+    /// `floor` is the smallest believable variance of a sample.
+    fn prune(&mut self, v: f32, w: f32, floor: f32) {
         let n = self.weight;
         let rest = n - w;
         if n < 4.5 || rest <= 0.0 {
             return;
         }
-        let limit = (0.85 * (n - 1.0) / n.sqrt()).min(3.0);
+        // An outlier also widens the measured spread. A single sample with weight w can never be
+        // more than sqrt((n - w) / w) deviations from the mean, so the limit stays below that.
+        let limit2 = (0.72 * rest / w).min(9.0);
         let d = v - self.mean;
-        if d * d * n <= limit * limit * self.spread {
+        if d * d * n <= limit2 * self.spread.max(floor * n) {
             return;
         }
         let mean = self.mean - d * w / rest;
@@ -89,20 +88,11 @@ impl Strip {
     }
 
     /// Visits one frame. The typical sky level becomes zero in the stack.
-    /// `gradient` is the common sky brightness from the plan. Both passes must see the same
-    /// frames with the same arguments.
-    pub fn visit(
-        &mut self,
-        frame: &Frame,
-        camera: &Camera,
-        gradient: &[Surface; 3],
-        place: &Placement,
-        sampling: Sampling,
-        pass: Pass,
-    ) {
+    /// Both passes must see the same frames with the same arguments.
+    pub fn visit(&mut self, frame: &Frame, plan: &Plan, place: &Placement, sampling: Sampling, pass: Pass) {
         match pass {
-            Pass::Add => self.run(frame, camera, gradient, place, sampling, Cell::add),
-            Pass::Prune => self.run(frame, camera, gradient, place, sampling, Cell::prune),
+            Pass::Add => self.run(frame, plan, place, sampling, Cell::add),
+            Pass::Prune => self.run(frame, plan, place, sampling, Cell::prune),
         }
     }
 
@@ -110,13 +100,14 @@ impl Strip {
     fn run(
         &mut self,
         frame: &Frame,
-        camera: &Camera,
-        gradient: &[Surface; 3],
+        plan: &Plan,
         place: &Placement,
         sampling: Sampling,
-        op: impl Fn(&mut Cell, f32, f32) + Copy,
+        op: impl Fn(&mut Cell, f32, f32, f32) + Copy,
     ) {
         let (w, h) = (frame.width as i32, frame.height as i32);
+        // Pixels with equal rounded values would otherwise reject every other value.
+        let floor = place.noise.map(|n| (0.5 * n * place.scale).powi(2));
         let greens: Vec<(i32, i32)> =
             (0..4).filter(|&i| frame.source.pattern[i] == 1).map(|i| (i as i32 & 1, i as i32 >> 1)).collect();
         let find = |c: u8| {
@@ -127,7 +118,7 @@ impl Strip {
 
         let corners = |y: usize| -> Vec<Option<Corner>> {
             (0..=self.width.div_ceil(BLOCK))
-                .map(|i| Corner::new(camera, gradient, place, frame, [(i * BLOCK) as f64, y as f64]))
+                .map(|i| Corner::new(plan, place, frame, [(i * BLOCK) as f64, y as f64]))
                 .collect()
         };
         let mut top = corners(self.y0);
@@ -158,7 +149,12 @@ impl Strip {
                                     let near = (1.0 - (sx - px).abs()) * (1.0 - (sy - py).abs());
                                     if v.is_finite() {
                                         let c = frame.source.pattern[at] as usize;
-                                        op(&mut cell[c], v * place.scale - sky[c], near * 1.78 * place.weight);
+                                        op(
+                                            &mut cell[c],
+                                            v * place.scale - sky[c],
+                                            near * 1.78 * place.weight,
+                                            floor[c],
+                                        );
                                     }
                                 }
                             }
@@ -171,7 +167,7 @@ impl Strip {
                                 }
                                 for (c, (v, n)) in sum.into_iter().enumerate() {
                                     if n > 0.3 {
-                                        op(&mut cell[c], v / n * place.scale - sky[c], place.weight);
+                                        op(&mut cell[c], v / n * place.scale - sky[c], place.weight, floor[c]);
                                     }
                                 }
                             }
@@ -219,7 +215,8 @@ impl Strip {
                 }
             }
         }
-        (rows.start.saturating_sub(area.y), out)
+        // A strip outside the area has no rows. Its position must still be valid.
+        ((rows.start.max(area.y) - area.y).min(area.height), out)
     }
 }
 
@@ -228,8 +225,8 @@ impl Strip {
 struct Corner([f32; 5]);
 
 impl Corner {
-    fn new(camera: &Camera, common: &[Surface; 3], place: &Placement, frame: &Frame, at: [f64; 2]) -> Option<Self> {
-        let p = place.pose.map(camera, at)?;
+    fn new(plan: &Plan, place: &Placement, frame: &Frame, at: [f64; 2]) -> Option<Self> {
+        let p = place.pose.map(&plan.camera, at)?;
         let (w, h) = (frame.width as f64, frame.height as f64);
         let unit = |p: [f64; 2]| {
             // Slightly outside the frame the polynomial is not reliable.
@@ -237,7 +234,8 @@ impl Corner {
         };
         let (here, there) = (unit(at), unit(p));
         let sky = |c: usize| {
-            (place.gradient[c].at(there.0, there.1) * place.scale as f64 - common[c].at(here.0, here.1)) as f32
+            let level = place.gradient[c].at(there.0, there.1) + plan.camera_sky.at(c, p[0], p[1]);
+            (level * place.scale as f64 - plan.gradient[c].at(here.0, here.1)) as f32
         };
         Some(Corner([p[0] as f32, p[1] as f32, sky(0), sky(1), sky(2)]))
     }

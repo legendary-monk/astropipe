@@ -14,7 +14,11 @@ export type Summary = {
   seconds: number;
 };
 
+/** Changes when the saved work of an older version cannot continue. */
+export const VERSION = 2;
+
 export type Session = {
+  version: number;
   dir: string;
   /** Only the files that enter the stack, in stacking order, with their number in the plan. */
   files: (FileId & { index: number })[];
@@ -59,7 +63,9 @@ export async function loadState(): Promise<State> {
     if ((e as Error).name === "NotFoundError") return {};
     throw e;
   }
-  return JSON.parse(await file.text()) as State;
+  const state = JSON.parse(await file.text()) as State;
+  if (state.session?.version !== VERSION) delete state.session;
+  return state;
 }
 
 /** The file changes only when writing is complete, so a stop at any time leaves a valid state. */

@@ -37,6 +37,10 @@ pub struct Scene {
     pub sky: [f32; 3],
     /// Relative sky brightness change from left to right.
     pub gradient: f32,
+    /// Loss of light towards the corners per channel: 0.6 leaves 40% there.
+    pub shading: [f32; 3],
+    /// Store the shading in the file, as most phones do.
+    pub shading_map: bool,
     pub gain: f32,
     pub read_noise: f32,
     pub black: f32,
@@ -102,6 +106,8 @@ impl Scene {
             psf_sigma: 0.8,
             sky: [35.0, 60.0, 45.0],
             gradient: 0.4,
+            shading: [0.0; 3],
+            shading_map: false,
             gain: 2.0,
             read_noise: 4.0,
             black: 64.0,
@@ -137,9 +143,32 @@ impl Scene {
         self
     }
 
+    /// A session as a phone records it: long exposures at low ISO, a weak signal of a few
+    /// sensor steps, and strong lens shading that differs between the colours.
+    pub fn real_phone(width: usize, height: usize, stars: usize, seed: u64) -> Self {
+        let mut s = Scene::phone(width, height, stars, seed).with_glows();
+        (s.exposure_s, s.interval_s) = (16.0, 17.0);
+        s.sky = [9.0, 19.0, 12.0];
+        s.shading = [0.72, 0.65, 0.6];
+        // The phone smooths the RAW values before it rounds them, so little noise is left.
+        (s.gain, s.read_noise, s.fixed_pattern) = (0.007, 0.12, 0.02);
+        // The nebulae of the other scenes are far brighter than the real ones.
+        s.glows.iter_mut().for_each(|g| g.level = g.level.map(|v| v * 0.15));
+        s
+    }
+
     pub fn shift(&self, frame: usize) -> [f64; 2] {
         let mut rng = Rng::new(self.seed ^ 0x5151 ^ ((frame as u64) << 20));
         [rng.normal() * self.ois, rng.normal() * self.ois]
+    }
+
+    /// Share of light that the lens passes at a position from 0 to 1 in x and y.
+    pub fn transmission(&self, channel: usize, u: f64, v: f64) -> f32 {
+        let (w, h) = (self.width as f64, self.height as f64);
+        let r2 = (((u - 0.5) * w).powi(2) + ((v - 0.5) * h).powi(2)) / ((w * w + h * h) / 4.0);
+        // Falls quickly around the centre and flattens in the corners, as in small phone lenses.
+        let fall = 1.0 - (1.0 + r2 / 0.35).powi(-2);
+        1.0 - self.shading[channel] * (fall / 0.9328) as f32
     }
 
     fn angle(&self, seconds: f64) -> f64 {
@@ -219,6 +248,13 @@ impl Scene {
                 self.spot(px, py, |x, y, g| {
                     light[y * w + x] += star.flux[channel(x, y)] * star_gain * (g * norm) as f32;
                 });
+            }
+        }
+
+        if self.shading != [0.0; 3] {
+            for (i, l) in light.iter_mut().enumerate() {
+                let (x, y) = (i % w, i / w);
+                *l *= self.transmission(channel(x, y), (x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
             }
         }
 

@@ -3,10 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::frame::{Frame, Source};
-use crate::surface::Surface;
+use crate::skymap::{SkyMap, cell_size, window_median};
 
-/// Background mesh cell size in pixels. Even, so every cell starts on the same Bayer phase.
-const CELL: usize = 64;
 /// Most stars kept per frame.
 const MAX_STARS: usize = 480;
 const RADIUS: usize = 4;
@@ -42,8 +40,8 @@ pub struct Analysis {
     /// Median sky level and noise per channel.
     pub sky: [f32; 3],
     pub noise: [f32; 3],
-    /// Smooth sky brightness over the frame, per channel.
-    pub gradient: [Surface; 3],
+    /// Sky brightness over the frame.
+    pub map: SkyMap,
     /// Brightest first.
     pub stars: Vec<Star>,
     pub fwhm: f32,
@@ -61,6 +59,7 @@ pub fn median(v: &mut [f32]) -> f32 {
 
 /// Sky level and noise on a coarse mesh, per channel.
 struct Mesh {
+    cell: usize,
     cols: usize,
     rows: usize,
     sky: [Vec<f32>; 3],
@@ -69,19 +68,23 @@ struct Mesh {
 
 impl Mesh {
     fn new(frame: &Frame) -> Self {
-        let cols = (frame.width / CELL).max(1);
-        let rows = (frame.height / CELL).max(1);
-        let mut mesh = Mesh { cols, rows, sky: Default::default(), noise: Default::default() };
+        let cell = cell_size(frame.width);
+        let cols = (frame.width / cell).max(1);
+        let rows = (frame.height / cell).max(1);
+        let mut mesh = Mesh { cell, cols, rows, sky: Default::default(), noise: Default::default() };
         let mut buffers: [Vec<f32>; 3] = Default::default();
+        let mut spare = Vec::new();
+        let step = frame.step();
         for row in 0..rows {
             for col in 0..cols {
                 buffers.iter_mut().for_each(Vec::clear);
-                let y0 = row * CELL;
-                let x0 = col * CELL;
-                // Every second Bayer block is enough for a stable median.
-                for y in y0..(y0 + CELL).min(frame.height) {
-                    let skip = (y / 2 % 2) * 2;
-                    for x in (x0 + skip..(x0 + CELL).min(frame.width)).step_by(4) {
+                let y0 = row * cell;
+                let x0 = col * cell;
+                // Every second Bayer block is enough in large cells.
+                let stride = if cell >= 48 { 4 } else { 2 };
+                for y in y0..(y0 + cell).min(frame.height) {
+                    let skip = (y / 2 % 2) * (stride - 2);
+                    for x in (x0 + skip..(x0 + cell).min(frame.width)).step_by(stride) {
                         for x in x..(x + 2).min(frame.width) {
                             let v = frame.data[y * frame.width + x];
                             if v.is_finite() {
@@ -92,50 +95,37 @@ impl Mesh {
                 }
                 for (c, b) in buffers.iter_mut().enumerate() {
                     let mid = median(b);
-                    b.iter_mut().for_each(|v| *v = (*v - mid).abs());
-                    mesh.sky[c].push(mid);
-                    mesh.noise[c].push((median(b) * 1.4826).max(1e-6));
+                    spare.clear();
+                    spare.extend(b.iter().map(|v| (v - mid).abs()));
+                    let spread = median(&mut spare) * 1.4826;
+                    // RAW values are whole numbers, so the median is one too. The mean of the
+                    // values around it shows the level much more exactly.
+                    let reach = (2.5 * spread).max(3.0 * step);
+                    let (mut sum, mut n) = (0f64, 0f64);
+                    for v in b.iter().filter(|v| (**v - mid).abs() <= reach) {
+                        sum += *v as f64;
+                        n += 1.0;
+                    }
+                    mesh.sky[c].push(if n > 0.0 { (sum / n) as f32 } else { mid });
+                    // Rounding alone gives this noise, even when the values are all equal.
+                    mesh.noise[c].push((spread * spread + step * step / 12.0).sqrt().max(1e-6));
                 }
             }
         }
         for c in 0..3 {
-            mesh.sky[c] = mesh.smooth(&mesh.sky[c]);
-            mesh.noise[c] = mesh.smooth(&mesh.noise[c]);
+            // 3x3 median, so a bright star or nebula core does not lift the local sky.
+            mesh.sky[c] = window_median(&mesh.sky[c], cols, rows, 1);
+            mesh.noise[c] = window_median(&mesh.noise[c], cols, rows, 1);
         }
         mesh
-    }
-
-    /// 3x3 median, so a bright star or nebula core does not lift the local sky.
-    fn smooth(&self, v: &[f32]) -> Vec<f32> {
-        let mut out = Vec::with_capacity(v.len());
-        let mut near = Vec::with_capacity(9);
-        for r in 0..self.rows {
-            for c in 0..self.cols {
-                near.clear();
-                for y in r.saturating_sub(1)..(r + 2).min(self.rows) {
-                    near.extend_from_slice(
-                        &v[y * self.cols + c.saturating_sub(1)..y * self.cols + (c + 2).min(self.cols)],
-                    );
-                }
-                out.push(median(&mut near));
-            }
-        }
-        out
-    }
-
-    fn surface(&self, layer: &[f32], noise: f32, w: usize, h: usize) -> Surface {
-        let at = |i: usize, n: usize| ((2 * i + 1) * CELL) as f64 / n as f64 - 1.0;
-        let tiles: Vec<_> =
-            layer.iter().enumerate().map(|(i, v)| (at(i % self.cols, w), at(i / self.cols, h), *v as f64)).collect();
-        // A tile level is the median of a few hundred pixels.
-        Surface::fit_tiles(&tiles, 0.1 * noise as f64)
     }
 
     /// Interpolates one mesh layer along a pixel row.
     fn row(&self, layer: &[f32], y: usize, out: &mut [f32]) {
         let at = |p: usize, n: usize| {
-            let t = ((p as f32 + 0.5) / CELL as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-            let i = (t as usize).min(n.saturating_sub(2));
+            // Continues the slope outside the outer cell centres.
+            let t = ((p as f32 + 0.5) / self.cell as f32 - 0.5).clamp(-0.6, n as f32 - 0.4);
+            let i = (t.max(0.0) as usize).min(n.saturating_sub(2));
             (i, (i + 1).min(n - 1), t - i as f32)
         };
         let (r0, r1, fy) = at(y, self.rows);
@@ -148,7 +138,7 @@ impl Mesh {
     }
 }
 
-/// Frame minus its smooth sky, divided by the local noise. Zero near stars.
+/// Frame minus its smooth sky, divided by the typical noise. Zero near stars.
 pub struct Residual {
     pub width: usize,
     pub height: usize,
@@ -180,8 +170,16 @@ pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
     let typical = |layers: &[Vec<f32>; 3]| [0, 1, 2].map(|c| median(&mut layers[c].clone()));
     let mut out =
         Analysis { width: w, height: h, sky: typical(&mesh.sky), noise: typical(&mesh.noise), ..Default::default() };
-    out.gradient = [0, 1, 2].map(|c| mesh.surface(&mesh.sky[c], out.noise[c], w, h));
+    out.map = SkyMap { cell: mesh.cell, cols: mesh.cols, rows: mesh.rows, layers: mesh.sky.clone() };
     out.stars = find_stars(&mut residual);
+    // Star detection needs the local noise. Sensor offsets need one scale for the frame.
+    for y in 0..h {
+        let used = [frame.channel_at(0, y), frame.channel_at(1, y)];
+        used.iter().for_each(|&c| mesh.row(&mesh.noise[c], y, &mut noise[c]));
+        for (x, v) in residual.data[y * w..][..w].iter_mut().enumerate() {
+            *v *= noise[used[x & 1]][x] / out.noise[used[x & 1]];
+        }
+    }
     let brightest = &out.stars[..out.stars.len().min(100)];
     out.fwhm = median(&mut brightest.iter().map(|s| s.fwhm).collect::<Vec<_>>());
     out.elongation = median(&mut brightest.iter().map(|s| s.elongation).collect::<Vec<_>>());

@@ -4,13 +4,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rawler::RawImageData;
-use rawler::decoders::RawDecodeParams;
+use rawler::decoders::{RawDecodeParams, WellKnownIFD};
+use rawler::formats::tiff::Value;
 use rawler::imgop::xyz::{FlatColorMatrix, Illuminant};
 use rawler::rawimage::RawPhotometricInterpretation;
 use rawler::rawsource::RawSource;
+use rawler::tags::DngTag;
 
 use crate::frame::{Frame, Meta, Source};
 use crate::geometry::solve;
+use crate::shading;
 
 /// Decodes a RAW file. The error text is written for the end user.
 pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
@@ -82,7 +85,7 @@ pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
 
     let exif = decoder.raw_metadata(&source, &params).map(|m| m.exif).unwrap_or_default();
     let ratio = |r: rawler::formats::tiff::Rational| (r.d != 0).then(|| r.n as f32 / r.d as f32);
-    Ok(Frame {
+    let mut frame = Frame {
         width,
         height,
         data,
@@ -100,9 +103,19 @@ pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
                 bits: image.bps,
                 black: black[0],
                 white: white[0],
+                shading: false,
             },
         },
-    })
+    };
+    let raw = decoder.ifd(WellKnownIFD::Raw).ok().flatten();
+    for (tag, mosaic) in [(DngTag::OpcodeList2, true), (DngTag::OpcodeList3, false)] {
+        if let Some(entry) = raw.as_ref().and_then(|ifd| ifd.get_entry(tag))
+            && let Value::Undefined(list) | Value::Byte(list) = &entry.value
+        {
+            frame.source.meta.shading |= shading::apply(list, mosaic, &mut frame);
+        }
+    }
+    Ok(frame)
 }
 
 fn white_balance(c: [f32; 4]) -> [f32; 3] {

@@ -15,6 +15,16 @@ pub struct Meta {
     pub bits: usize,
     pub black: f32,
     pub white: f32,
+    /// The file contained a lens shading map, and it was applied.
+    #[serde(default)]
+    pub shading: bool,
+}
+
+impl Meta {
+    /// One sensor step in the scale of the pixel values. Zero when unknown.
+    pub fn step(&self) -> f32 {
+        if self.white > self.black { 1.0 / (self.white - self.black) } else { 0.0 }
+    }
 }
 
 /// What the file says about the camera.
@@ -47,6 +57,10 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub fn step(&self) -> f32 {
+        self.source.meta.step()
+    }
+
     #[inline]
     pub fn channel_at(&self, x: usize, y: usize) -> usize {
         self.source.pattern[(y & 1) * 2 + (x & 1)] as usize
