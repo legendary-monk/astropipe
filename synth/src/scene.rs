@@ -21,6 +21,26 @@ pub struct Glow {
     pub level: [f32; 3],
 }
 
+/// Dark landscape that stays with the tripod and hides the sky behind it.
+pub struct Ground {
+    /// Height of the horizon as a share of the frame, at the left and the right side.
+    pub height: [f64; 2],
+    /// Size of hills and trees as a share of the frame height.
+    pub rough: f64,
+    /// Mean brightness per channel, in sensor units.
+    pub level: [f32; 3],
+    /// Point lights (windows, lamps) that look like stars.
+    pub lamps: usize,
+}
+
+/// A straight line of light: satellite or aircraft.
+#[derive(Debug, Clone, Copy)]
+pub struct Trail {
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+    pub level: f64,
+}
+
 pub struct Scene {
     pub width: usize,
     pub height: usize,
@@ -54,6 +74,17 @@ pub struct Scene {
     pub cloudy: Vec<usize>,
     pub stars: Vec<Star>,
     pub glows: Vec<Glow>,
+    /// Brightness range of the trails, in sensor units.
+    pub satellite_level: [f64; 2],
+    pub ground: Option<Ground>,
+    /// Strength of thin cloud that drifts through the frame. 0.5 takes up to half of the light.
+    pub haze: f32,
+    /// Change of the star width between frames, relative RMS.
+    pub seeing: f64,
+    /// Speed of the sky over the sensor. 1 is a tripod, 0 a perfect tracker.
+    pub drift: f64,
+    /// Exposure factors, repeated over the session. Empty means equal exposures.
+    pub brackets: Vec<f32>,
     pub seed: u64,
 }
 
@@ -119,6 +150,12 @@ impl Scene {
             cloudy: Vec::new(),
             stars: list,
             glows: Vec::new(),
+            satellite_level: [100.0, 300.0],
+            ground: None,
+            haze: 0.0,
+            seeing: 0.0,
+            drift: 1.0,
+            brackets: Vec::new(),
             seed,
         }
     }
@@ -172,7 +209,158 @@ impl Scene {
     }
 
     fn angle(&self, seconds: f64) -> f64 {
-        SIDEREAL * seconds
+        SIDEREAL * seconds * self.drift
+    }
+
+    /// Camera with a longer lens on a tracker: small field, dithering, changing seeing.
+    pub fn tracked(width: usize, height: usize, stars: usize, seed: u64) -> Self {
+        let mut s = Scene::phone(width, height, 1, seed);
+        let mut rng = Rng::new(seed ^ 0x7AC);
+        s.focal = 12.0 * width as f64;
+        s.distortion = [0.0; 2];
+        s.stars = (0..stars)
+            .map(|_| {
+                let at = |r: f64| 1.3 * (r - 0.5) / 12.0;
+                let dir = unit([at(rng.uniform()), at(rng.uniform()) * height as f64 / width as f64, 1.0]);
+                let total = 90.0 * rng.uniform().max(1e-3).powf(-1.0) as f32;
+                let warm = rng.uniform() as f32;
+                Star { dir, flux: [total * (0.35 + 0.4 * warm), total, total * (0.85 - 0.45 * warm)] }
+            })
+            .collect();
+        (s.exposure_s, s.interval_s, s.drift) = (120.0, 125.0, 0.002);
+        (s.ois, s.seeing, s.psf_sigma) = (4.0, 0.2, 1.3);
+        s
+    }
+
+    pub fn with_ground(mut self) -> Self {
+        self.ground = Some(Ground { height: [0.22, 0.34], rough: 0.05, level: [6.0, 9.0, 7.0], lamps: 12 });
+        self
+    }
+
+    /// Row of the horizon in a column. Everything below is ground.
+    pub fn horizon(&self, x: f64) -> f64 {
+        let Some(g) = &self.ground else { return f64::INFINITY };
+        let t = x / self.width as f64;
+        let phase = (self.seed % 97) as f64;
+        let hills = [(3.0, 0.5), (7.3, 0.25), (17.0, 0.12), (61.0, 0.08), (173.0, 0.05)];
+        let rough: f64 = hills.iter().map(|&(f, a)| a * (f * std::f64::consts::TAU * t + phase * f).sin()).sum();
+        self.height as f64 * (1.0 - g.height[0] - (g.height[1] - g.height[0]) * t - g.rough * rough)
+    }
+
+    /// Brightness of the ground without noise, at a fixed place of the landscape.
+    /// `lamps` comes from [`Scene::lamps`].
+    pub fn ground_at(&self, channel: usize, x: f64, y: f64, lamps: &[(f64, f64, f64)]) -> f32 {
+        let Some(g) = &self.ground else { return 0.0 };
+        let s = 1000.0 / self.width as f64;
+        let (u, v) = (x * s, y * s);
+        let texture = 0.3 * (u * 0.13 + (v * 0.05).sin() * 3.0).sin()
+            + 0.25 * (v * 0.31 + (u * 0.021).cos() * 4.0).sin()
+            + 0.2 * (u * 0.9).sin() * (v * 0.8).cos();
+        let mut out = g.level[channel] * (1.0 + texture) as f32;
+        for &(lx, ly, level) in lamps {
+            let d2 = (x - lx).powi(2) + (y - ly).powi(2);
+            if d2 < 40.0 {
+                out +=
+                    (level * (-d2 / (2.0 * self.psf_sigma * self.psf_sigma)).exp()) as f32 * [1.0, 0.8, 0.45][channel];
+            }
+        }
+        out
+    }
+
+    /// Position and peak brightness of the point lights in the landscape.
+    pub fn lamps(&self) -> Vec<(f64, f64, f64)> {
+        let mut rng = Rng::new(self.seed ^ 0x1A3F);
+        let count = self.ground.as_ref().map_or(0, |g| g.lamps);
+        let mut lamp = || {
+            let x = rng.uniform() * self.width as f64;
+            let top = self.horizon(x);
+            (x, top + (0.1 + 0.8 * rng.uniform()) * (self.height as f64 - top), 60.0 + 500.0 * rng.uniform())
+        };
+        (0..count).map(|_| lamp()).collect()
+    }
+
+    /// Share of star light that passes the cloud, at a place in a frame.
+    pub fn clarity(&self, frame: usize, x: f64, y: f64) -> f32 {
+        if self.haze == 0.0 {
+            return 1.0;
+        }
+        let w = self.width as f64;
+        let (u, v, t) = (x / w, y / w, frame as f64 * 0.11);
+        let wave =
+            (5.0 * u + 3.0 * v - 2.0 * t).sin() + (4.0 * v - 6.5 * u + t + 1.0).sin() + (9.0 * u + 1.3 * t).cos() * 0.6;
+        1.0 - self.haze * (wave / 2.6).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn bracket(&self, frame: usize) -> f32 {
+        if self.brackets.is_empty() { 1.0 } else { self.brackets[frame % self.brackets.len()] }
+    }
+
+    /// Star width of one frame (one standard deviation) in pixels.
+    pub fn sigma(&self, frame: usize) -> f64 {
+        let mut rng = Rng::new(self.seed ^ 0x5EE1 ^ ((frame as u64) << 18));
+        self.psf_sigma * (1.0 + self.seeing * rng.normal()).clamp(0.6, 2.5)
+    }
+
+    fn start(&self, frame: usize) -> Rng {
+        Rng::new(self.seed.wrapping_mul(31).wrapping_add(frame as u64 + 1))
+    }
+
+    fn draw_trail(&self, rng: &mut Rng) -> Option<Trail> {
+        let (w, h) = (self.width as f64, self.height as f64);
+        (rng.uniform() < self.satellite_rate).then(|| Trail {
+            from: [rng.uniform() * w, 0.0],
+            to: [rng.uniform() * w, h],
+            level: self.satellite_level[0] + (self.satellite_level[1] - self.satellite_level[0]) * rng.uniform(),
+        })
+    }
+
+    /// The satellite in one frame, if there is one.
+    pub fn trail(&self, frame: usize) -> Option<Trail> {
+        self.draw_trail(&mut self.start(frame))
+    }
+
+    /// Stars and nebulae of one channel at every pixel, as a perfect camera would see them with
+    /// the geometry of `frame`: no noise, sky level, haze, shading or ground. In sensor units.
+    pub fn truth(&self, frame: usize, channel: usize) -> Vec<f32> {
+        let mut light = vec![0f32; self.width * self.height];
+        self.sky_light(&mut light, frame, self.psf_sigma, |_, _| channel, |_, _| 1.0);
+        light
+    }
+
+    /// Adds glows and stars.
+    fn sky_light(
+        &self,
+        light: &mut [f32],
+        frame: usize,
+        sigma: f64,
+        channel: impl Fn(usize, usize) -> usize,
+        clear: impl Fn(usize, usize) -> f32,
+    ) {
+        let (w, h) = (self.width, self.height);
+        let shift = self.shift(frame);
+        for glow in &self.glows {
+            let Some([px, py]) = self.project(glow.dir, frame) else { continue };
+            let reach = 4.0 * glow.radius;
+            let k = 0.5 / (glow.radius * glow.radius);
+            for y in (py - reach).max(0.0) as usize..(py + reach).clamp(0.0, h as f64) as usize {
+                for x in (px - reach).max(0.0) as usize..(px + reach).clamp(0.0, w as f64) as usize {
+                    let d2 = (x as f64 - px).powi(2) + (y as f64 - py).powi(2);
+                    light[y * w + x] += glow.level[channel(x, y)] * clear(x, y) * (-d2 * k).exp() as f32;
+                }
+            }
+        }
+        const STEPS: usize = 3;
+        let start = frame as f64 * self.interval_s;
+        let norm = 1.0 / (std::f64::consts::TAU * sigma * sigma * STEPS as f64);
+        for star in &self.stars {
+            for step in 0..STEPS {
+                let t = start + self.exposure_s * (step as f64 + 0.5) / STEPS as f64;
+                let Some([px, py]) = self.project_at(star.dir, t, shift) else { continue };
+                self.spot(px, py, sigma, |x, y, g| {
+                    light[y * w + x] += star.flux[channel(x, y)] * clear(x, y) * (g * norm) as f32;
+                });
+            }
+        }
     }
 
     fn project_at(&self, dir: V3, seconds: f64, shift: [f64; 2]) -> Option<[f64; 2]> {
@@ -212,62 +400,58 @@ impl Scene {
     /// Sensor values of one frame.
     pub fn render(&self, frame: usize, pattern: [u8; 4]) -> Vec<u16> {
         let (w, h) = (self.width, self.height);
-        let mut rng = Rng::new(self.seed.wrapping_mul(31).wrapping_add(frame as u64 + 1));
+        let mut rng = self.start(frame);
+        let trail = self.draw_trail(&mut rng);
         let shift = self.shift(frame);
+        let sigma = self.sigma(frame);
         let cloudy = self.cloudy.contains(&frame);
         let (star_gain, sky_gain) = if cloudy { (0.25, 1.8) } else { (1.0, 1.0) };
         let channel = |x: usize, y: usize| pattern[(y & 1) * 2 + (x & 1)] as usize;
+        let clear = |x: usize, y: usize| self.clarity(frame, x as f64, y as f64) * star_gain;
 
         let mut light = vec![0f32; w * h];
         for y in 0..h {
             for x in 0..w {
                 let slope = 1.0 + self.gradient * (x as f32 / w as f32 - 0.5);
-                light[y * w + x] = self.sky[channel(x, y)] * slope * sky_gain;
+                // Cloud reflects the light of the ground.
+                let glow = 1.0 + 0.8 * (1.0 - self.clarity(frame, x as f64, y as f64));
+                light[y * w + x] = self.sky[channel(x, y)] * slope * sky_gain * glow;
+            }
+        }
+        self.sky_light(&mut light, frame, sigma, channel, clear);
+
+        if let Some(Trail { from: a, to: b, level }) = trail {
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            for i in 0..(len * 2.0) as usize {
+                let t = i as f64 / (len * 2.0);
+                self.spot(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, sigma, |x, y, g| {
+                    light[y * w + x] += (level * g * 0.25) as f32;
+                });
             }
         }
 
-        for glow in &self.glows {
-            let Some([px, py]) = self.project(glow.dir, frame) else { continue };
-            let reach = 4.0 * glow.radius;
-            let k = 0.5 / (glow.radius * glow.radius);
-            for y in (py - reach).max(0.0) as usize..(py + reach).clamp(0.0, h as f64) as usize {
-                for x in (px - reach).max(0.0) as usize..(px + reach).clamp(0.0, w as f64) as usize {
-                    let d2 = (x as f64 - px).powi(2) + (y as f64 - py).powi(2);
-                    light[y * w + x] += glow.level[channel(x, y)] * star_gain * (-d2 * k).exp() as f32;
+        if self.ground.is_some() {
+            let lamps = self.lamps();
+            for x in 0..w {
+                let gx = x as f64 - shift[0];
+                let top = self.horizon(gx) + shift[1];
+                for y in top.floor().max(0.0) as usize..h {
+                    // The first pixel is partly sky.
+                    let share = (y as f64 + 1.0 - top).clamp(0.0, 1.0) as f32;
+                    let ground = self.ground_at(channel(x, y), gx, y as f64 - shift[1], &lamps);
+                    light[y * w + x] = light[y * w + x] * (1.0 - share) + ground * share;
                 }
             }
         }
-
-        const STEPS: usize = 3;
-        let start = frame as f64 * self.interval_s;
-        let norm = 1.0 / (std::f64::consts::TAU * self.psf_sigma * self.psf_sigma * STEPS as f64);
-        for star in &self.stars {
-            for step in 0..STEPS {
-                let t = start + self.exposure_s * (step as f64 + 0.5) / STEPS as f64;
-                let Some([px, py]) = self.project_at(star.dir, t, shift) else { continue };
-                self.spot(px, py, |x, y, g| {
-                    light[y * w + x] += star.flux[channel(x, y)] * star_gain * (g * norm) as f32;
-                });
-            }
+        let bracket = self.bracket(frame);
+        if bracket != 1.0 {
+            light.iter_mut().for_each(|l| *l *= bracket);
         }
 
         if self.shading != [0.0; 3] {
             for (i, l) in light.iter_mut().enumerate() {
                 let (x, y) = (i % w, i / w);
                 *l *= self.transmission(channel(x, y), (x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
-            }
-        }
-
-        if rng.uniform() < self.satellite_rate {
-            let a = [rng.uniform() * w as f64, 0.0];
-            let b = [rng.uniform() * w as f64, h as f64];
-            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
-            let level = 100.0 + 200.0 * rng.uniform();
-            for i in 0..(len * 2.0) as usize {
-                let t = i as f64 / (len * 2.0);
-                self.spot(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, |x, y, g| {
-                    light[y * w + x] += (level * g * 0.25) as f32;
-                });
             }
         }
 
@@ -284,15 +468,16 @@ impl Scene {
     }
 
     /// Calls `f` with the unnormalised Gaussian weight of each pixel near a point.
-    fn spot(&self, px: f64, py: f64, mut f: impl FnMut(usize, usize, f64)) {
-        const R: i64 = 4;
+    fn spot(&self, px: f64, py: f64, sigma: f64, mut f: impl FnMut(usize, usize, f64)) {
+        // Four pixels hold all light of the usual star width.
+        let r = (4.0f64).max((4.0 * sigma).ceil()) as i64;
         let (cx, cy) = (px.round() as i64, py.round() as i64);
-        if cx < -R || cy < -R || cx > self.width as i64 + R || cy > self.height as i64 + R {
+        if cx < -r || cy < -r || cx > self.width as i64 + r || cy > self.height as i64 + r {
             return;
         }
-        let k = 0.5 / (self.psf_sigma * self.psf_sigma);
-        for y in (cy - R).max(0)..=(cy + R).min(self.height as i64 - 1) {
-            for x in (cx - R).max(0)..=(cx + R).min(self.width as i64 - 1) {
+        let k = 0.5 / (sigma * sigma);
+        for y in (cy - r).max(0)..=(cy + r).min(self.height as i64 - 1) {
+            for x in (cx - r).max(0)..=(cx + r).min(self.width as i64 - 1) {
                 let d2 = (x as f64 - px).powi(2) + (y as f64 - py).powi(2);
                 f(x as usize, y as usize, (-d2 * k).exp());
             }

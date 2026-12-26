@@ -65,6 +65,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "astro-lab"
+version = "0.1.0"
+dependencies = [
+ "astro-core",
+ "astro-synth",
+ "rayon",
+]
+
+[[package]]
 name = "astro-pipe"
 version = "0.1.0"
 dependencies = [
