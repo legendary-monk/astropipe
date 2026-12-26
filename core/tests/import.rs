@@ -43,13 +43,27 @@ fn repairs_dark_corners_in_every_format() {
     ];
     for (name, bytes) in files {
         let edit = Edit::new(import::open(bytes).unwrap_or_else(|e| panic!("{name}: {e}")));
-        assert!(edit.has_flat(), "{name}");
+        assert!(edit.has_flat() && edit.trusts_flat(), "{name}");
         let p = edit.render(&Look { corners: 1.0, ..Look::default() });
         let c = patch(&p, 5, 5);
         let tint = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
         println!("{name}: spread {:.3}, before {:.3}, tint {tint:.3}", spread(&p), spread(&edit.original()));
         assert!(spread(&p) < 0.03 && tint < 0.03, "{name}");
     }
+}
+
+/// A nebula in the centre is brighter than the corners, but not because of the lens.
+#[test]
+fn a_central_nebula_is_not_a_lens() {
+    let mut raw = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    let (w, h) = (raw.width, raw.height);
+    for (c, p) in raw.rgb.iter_mut().enumerate() {
+        for (i, v) in p.iter_mut().enumerate() {
+            let r = ((i % w) as f32 - w as f32 / 2.0).hypot((i / w) as f32 - h as f32 / 2.0);
+            *v = 0.03 + 0.05 * [1.0, 0.4, 0.5][c] * (-r / 120.0).exp() + (i * 7919 % 101) as f32 * 1e-5;
+        }
+    }
+    assert!(!Edit::new(raw).trusts_flat());
 }
 
 #[test]

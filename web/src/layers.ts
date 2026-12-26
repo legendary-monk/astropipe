@@ -1,0 +1,217 @@
+// Layers: what they can do, their starting values, and ready-made actions.
+import type { Levels } from "./tools";
+
+export type Point = [number, number];
+export type Curves = [Point[], Point[], Point[], Point[]];
+export type Effect =
+  | { kind: "curves"; points: Curves }
+  | { kind: "levels"; points: Levels[]; out: [number, number] }
+  | { kind: "colour"; saturation: number; vibrance: number; hue: number; warmth: number; tint: number }
+  | { kind: "mixer"; rows: [number, number, number][] }
+  | { kind: "mono"; mix: [number, number, number]; colour: [number, number, number]; negative: boolean }
+  | { kind: "gradient"; fine: number; tint_only: boolean }
+  | { kind: "noise"; light: number; colour: number; blotch: number }
+  | { kind: "banding"; rows: number; columns: number }
+  | { kind: "halo"; size: number; amount: number }
+  | { kind: "detail"; fine: number; medium: number; large: number; fade: number }
+  | { kind: "stars"; size: number; light: number }
+  | { kind: "spikes"; length: number; width: number; rays: number; angle: number; count: number };
+export type Kind = Effect["kind"];
+export type Blend = "normal" | "lighten" | "darken" | "screen" | "multiply" | "overlay" | "light" | "colour";
+export type Area = "all" | "stars" | "giants" | "nebula" | "sky" | "bright";
+export type Stroke = { r: number; erase: boolean; points: Point[] };
+export type Mask = { area: Area; invert: boolean; strokes: Stroke[] };
+export type Layer = { name: string; on: boolean; opacity: number; blend: Blend; mask: Mask; effect: Effect };
+
+export const BLENDS: [Blend, string][] = [
+  ["normal", "Normal"], ["light", "Brightness only"], ["colour", "Colour only"], ["lighten", "Lighten"],
+  ["darken", "Darken"], ["screen", "Screen"], ["multiply", "Multiply"], ["overlay", "Overlay"],
+];
+export const AREAS: [Area, string][] = [
+  ["all", "Everywhere"], ["stars", "All stars"], ["giants", "Bright stars"],
+  ["nebula", "Nebulae"], ["sky", "Empty sky"], ["bright", "Bright areas"],
+];
+
+/** `from` is the lowest slider position, `unit` the number shown at 1. */
+export type Field = { key: string; label: string; from?: number; to?: number; step?: number; unit?: number; help?: string };
+export type Switch = { key: string; label: string };
+
+type Info = { label: string; group: string; help: string; start: () => Effect; fields?: Field[]; switches?: Switch[] };
+
+const line = (): Point[] => [[0, 0], [1, 1]];
+export const straight = (): Curves => [line(), line(), line(), line()];
+const neutral = (): Levels[] => [0, 1, 2, 3].map(() => [0, 0.5, 1]);
+const both = { from: -1 };
+
+export const KINDS: Record<Kind, Info> = {
+  curves: { label: "Curves", group: "Light and colour", help: "Tap the line to add a point, then drag it. Drag a point out of the chart to remove it.", start: () => ({ kind: "curves", points: straight() }) },
+  levels: { label: "Levels", group: "Light and colour", help: "", start: () => ({ kind: "levels", points: neutral(), out: [0, 1] }) },
+  colour: {
+    label: "Colour", group: "Light and colour", help: "The brightness stays the same.",
+    start: () => ({ kind: "colour", saturation: 0, vibrance: 0, hue: 0, warmth: 0, tint: 0 }),
+    fields: [
+      { key: "saturation", label: "Saturation", ...both }, { key: "vibrance", label: "Pale colours", ...both },
+      { key: "hue", label: "Hue shift", ...both, unit: 180 }, { key: "warmth", label: "Blue to orange", ...both }, { key: "tint", label: "Green to magenta", ...both },
+    ],
+  },
+  mixer: {
+    label: "Channel mixer", group: "Light and colour", help: "Each new colour is a sum of the old red, green and blue.",
+    start: () => ({ kind: "mixer", rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] }),
+    fields: ["Red", "Green", "Blue"].flatMap((to, i) => ["red", "green", "blue"].map((from, j) => ({ key: `rows.${i}.${j}`, label: `${to} from ${from}`, from: -1, to: 2 }))),
+  },
+  mono: {
+    label: "Single colour", group: "Light and colour", help: "Turns the brightness into shades of one colour.",
+    start: () => ({ kind: "mono", mix: [0.3, 0.5, 0.2], colour: [1, 1, 1], negative: false }),
+    fields: [{ key: "mix.0", label: "From red" }, { key: "mix.1", label: "From green" }, { key: "mix.2", label: "From blue" }],
+    switches: [{ key: "negative", label: "Negative" }],
+  },
+  gradient: {
+    label: "Gradient removal", group: "Clean", help: "Makes the sky even. Nebulae stay.",
+    start: () => ({ kind: "gradient", fine: 0.3, tint_only: false }),
+    fields: [{ key: "fine", label: "Follow small patches", help: "High values can flatten faint nebulae." }],
+    switches: [{ key: "tint_only", label: "Colour only, keep the brightness" }],
+  },
+  noise: {
+    label: "Noise reduction", group: "Clean", help: "Stars stay sharp.",
+    start: () => ({ kind: "noise", light: 0.4, colour: 0.6, blotch: 0 }),
+    fields: [{ key: "light", label: "Grain" }, { key: "colour", label: "Colour noise" }, { key: "blotch", label: "Colour blotches", help: "Wide patches of false colour." }],
+  },
+  banding: {
+    label: "Banding removal", group: "Clean", help: "Removes stripes that come from the camera sensor.",
+    start: () => ({ kind: "banding", rows: 1, columns: 0 }),
+    fields: [{ key: "rows", label: "Horizontal stripes" }, { key: "columns", label: "Vertical stripes" }],
+  },
+  halo: {
+    label: "Blue halo removal", group: "Clean", help: "Removes blue and violet rims of bright stars.",
+    start: () => ({ kind: "halo", size: 0.2, amount: 1 }),
+    fields: [{ key: "size", label: "Halo size" }, { key: "amount", label: "Removal" }],
+  },
+  detail: {
+    label: "Sharpen or soften", group: "Shape", help: "Right sharpens, left softens. Stars get no dark rings.",
+    start: () => ({ kind: "detail", fine: 0.3, medium: 0.3, large: 0, fade: 0 }),
+    fields: [
+      { key: "fine", label: "Fine detail", ...both }, { key: "medium", label: "Medium structures", ...both }, { key: "large", label: "Large structures", ...both },
+      { key: "fade", label: "Mostly lighter", help: "Holds back the darkening." },
+    ],
+  },
+  stars: {
+    label: "Star size and light", group: "Shape", help: "Zero brightness removes the stars.",
+    start: () => ({ kind: "stars", size: 0.4, light: 1 }),
+    fields: [{ key: "size", label: "Shrink" }, { key: "light", label: "Brightness" }],
+  },
+  spikes: {
+    label: "Star spikes", group: "Shape", help: "Decoration: these rays are drawn, not photographed.",
+    start: () => ({ kind: "spikes", length: 0.25, width: 0.3, rays: 4, angle: 0, count: 0.2 }),
+    fields: [
+      { key: "length", label: "Length" }, { key: "width", label: "Width" }, { key: "rays", label: "Rays", from: 2, to: 8, step: 2, unit: 1 },
+      { key: "angle", label: "Angle", to: 0.5, unit: 180 }, { key: "count", label: "Number of stars", help: "Starts with the brightest." },
+    ],
+  },
+};
+
+// ---------------------------------------------------------------------------------- curves
+
+/** Points of an arcsinh curve, evenly spaced in brightness. */
+export function arcsinh(k: number): Point[] {
+  const top = Math.asinh(k);
+  return Array.from({ length: 9 }, (_, i) => [i === 8 ? 1 : Math.sinh((i / 8) * top) / k, i / 8]);
+}
+
+export const CURVES: [string, Point[]][] = [
+  ["Straight line", line()],
+  ["Darker", [[0, 0], [0.5, 0.38], [1, 1]]],
+  ["Lighter", [[0, 0], [0.5, 0.62], [1, 1]]],
+  ["Medium contrast", [[0, 0], [0.25, 0.2], [0.75, 0.8], [1, 1]]],
+  ["Strong contrast", [[0, 0], [0.25, 0.14], [0.75, 0.86], [1, 1]]],
+  ["Negative", [[0, 1], [1, 0]]],
+  ...[10, 30, 100, 300, 1000].map((k): [string, Point[]] => [`Arcsinh ${k}`, arcsinh(k)]),
+];
+
+/** The same smooth curve as in the core. */
+export function curve(points: Point[]): (v: number) => number {
+  const p = [...points].sort((a, b) => a[0] - b[0]);
+  const slope = p.slice(1).map((q, i) => (q[1] - p[i]![1]) / Math.max(1e-6, q[0] - p[i]![0]));
+  const bend = p.map((_, i) => {
+    if (i === 0 || i === p.length - 1) return slope[Math.min(i, slope.length - 1)] ?? 0;
+    const [a, b] = [slope[i - 1]!, slope[i]!];
+    return a * b <= 0 ? 0 : (2 * a * b) / (a + b);
+  });
+  return (v) => {
+    const [first, last] = [p[0], p[p.length - 1]];
+    if (!first || !last) return v;
+    if (v <= first[0]) return first[1];
+    if (v >= last[0]) return last[1];
+    let i = 0;
+    while (p[i + 1]![0] <= v) i++;
+    const [[x0, y0], [x1, y1]] = [p[i]!, p[i + 1]!];
+    const step = x1 - x0, t = (v - x0) / step, t2 = t * t, t3 = t2 * t;
+    const y = (2 * t3 - 3 * t2 + 1) * y0 + (t3 - 2 * t2 + t) * step * bend[i]! + (3 * t2 - 2 * t3) * y1 + (t3 - t2) * step * bend[i + 1]!;
+    return Math.min(1, Math.max(0, y));
+  };
+}
+
+// --------------------------------------------------------------------------------- actions
+
+export function layer(effect: Effect, name = KINDS[effect.kind].label, rest: Partial<Omit<Layer, "mask">> & { area?: Area; invert?: boolean } = {}): Layer {
+  const { area = "all", invert = false, ...own } = rest;
+  return { name, on: true, opacity: 1, blend: "normal", mask: { area, invert, strokes: [] }, effect, ...own };
+}
+
+const all = (points: Point[]): Effect => ({ kind: "curves", points: [points, line(), line(), line()] });
+const lift = (y: number) => all([[0, 0], [0.3, 0.3 + y], [1, 1]]);
+const colour = (change: object): Effect => ({ ...KINDS.colour.start(), ...change }) as Effect;
+const spikes = (name: string, length: number, width: number, count: number) => () => [layer({ kind: "spikes", length, width, rays: 4, angle: 0, count }, name)];
+
+/** Each action adds ordinary layers, so every step stays open to change. */
+export const ACTIONS: { group: string; items: [string, () => Layer[]][] }[] = [
+  { group: "Sky", items: [
+    ["Soft colour gradient removal", () => [layer({ kind: "gradient", fine: 0, tint_only: true }, "Soft gradient")]],
+    ["Hard colour gradient removal", () => [layer({ kind: "gradient", fine: 1, tint_only: true }, "Hard gradient")]],
+    ["Light pollution removal", () => [layer({ kind: "gradient", fine: 0.3, tint_only: false }, "Light pollution")]],
+    ["Strong light pollution removal", () => [
+      layer({ kind: "gradient", fine: 1, tint_only: false }, "Light pollution"),
+      layer(all([[0, 0], [0.12, 0.08], [0.4, 0.4], [1, 1]]), "Darker sky", { area: "sky", blend: "light" }),
+    ]],
+  ] },
+  { group: "Noise", items: [
+    ["Light noise reduction", () => [layer({ kind: "noise", light: 0.3, colour: 0.5, blotch: 0 }, "Noise")]],
+    ["Deep noise reduction", () => [layer({ kind: "noise", light: 0.8, colour: 1, blotch: 0.4 }, "Deep noise")]],
+    ["Colour blotch reduction", () => [layer({ kind: "noise", light: 0, colour: 0.4, blotch: 0.8 }, "Colour blotches")]],
+    ["Horizontal banding reduction", () => [layer({ kind: "banding", rows: 1, columns: 0 }, "Horizontal banding")]],
+    ["Vertical banding reduction", () => [layer({ kind: "banding", rows: 0, columns: 1 }, "Vertical banding")]],
+    ["Less crunchy, more fuzzy", () => [layer({ kind: "detail", fine: -0.8, medium: -0.2, large: 0, fade: 0 }, "Softer")]],
+  ] },
+  { group: "Nebulae and galaxies", items: [
+    ["Local contrast", () => [layer({ kind: "detail", fine: 0, medium: 0.4, large: 0.5, fade: 0 }, "Local contrast")]],
+    ["Sharpen, mostly lighter", () => [layer({ kind: "detail", fine: 0.6, medium: 0.3, large: 0, fade: 0.7 }, "Sharpen")]],
+    ["Lighten nebulae, dim stars", () => [
+      layer(lift(0.12), "Lighter nebulae", { area: "nebula", blend: "light" }),
+      layer({ kind: "stars", size: 0.1, light: 0.7 }, "Dimmer stars"),
+    ]],
+    ["Enhance nebulae, reduce stars", () => [
+      layer({ kind: "detail", fine: 0.2, medium: 0.4, large: 0.5, fade: 0.3 }, "Nebula detail", { area: "nebula" }),
+      layer(lift(0.08), "Lighter nebulae", { area: "nebula", blend: "light" }),
+      layer(colour({ saturation: 0.2, vibrance: 0.3 }), "Nebula colour", { area: "nebula" }),
+      layer({ kind: "stars", size: 0.5, light: 0.85 }, "Smaller stars"),
+    ]],
+    ["Protect a bright core", () => [layer(all([[0, 0], [0.5, 0.42], [1, 0.72]]), "Darker core", { area: "bright", blend: "light" })]],
+  ] },
+  { group: "Stars", items: [
+    ["Make stars smaller", () => [layer({ kind: "stars", size: 0.5, light: 1 }, "Smaller stars")]],
+    ["Increase star colour", () => [layer(colour({ saturation: 0.6, vibrance: 0.4 }), "Star colour", { area: "stars" })]],
+    ["Adjust bright stars", () => [layer(all([[0, 0], [0.5, 0.42], [1, 1]]), "Bright stars", { area: "giants" })]],
+    ["Remove small blue halos", () => [layer({ kind: "halo", size: 0.1, amount: 1 }, "Small halos")]],
+    ["Remove large blue halos", () => [layer({ kind: "halo", size: 0.7, amount: 1 }, "Large halos")]],
+    ["Tiny star spikes", spikes("Tiny spikes", 0.06, 0.1, 0.4)],
+    ["Small star spikes", spikes("Small spikes", 0.15, 0.2, 0.25)],
+    ["Medium star spikes", spikes("Medium spikes", 0.35, 0.3, 0.15)],
+    ["Fat star spikes", spikes("Fat spikes", 0.4, 0.9, 0.1)],
+  ] },
+  { group: "Filters and black and white", items: [
+    ["Hydrogen (Ha) false colour", () => [layer({ kind: "mono", mix: [1, 0, 0], colour: [1, 0.16, 0.12], negative: false }, "Hydrogen red")]],
+    ["Oxygen (OIII) false colour", () => [layer({ kind: "mono", mix: [0, 0.5, 0.5], colour: [0.1, 0.75, 0.8], negative: false }, "Oxygen teal")]],
+    ["Green from red and blue", () => [layer({ kind: "mixer", rows: [[1, 0, 0], [0.5, 0, 0.5], [0, 0, 1]] }, "New green")]],
+    ["Black and white", () => [layer({ kind: "mono", mix: [0.3, 0.5, 0.2], colour: [1, 1, 1], negative: false }, "Black and white")]],
+    ["Negative black and white", () => [layer({ kind: "mono", mix: [0.3, 0.5, 0.2], colour: [1, 1, 1], negative: true }, "Negative")]],
+  ] },
+];

@@ -67,6 +67,7 @@
         <div id="sheet">
           <canvas id="view" role="img" aria-label="Your picture"></canvas>
           <canvas id="before" role="img" aria-label="Picture before editing" hidden></canvas>
+          <canvas id="mask" aria-hidden="true" hidden></canvas>
           <div id="crop" hidden>
             <button class="corner" data-corner="lt" aria-label="Top left corner"></button>
             <button class="corner" data-corner="rt" aria-label="Top right corner"></button>
@@ -81,9 +82,14 @@
           <button id="undo">Undo</button>
           <button id="redo">Redo</button>
           <button id="compare">Hold for before</button>
+          <button id="clipping" aria-pressed="false" title="Marks burnt-out pixels red and black pixels blue">Clipping</button>
         </div>
         <div class="tabs" id="tabs" role="tablist" aria-label="Tools"></div>
         <form id="sliders"></form>
+        <details id="history">
+          <summary>History</summary>
+          <ol class="history" id="steps"></ol>
+        </details>
         <button class="primary" id="save-jpeg" data-kind="jpeg">Save picture</button>
         <button id="share" hidden>Share picture</button>
         <details>

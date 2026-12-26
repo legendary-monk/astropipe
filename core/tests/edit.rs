@@ -85,26 +85,33 @@ fn sliders_do_what_they_say() {
     let render = |l: Look| edit.render(&l);
     let sky = |p: &Picture| grey(patch(p, 205, 205));
 
-    assert!(sky(&render(Look { stretch: 1.0, ..look })) > sky(&render(Look { stretch: 0.0, ..look })) * 1.5);
+    assert!(
+        sky(&render(Look { stretch: 1.0, ..look.clone() })) > sky(&render(Look { stretch: 0.0, ..look.clone() })) * 1.5
+    );
 
     let tint = |p: &Picture| {
         let n = patch(p, 445, 285);
         n[0] - n[1]
     };
-    assert!(tint(&render(Look { colour: 1.0, ..look })) > tint(&render(Look { colour: 0.0, ..look })) + 0.05);
+    assert!(
+        tint(&render(Look { colour: 1.0, ..look.clone() }))
+            > tint(&render(Look { colour: 0.0, ..look.clone() })) + 0.05
+    );
 
     let slope = |p: &Picture| (grey(patch(p, 605, 245)) - grey(patch(p, 5, 245))).abs();
-    assert!(slope(&render(Look { background: 0.0, ..look })) > slope(&render(look)) + 0.05);
+    assert!(slope(&render(Look { background: 0.0, ..look.clone() })) > slope(&render(look.clone())) + 0.05);
 
     let grain = |p: &Picture| {
         let v: Vec<f32> = (0..100).map(|i| p.rgb[((205 + i / 10) * W + 205 + i % 10) * 3 + 1] as f32).collect();
         let mean = v.iter().sum::<f32>() / 100.0;
         v.iter().map(|x| (x - mean).powi(2)).sum::<f32>()
     };
-    assert!(grain(&render(Look { noise: 0.0, ..look })) > 4.0 * grain(&render(Look { noise: 1.0, ..look })));
+    assert!(
+        grain(&render(Look { noise: 0.0, ..look.clone() })) > 4.0 * grain(&render(Look { noise: 1.0, ..look.clone() }))
+    );
 
     let rim = |p: &Picture| p.rgb[(220 * W + 222) * 3 + 1];
-    assert!(rim(&render(Look { stars: 1.0, ..look })) > rim(&render(Look { stars: 0.0, ..look })));
+    assert!(rim(&render(Look { stars: 1.0, ..look.clone() })) > rim(&render(Look { stars: 0.0, ..look.clone() })));
 }
 
 #[test]

@@ -162,6 +162,106 @@ try {
   assert.deepEqual(await size(), full);
   assert.equal(await pixels(), automatic);
 
+  // Layers: an action adds layers, and each one can be hidden, moved, changed and deleted.
+  const layerNames = () => page.locator(".layer-name").allTextContents();
+  await page.getByRole("tab", { name: "Layers" }).click();
+  await page.locator("#add-action").selectOption("Lighten nebulae, dim stars");
+  await idle();
+  assert.deepEqual(await layerNames(), ["Dimmer stars", "Lighter nebulae"]);
+  const acted = await pixels();
+  assert.notEqual(acted, automatic);
+  await page.getByRole("button", { name: "Hide Dimmer stars" }).click();
+  await page.getByRole("button", { name: "Hide Lighter nebulae" }).click();
+  await idle();
+  assert.equal(await pixels(), automatic);
+  await page.getByRole("button", { name: "Move up Lighter nebulae" }).click();
+  assert.deepEqual(await layerNames(), ["Lighter nebulae", "Dimmer stars"]);
+  // The history returns to any step.
+  await page.locator("#history summary").click();
+  await page.locator("#steps").getByRole("button", { name: "Lighten nebulae, dim stars" }).click();
+  await idle();
+  assert.equal(await pixels(), acted);
+  await shot(page, "layers");
+  await page.locator("#history summary").click();
+  await page.getByRole("button", { name: "Delete Dimmer stars" }).click();
+  await page.getByRole("button", { name: "Delete Lighter nebulae" }).click();
+  await idle();
+  assert.equal(await pixels(), automatic);
+
+  // Curves: a preset, a dragged point, and the picker makes a tinted sky neutral.
+  await page.locator("#add-layer").selectOption("curves");
+  await page.locator("#curve-preset").selectOption("Lighter");
+  await idle();
+  const lighter = await average();
+  assert(lighter.every((v, c) => v > plain[c] + 5), `${plain} to ${lighter}`);
+  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  // Below the picture, which stays at the top.
+  await page.locator(".curve canvas").evaluate((c) => c.scrollIntoView({ block: "end" }));
+  const chart = await page.locator(".curve canvas").boundingBox();
+  await page.mouse.move(chart.x + chart.width / 4, chart.y + (chart.height * 3) / 4);
+  await page.mouse.down();
+  await page.mouse.move(chart.x + chart.width / 4, chart.y + chart.height / 2, { steps: 4 });
+  await page.mouse.up();
+  await idle();
+  assert(Math.abs(Number(await page.locator("#curve-1").inputValue()) - 0.5) < 0.03);
+  await shot(page, "curves");
+  await page.getByRole("button", { name: "Clear", exact: true }).click();
+  await page.locator(".layer-editor").getByRole("button", { name: "Red", exact: true }).click();
+  await page.locator("#curve-preset").selectOption("Lighter");
+  await idle();
+  const tinted = await average();
+  assert(tinted[0] > tinted[1] + 5);
+  await page.locator("#add-layer").selectOption("levels");
+  await page.getByRole("button", { name: "Pick sky" }).click();
+  await page.evaluate(() => scrollTo(0, 0));
+  const sheet = await page.locator("#sheet").boundingBox();
+  const spot = [sheet.x + sheet.width * 0.3, sheet.y + sheet.height * 0.3];
+  await page.mouse.click(...spot);
+  await page.waitForFunction(() => document.querySelector("#steps").textContent.includes("pick black"));
+  await idle();
+  const picked = await average();
+  assert(Math.abs(picked[0] - picked[1]) < 0.4 * (tinted[0] - tinted[1]), `${tinted} to ${picked}`);
+
+  // A painted mask limits a layer to the stroke, also after a turn and with a border.
+  await page.getByText("Reset to automatic").click();
+  await page.getByRole("tab", { name: "Crop" }).click();
+  await page.getByRole("button", { name: "Turn right" }).click();
+  await page.locator("#frame").fill("0.5");
+  await page.getByRole("tab", { name: "Layers" }).click();
+  await idle();
+  const at = (x, y) => page.evaluate(([x, y]) => {
+    const c = document.querySelector("#view");
+    const d = c.getContext("2d").getImageData(c.width * x - 5, c.height * y - 5, 10, 10).data;
+    return d.filter((_, i) => i % 4 < 3).reduce((a, b) => a + b, 0) / 300;
+  }, [x, y]);
+  const old = [await at(0.35, 0.35), await at(0.7, 0.7)];
+  await page.locator("#add-layer").selectOption("curves");
+  await page.locator("#curve-preset").selectOption("Negative");
+  await page.getByRole("button", { name: "Paint in" }).click();
+  await idle();
+  await page.evaluate(() => scrollTo(0, 0));
+  const turned = await page.locator("#sheet").boundingBox();
+  await page.mouse.move(turned.x + turned.width * 0.3, turned.y + turned.height * 0.35);
+  await page.mouse.down();
+  await page.mouse.move(turned.x + turned.width * 0.4, turned.y + turned.height * 0.35, { steps: 5 });
+  await page.mouse.up();
+  await idle();
+  await shot(page, "painted");
+  const fresh = [await at(0.35, 0.35), await at(0.7, 0.7)];
+  assert(fresh[0] > old[0] + 100 && Math.abs(fresh[1] - old[1]) < 1, `${old} to ${fresh}`);
+
+  // A saved look returns the layers without the paint.
+  await page.getByRole("tab", { name: "Looks" }).click();
+  await page.locator("#look-name").fill("Mine");
+  await page.getByRole("button", { name: "Save look" }).click();
+  await page.getByText("Reset to automatic").click();
+  await page.getByRole("button", { name: "Mine", exact: true }).click();
+  await idle();
+  assert((await average()).every((v) => v > 100));
+  await page.getByText("Reset to automatic").click();
+  await idle();
+  assert.equal(await pixels(), automatic);
+
   // Comparison with one photo while the button is held.
   await page.locator("#compare").focus();
   await page.keyboard.down("Space");

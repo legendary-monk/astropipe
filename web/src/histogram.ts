@@ -9,7 +9,7 @@ const CHANNELS = ["All", "Red", "Green", "Blue"];
 const POINTS = ["Black", "Midtone", "White"];
 
 /** The same curve as in the core. */
-function curve(v: number, [black, middle, white]: Levels): number {
+export function brightness(v: number, [black, middle, white]: Levels): number {
   const x = Math.min(1, Math.max(0, (v - black) / Math.max(0.001, white - black)));
   const m = Math.min(0.999, Math.max(0.001, middle));
   return ((m - 1) * x) / ((2 * m - 1) * x - m);
@@ -31,7 +31,7 @@ export class Histogram {
   private logButton: HTMLButtonElement;
   private note = document.createElement("p");
 
-  constructor(box: HTMLElement, private changed: (levels: Levels[], done: boolean) => void) {
+  constructor(box: HTMLElement, private changed: (levels: Levels[], done: boolean) => void, id = "level") {
     const row = (name: string) => Object.assign(document.createElement("div"), { className: name });
     const button = (text: string, action: () => void) => {
       const b = Object.assign(document.createElement("button"), { type: "button", textContent: text });
@@ -55,7 +55,7 @@ export class Histogram {
 
     const numbers = row("numbers");
     this.inputs = POINTS.map((name, i) => {
-      const input = Object.assign(document.createElement("input"), { type: "number", id: `level-${i}`, min: "0", max: "1", step: "0.005", inputMode: "decimal" });
+      const input = Object.assign(document.createElement("input"), { type: "number", id: `${id}-${i}`, min: "0", max: "1", step: "0.005", inputMode: "decimal" });
       input.onchange = () => {
         if (Number.isFinite(input.valueAsNumber)) this.move(i, input.valueAsNumber, true);
         else this.draw(this.levels);
@@ -180,7 +180,7 @@ export class Histogram {
     c.strokeStyle = "#f6dfae";
     c.lineWidth = 2;
     c.beginPath();
-    for (let x = 0; x <= w; x += 2) c.lineTo(x, h - curve((x / w) * this.span, l) * (h - 2) - 1);
+    for (let x = 0; x <= w; x += 2) c.lineTo(x, h - brightness((x / w) * this.span, l) * (h - 2) - 1);
     c.stroke();
   }
 }

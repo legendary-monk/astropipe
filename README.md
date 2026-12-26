@@ -21,10 +21,23 @@ Status: early version. Tests use synthetic photos.
 | Histogram | Black point, midtone and white point per colour, on 32-bit values, with zoom into the shadows |
 | Nebula contrast, bright cores | Work between the stars, so stars get no dark rings |
 | Star size, star brightness | Act on stars only; zero brightness removes them |
+| Layers | Masks that find stars, nebulae or empty sky by themselves |
 
-Nothing is invented: there is no generative AI.
+Nothing is invented: there is no generative AI. The one decoration is the star spikes layer, which draws rays and says so.
 
-Limits of this version: one picture at a time, no brushes or layers, and the zoom shows a reduced preview. Pictures above 26 megapixels are reduced.
+### Layers
+
+A layer changes the picture below it and stays open to change. It has a strength, a blend mode and a mask. The mask acts on everything, stars, bright stars, nebulae, empty sky or bright areas, and you can paint it by hand.
+
+| Group | Layers |
+|---|---|
+| Light and colour | Curves (points, arcsinh presets, sky, grey and white picker), levels, colour, channel mixer, single colour |
+| Clean | Gradient removal, noise and colour blotches, banding, blue halos |
+| Shape | Sharpen or soften, star size and light, star spikes |
+
+Actions add ready-made layers, such as "Enhance nebulae, reduce stars" or "Hydrogen (Ha) false colour". The look "By hand" starts with the dark picture as recorded, for a stretch with your own curves. You can save your tools and layers as a look for other pictures. The history returns to any step.
+
+Limits of this version: one picture at a time, so no exposure blending and no colour picture from separate filter files. Also, the zoom shows a reduced preview. Pictures above 26 megapixels are reduced.
 
 The app can also stack RAW photos of one session first. This needs up to 1.5 GB of free storage for 12 MP photos.
 

@@ -9,12 +9,15 @@ export class Viewer {
   private fingers = new Map<number, { x: number; y: number }>();
   private tapped = 0;
   private crop: Crop | undefined;
+  private touching = false;
+  /** Takes over touches with one finger. Positions go from 0 to 1 over the shown picture. */
+  touch: ((phase: "start" | "move" | "end" | "cancel", x: number, y: number) => void) | undefined;
 
   constructor(private stage: HTMLElement, private sheet: HTMLElement, private frame: HTMLElement, private cropped: (c: Crop, done: boolean) => void) {
     new ResizeObserver(() => this.layout()).observe(stage);
     stage.addEventListener("pointerdown", (e) => this.down(e));
     stage.addEventListener("pointermove", (e) => this.move(e));
-    for (const name of ["pointerup", "pointercancel"] as const) stage.addEventListener(name, (e) => this.fingers.delete(e.pointerId));
+    for (const name of ["pointerup", "pointercancel"] as const) stage.addEventListener(name, (e) => this.up(e, name === "pointerup"));
     stage.addEventListener("wheel", (e) => {
       e.preventDefault();
       this.zoomAt(Math.exp(-e.deltaY / 300), e.clientX, e.clientY);
@@ -74,7 +77,16 @@ export class Viewer {
     if (this.crop) return;
     this.stage.setPointerCapture(e.pointerId);
     this.fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (this.fingers.size > 1) return void (this.tapped = 0);
+    if (this.fingers.size > 1) {
+      // A second finger means zoom, not paint.
+      if (this.touching) this.tell("cancel", e);
+      this.touching = false;
+      return void (this.tapped = 0);
+    }
+    if (this.touch) {
+      this.touching = true;
+      return this.tell("start", e);
+    }
     if (e.timeStamp - this.tapped < 300) {
       this.tapped = 0;
       if (this.zoom > 1) this.reset();
@@ -82,9 +94,23 @@ export class Viewer {
     } else this.tapped = e.timeStamp;
   }
 
+  private tell(phase: "start" | "move" | "end" | "cancel", e: PointerEvent) {
+    const box = this.sheet.getBoundingClientRect();
+    this.touch?.(phase, (e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height);
+  }
+
+  private up(e: PointerEvent, done: boolean) {
+    if (this.touching && this.fingers.has(e.pointerId)) {
+      this.touching = false;
+      this.tell(done ? "end" : "cancel", e);
+    }
+    this.fingers.delete(e.pointerId);
+  }
+
   private move(e: PointerEvent) {
     const old = this.fingers.get(e.pointerId);
     if (!old) return;
+    if (this.touching) return this.tell("move", e);
     const now = { x: e.clientX, y: e.clientY };
     const other = [...this.fingers].find(([id]) => id !== e.pointerId)?.[1];
     if (Math.hypot(now.x - old.x, now.y - old.y) > 6) this.tapped = 0;

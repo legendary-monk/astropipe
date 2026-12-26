@@ -3,8 +3,11 @@ import { PREVIEW, Runner, matchFiles, settings } from "./session";
 import type { Progress, Step } from "./session";
 import { loadState, readFile, saveState, tidy } from "./store";
 import type { Rejected, Result, State } from "./store";
-import { AUTO, GROUPS, LOOKS } from "./tools";
+import { AUTO, GROUPS, LOOKS, NEED_CURVE } from "./tools";
 import type { Levels, Look, Slider } from "./tools";
+import { button as make, element, pressed, row } from "./dom";
+import type { Layer, Point } from "./layers";
+import { LayerPanel } from "./panel";
 import { drawTrails } from "./trails";
 import { Histogram } from "./histogram";
 import { Viewer } from "./viewer";
@@ -192,18 +195,19 @@ let look: Look = { ...AUTO };
 /** Automatic values for the open picture. */
 let auto: Look = { ...AUTO };
 let tab = "looks";
-let past: Look[] = [], future: Look[] = [];
-/** Last committed look. A slider changes `look` many times before it is released. */
-let kept: Look = look;
+/** Every step of the history, and the position of the current one. */
+let steps: { look: Look; label: string }[] = [];
+let now = 0;
+let clipping = false;
 let beforePhoto: HTMLCanvasElement | undefined;
 
 const viewer = new Viewer($("stage"), $("sheet"), $("crop"), (crop, done) => {
   look = { ...look, crop };
-  if (done) commit();
+  if (done) commit("Crop");
 });
 const cropping = () => tab === "frame";
 /** The crop frame needs the complete picture under it. */
-const shown = (): Look => (cropping() ? { ...look, crop: [0, 0, 1, 1] } : look);
+const shown = (): Look => (cropping() ? { ...look, crop: [0, 0, 1, 1], frame: 0 } : look);
 
 async function openResult(r: Result) {
   show("result");
@@ -211,18 +215,21 @@ async function openResult(r: Result) {
   darkroom?.close();
   darkroom = new Remote();
   try {
-    const { corners } = await darkroom.call("openPreview", r.dir, r.preview);
-    auto = { ...AUTO, corners: corners && r.imported ? 1 : 0 };
+    const { corners, lens, width, height } = await darkroom.call("openPreview", r.dir, r.preview);
+    longest = Math.max(width, height);
+    auto = { ...AUTO, corners: lens && r.imported ? 1 : 0 };
     // A finished picture already has contrast and colour. The full strength would double them.
     if ((JSON.parse(r.master) as { finished?: boolean }).finished) auto = { ...auto, stretch: 0.4, colour: 0.4 };
     look = { ...auto, ...(JSON.parse(localStorage.getItem(`look ${r.dir}`) ?? "{}") as Partial<Look>) };
-    kept = look;
-    [past, future] = [[], []];
+    [steps, now] = [[{ look, label: "Open" }], 0];
+    layerPanel.at = -1;
+    layerPanel.rest();
     tab = "looks";
     for (const tool of ["corners"]) $(tool).closest<HTMLElement>(".tool")!.hidden = !corners;
     await prepareCompare(r);
     refresh();
     viewer.reset();
+    current = "";
     await render();
   } catch (e) {
     return goHome(`The last picture could not be opened. ${e instanceof Error ? e.message : e}`);
@@ -259,15 +266,62 @@ function drawBefore() {
   const { turn, crop } = shown();
   const { width: w, height: h } = beforePhoto;
   const [tw, th] = turn % 2 ? [h, w] : [w, h];
-  const canvas = $<HTMLCanvasElement>("before");
-  [canvas.width, canvas.height] = [Math.round((crop[2] - crop[0]) * tw), Math.round((crop[3] - crop[1]) * th)];
+  const canvas = $<HTMLCanvasElement>("before"), view = $<HTMLCanvasElement>("view");
+  const [cw, ch] = [Math.round((crop[2] - crop[0]) * tw), Math.round((crop[3] - crop[1]) * th)];
+  // As much room at the edges as the border of the edited picture.
+  const edge = Math.round((cw * border) / Math.max(1, view.width - 2 * border));
+  [canvas.width, canvas.height] = [cw + 2 * edge, ch + 2 * edge];
   const c = canvas.getContext("2d")!;
+  c.fillRect(0, 0, canvas.width, canvas.height);
+  c.translate(edge, edge);
+  c.beginPath();
+  c.rect(0, 0, cw, ch);
+  c.clip();
   c.translate(tw / 2 - crop[0] * tw, th / 2 - crop[1] * th);
   c.rotate((turn * Math.PI) / 2);
   c.drawImage(beforePhoto, -w / 2, -h / 2);
 }
 
+/** Longer side of the uncut preview, and the border around the shown picture, in pixels. */
+let longest = 1, border = 0;
+
+/** Red marks burnt-out pixels, blue marks pixels without light in one colour. */
+function markClipping(shades: Uint8ClampedArray, width: number, edge: number) {
+  const height = shades.length / 4 / width;
+  for (let y = edge; y < height - edge; y++) {
+    for (let x = edge; x < width - edge; x++) {
+      const i = (y * width + x) * 4;
+      const [r, g, b] = [shades[i]!, shades[i + 1]!, shades[i + 2]!];
+      if (Math.max(r, g, b) === 255) shades.set([255, 50, 30], i);
+      else if (Math.min(r, g, b) === 0) shades.set([40, 90, 255], i);
+    }
+  }
+}
+
+/** Shows in red where the open layer acts. */
+function drawMask(share: Uint8Array | undefined) {
+  const canvas = $<HTMLCanvasElement>("mask"), { width, height } = $<HTMLCanvasElement>("view");
+  canvas.hidden = !share;
+  if (!share) return;
+  [canvas.width, canvas.height] = [width, height];
+  const red = new ImageData(width - 2 * border, height - 2 * border);
+  share.forEach((v, i) => red.data.set([255, 40, 40, v * 0.55], i * 4));
+  canvas.getContext("2d")!.putImageData(red, border, border);
+}
+
+/** Position in the picture before turn and crop, from a position in the shown picture. */
+function toSource(x: number, y: number): Point {
+  const { width, height } = $<HTMLCanvasElement>("view");
+  const { turn, crop } = shown();
+  const along = (v: number, size: number, from: number, to: number) =>
+    from + Math.min(1, Math.max(0, (v * size - border) / (size - 2 * border))) * (to - from);
+  const u = along(x, width, crop[0], crop[2]), v = along(y, height, crop[1], crop[3]);
+  return ([[u, v], [v, 1 - u], [1 - u, 1 - v], [1 - v, u]] as Point[])[turn % 4]!;
+}
+
 let rendering = false, stale = false;
+/** What the canvas shows now. A released slider asks for the same picture again. */
+let current = "";
 /** Draws the newest slider position. Skips positions that are already outdated. */
 async function render() {
   stale = true;
@@ -278,14 +332,28 @@ async function render() {
     while (stale) {
       stale = false;
       $("busy").textContent = "Updating";
-      const bytes = await darkroom!.call("render", JSON.stringify(shown()));
-      const [width, height] = new Uint32Array(bytes, 0, 2) as unknown as [number, number];
-      histogram.counts = new Uint32Array(bytes, 8, 3 * 512);
-      const shades = new Uint8ClampedArray(bytes, 8 + 4 * 3 * 512);
+      const text = JSON.stringify(shown());
+      const layer = tab === "layers" && layerPanel.at >= 0 ? layerPanel.at : undefined;
+      const { maskShown, touch } = layerPanel;
+      const key = JSON.stringify([state.result!.dir, text, layer, maskShown, touch.does === "paint" && touch.erase, clipping]);
+      if (key === current) continue;
+      current = "";
+      const bytes = await darkroom!.call("render", text, layer);
+      const share = layer !== undefined && maskShown ? await darkroom!.call("mask", text, layer) : undefined;
+      // Before the first stroke nothing is painted, although the layer still acts everywhere.
+      if (share && touch.does === "paint" && !touch.erase && !look.layers[layer!]?.mask.strokes.length) new Uint8Array(share).fill(0);
+      const [width, height, edge] = new Uint32Array(bytes, 0, 3) as unknown as [number, number, number];
+      border = edge;
+      histogram.counts = new Uint32Array(bytes, 12, 3 * 512);
+      if (layer !== undefined) layerPanel.histogram(new Uint32Array(bytes, 12 + 4 * 3 * 512, 3 * 512));
+      const shades = new Uint8ClampedArray(bytes, 12 + 4 * 6 * 512);
+      if (clipping) markClipping(shades, width, edge);
       if (canvas.width !== width || canvas.height !== height) [canvas.width, canvas.height] = [width, height];
       canvas.getContext("2d")!.putImageData(new ImageData(shades, width), 0, 0);
       viewer.resize(width, height);
+      drawMask(share && new Uint8Array(share));
       histogram.draw(look.levels);
+      current = key;
     }
   } finally {
     rendering = false;
@@ -294,13 +362,6 @@ async function render() {
 }
 
 // ----------------------------------------------------------------------------------- tools
-
-const element = <K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...children: Node[]): HTMLElementTagNameMap[K] => {
-  const e = document.createElement(tag);
-  Object.assign(e, props);
-  e.append(...children);
-  return e;
-};
 
 for (const group of GROUPS) {
   const button = element("button", { type: "button", id: `tab-${group.id}`, textContent: group.label });
@@ -320,33 +381,122 @@ for (const group of GROUPS) {
       showValue(t.key);
       draw();
     };
-    input.onchange = commit;
+    input.onchange = () => commit(t.label);
     box.append(element("div", { className: "tool" },
       element("div", { className: "name" }, element("label", { htmlFor: t.key, textContent: t.label }), element("output", { id: `${t.key}-value` })),
       input, element("p", { id: `${t.key}-help`, textContent: t.help })));
+  }
+  if (group.tools.some((t) => NEED_CURVE.includes(t.key))) {
+    box.prepend(element("p", { className: "by-hand", textContent: "This picture is dark, as recorded. The grey tools need the automatic brightness. Use layers, or choose another look." }));
   }
   $("sliders").append(box);
 }
 
 const histogram = new Histogram($("group-histogram"), (levels: Levels[], done) => {
   look = { ...look, levels };
-  if (done) commit();
+  if (done) commit("Histogram");
   draw();
 });
 
+const layerPanel = new LayerPanel($("group-layers"), {
+  changed(layers: Layer[], label, done) {
+    look = { ...look, layers };
+    if (done) commit(label);
+    draw();
+  },
+  chosen() {
+    connectTouch();
+    draw();
+  },
+});
+
+let line: Point[] = [];
+let last: Point | undefined;
+/** Connects the picture with the picker and the brush. */
+function connectTouch() {
+  const { touch } = layerPanel;
+  $("stage").classList.toggle("aim", touch.does !== "move");
+  if (touch.does === "move") {
+    viewer.touch = undefined;
+  } else if (touch.does === "pick") {
+    viewer.touch = (phase, x, y) => {
+      if (phase !== "end") return;
+      const layer = layerPanel.at;
+      void darkroom!.call("sample", JSON.stringify(shown()), layer, ...toSource(x, y))
+        .then((colour) => layer === layerPanel.at && layerPanel.pick(colour));
+    };
+  } else {
+    viewer.touch = (phase, x, y) => {
+      if (phase === "start") [line, last] = [[], undefined];
+      if (phase === "cancel") {
+        current = "";
+        return draw();
+      }
+      const canvas = $<HTMLCanvasElement>("mask"), r = touch.r * longest;
+      const p: Point = [x * canvas.width, y * canvas.height];
+      if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > r / 6) {
+        const c = canvas.getContext("2d")!;
+        c.globalCompositeOperation = touch.erase ? "destination-out" : "source-over";
+        c.strokeStyle = "#ff282860";
+        c.lineCap = "round";
+        c.lineWidth = 1.4 * r;
+        c.beginPath();
+        c.moveTo(...(last ?? p));
+        c.lineTo(p[0] + 0.01, p[1]);
+        c.stroke();
+        last = p;
+        line.push(toSource(x, y).map((v) => Math.round(v * 1e5) / 1e5) as Point);
+      }
+      if (phase === "end") layerPanel.addStroke(line);
+    };
+  }
+}
+
+const own = element("div");
 $("group-looks").append(...LOOKS.map((l) => {
   const button = element("button", { type: "button", className: "look" }, element("strong", { textContent: l.label }), element("span", { textContent: l.help }));
-  // A look keeps the crop and the corner repair, because those belong to the photo.
-  button.onclick = () => change({ ...auto, ...l.change, corners: look.corners, turn: look.turn, crop: look.crop });
+  button.onclick = () => useLook(l.change, l.label);
   return button;
-}));
+}), own);
 
-$("group-frame").append(
+/** A look keeps the crop, the border and the corner repair, because those belong to the photo. */
+function useLook(l: Partial<Look>, label: string) {
+  change({ ...auto, ...l, corners: look.corners, turn: look.turn, crop: look.crop, frame: look.frame }, `Look: ${label}`);
+}
+
+type Saved = { label: string; look: Partial<Look> };
+/** Looks that the user saved. They serve every picture, so painted masks stay out. */
+function drawSaved(all = JSON.parse(localStorage.getItem("my looks") ?? "[]") as Saved[]) {
+  const store = (next: Saved[]) => {
+    localStorage.setItem("my looks", JSON.stringify(next));
+    drawSaved(next);
+  };
+  const name = element("input", { type: "text", id: "look-name", maxLength: 40, placeholder: "Name" });
+  const save = make("Save look", () => {
+    const { corners: _c, turn: _t, crop: _r, frame: _f, ...rest } = look;
+    const label = name.value.trim() || `My look ${all.length + 1}`;
+    const layers = look.layers.map((l) => ({ ...l, mask: { ...l.mask, strokes: [] } }));
+    store([...all.filter((l) => l.label !== label), { label, look: { ...rest, layers } }]);
+  });
+  own.replaceChildren(
+    element("h2", { textContent: "My looks" }),
+    ...all.map((l) => {
+      const remove = make("\u00d7", () => store(all.filter((o) => o !== l)), "small-button");
+      remove.ariaLabel = `Delete ${l.label}`;
+      return row("saved", make(l.label, () => useLook(l.look, l.label), "look"), remove);
+    }),
+    element("label", { htmlFor: "look-name", textContent: "Save the current tools and layers for other pictures" }),
+    row("save", name, save),
+  );
+}
+drawSaved();
+
+$("group-frame").prepend(
   element("p", { textContent: "Drag the corners. The crop is shown when you open another tool." }),
-  element("button", { type: "button", textContent: "Turn right", onclick: () => change({ ...look, turn: (look.turn + 1) % 4, crop: [0, 0, 1, 1] }) }),
-  element("button", { type: "button", className: "quiet", textContent: "Remove crop", onclick: () => change({ ...look, crop: [0, 0, 1, 1] }) }),
+  element("button", { type: "button", textContent: "Turn right", onclick: () => change({ ...look, turn: (look.turn + 1) % 4, crop: [0, 0, 1, 1] }, "Turn right") }),
+  element("button", { type: "button", className: "quiet", textContent: "Remove crop", onclick: () => change({ ...look, crop: [0, 0, 1, 1] }, "Remove crop") }),
 );
-$("sliders").append(element("button", { type: "button", id: "reset", className: "quiet", textContent: "Reset to automatic", onclick: () => change({ ...auto }) }));
+$("sliders").append(element("button", { type: "button", id: "reset", className: "quiet", textContent: "Reset to automatic", onclick: () => change({ ...auto }, "Reset") }));
 $("sliders").onsubmit = (e) => e.preventDefault();
 
 $("tabs").onkeydown = (e) => {
@@ -358,10 +508,13 @@ $("tabs").onkeydown = (e) => {
 };
 
 function openTab(id: string) {
-  const crop = cropping();
+  const before = tab;
   tab = id;
+  if (id !== "layers") layerPanel.rest();
   refresh();
-  if (crop !== cropping()) draw();
+  $(`tab-${id}`).scrollIntoView({ block: "nearest", inline: "nearest" });
+  // The crop tool shows the whole picture, and an open layer needs its histogram.
+  if (before !== id && [before, id].some((t) => t === "frame" || t === "layers")) draw();
 }
 
 function showValue(key: Slider) {
@@ -379,11 +532,16 @@ function refresh() {
     $(`tab-${g.id}`).tabIndex = open ? 0 : -1;
     for (const t of g.tools) {
       $<HTMLInputElement>(t.key).valueAsNumber = look[t.key];
+      $<HTMLInputElement>(t.key).disabled = look.linear && NEED_CURVE.includes(t.key);
       showValue(t.key);
     }
   }
-  $<HTMLButtonElement>("undo").disabled = !past.length;
-  $<HTMLButtonElement>("redo").disabled = !future.length;
+  document.querySelectorAll<HTMLElement>(".by-hand").forEach((p) => (p.hidden = !look.linear));
+  $<HTMLButtonElement>("undo").disabled = now === 0;
+  $<HTMLButtonElement>("redo").disabled = now >= steps.length - 1;
+  layerPanel.show(look.layers);
+  connectTouch();
+  drawHistory();
   viewer.showCrop(cropping() ? look.crop : undefined);
   histogram.draw(look.levels);
 }
@@ -392,41 +550,54 @@ const draw = () => void render().catch((e: unknown) => {
   if (darkroom) $("busy").textContent = `Not updated: ${e instanceof Error ? e.message : e}`;
 });
 
+const MOST_STEPS = 100;
+
 /** Makes the current look one step of the history. */
-function commit() {
-  if (JSON.stringify(look) === JSON.stringify(kept)) return;
-  past.push(kept);
-  future = [];
+function commit(label: string) {
+  if (JSON.stringify(look) === JSON.stringify(steps[now]!.look)) return;
+  steps = [...steps.slice(0, now + 1), { look, label }].slice(-MOST_STEPS);
+  now = steps.length - 1;
   keep();
 }
 
 function keep() {
-  kept = look;
   localStorage.setItem(`look ${state.result!.dir}`, JSON.stringify(look));
   refresh();
 }
 
-function change(l: Look) {
+function change(l: Look, label: string) {
   look = l;
-  commit();
+  commit(label);
   draw();
 }
 
-function travel(from: Look[], to: Look[]) {
-  const l = from.pop();
-  if (!l) return;
-  to.push(kept);
-  look = l;
+function travel(to: number) {
+  const step = steps[to];
+  if (!step) return;
+  now = to;
+  look = step.look;
   keep();
   draw();
 }
-$("undo").onclick = () => travel(past, future);
-$("redo").onclick = () => travel(future, past);
+
+function drawHistory() {
+  $("steps").replaceChildren(...steps.map((s, i) => {
+    const b = make(s.label, () => travel(i));
+    if (i === now) b.setAttribute("aria-current", "step");
+    return element("li", { className: i > now ? "undone" : "" }, b);
+  }).reverse());
+}
+$("undo").onclick = () => travel(now - 1);
+$("redo").onclick = () => travel(now + 1);
+$("clipping").onclick = () => {
+  clipping = !clipping;
+  pressed($("clipping"), clipping);
+  draw();
+};
 addEventListener("keydown", (e) => {
   if ($("result").hidden || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "z") return;
   e.preventDefault();
-  if (e.shiftKey) travel(future, past);
-  else travel(past, future);
+  travel(e.shiftKey ? now + 1 : now - 1);
 });
 
 const compare = (on: boolean) => {
