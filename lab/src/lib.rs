@@ -443,8 +443,11 @@ fn shape(image: &Image, mut cx: f64, mut cy: f64, base: f32) -> Option<(f32, f32
     Some((2.355 * (long * short).sqrt() as f32, (1.0 - short / long) as f32))
 }
 
+/// Name of an algorithm and the algorithm itself.
+pub type Entry<'a> = (&'a str, &'a dyn Fn(&Prepared) -> Image);
+
 /// Runs an algorithm on all scenes, or on those named on the command line, and prints a table.
-pub fn compare(algorithms: &[(&str, &dyn Fn(&Prepared) -> Image)]) {
+pub fn compare(algorithms: &[Entry]) {
     let wanted: Vec<String> = std::env::args().skip(1).collect();
     for (name, scene, count) in scenes() {
         if !wanted.is_empty() && !wanted.iter().any(|w| w == name) {
