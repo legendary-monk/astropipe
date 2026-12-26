@@ -1,3 +1,4 @@
+use astro_core::analyse::analyse;
 use astro_core::edit::{Edit, Look, Picture};
 use astro_core::{export, import};
 use astro_synth::frame_dng;
@@ -91,4 +92,53 @@ fn bad_files_give_an_explanation() {
     for bytes in [vec![], b"not a photo".to_vec(), b"SIMPLE  = T".to_vec(), b"\0\0\0\x18ftypheic0000".to_vec(), cut] {
         assert!(import::open(bytes).is_err_and(|e| e.len() > 20));
     }
+}
+
+/// JPEG, TIFF and FITS photos can be stacked like RAW photos.
+#[test]
+fn photos_of_other_formats_become_frames() {
+    let scene = Scene::phone(640, 480, 800, 3);
+    let raw = import::photo(frame_dng(&scene, 0)).unwrap();
+    let truth = analyse(&raw).0;
+
+    // FITS file of an astronomy camera.
+    let mut fits = String::new();
+    let cards = [
+        ("SIMPLE", "T"),
+        ("BITPIX", "16"),
+        ("NAXIS", "2"),
+        ("NAXIS1", "640"),
+        ("NAXIS2", "480"),
+        ("BZERO", "32768"),
+        ("BAYERPAT", "'BGGR    '"),
+        ("EXPTIME", "6.0"),
+    ];
+    cards.iter().for_each(|(k, v)| fits += &format!("{:<80}", format!("{k:<8}= {v:>20}")));
+    fits += &format!("{:<80}", "END");
+    let mut bytes = fits.into_bytes();
+    bytes.resize(2880, b' ');
+    let data = scene.render(0, astro_synth::PATTERN);
+    bytes.extend(data.iter().flat_map(|v| ((*v as i32 * 60 - 32768) as i16).to_be_bytes()));
+    let f = import::photo(bytes).unwrap();
+    assert_eq!((f.source.pattern, f.source.meta.exposure_s), (astro_synth::PATTERN, Some(6.0)));
+    let a = analyse(&f).0;
+    assert!(a.stars.len() * 10 > truth.stars.len() * 9, "{} of {}", a.stars.len(), truth.stars.len());
+
+    // Finished picture.
+    let picture = import::open(frame_dng(&scene, 0)).unwrap();
+    let look = Look { stretch: 0.2, ..Default::default() };
+    let jpeg = export::jpeg(&Edit::new(picture).develop(&look)).unwrap();
+    let a = analyse(&import::photo(jpeg).unwrap()).0;
+    println!("{} stars in the RAW file, {} in the JPEG", truth.stars.len(), a.stars.len());
+    assert!(a.stars.len() > 40);
+}
+
+#[test]
+fn the_32_bit_tiff_opens_again() {
+    let scene = Scene::phone(320, 240, 300, 3);
+    let l = import::open(frame_dng(&scene, 0)).unwrap();
+    let back = import::open(export::tiff32(&l)).unwrap();
+    assert!(!back.finished);
+    let shift = back.rgb[1][1000] - l.rgb[1][1000];
+    assert!((back.rgb[1][50_000] - l.rgb[1][50_000] - shift).abs() < 1e-5);
 }

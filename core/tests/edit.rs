@@ -140,7 +140,7 @@ fn small_and_empty_images_do_not_crash() {
 fn exports_have_the_right_size() {
     let l = stack(0.0, 0.0);
     let p = Edit::new(l.clone()).render(&Look::default());
-    assert_eq!(export::tiff(&p).len(), 8 + 2 + 120 + 4 + 6 + W * H * 6);
+    assert_eq!(export::tiff(&p).len(), 8 + 2 + 132 + 4 + 12 + W * H * 6);
     let fits = export::fits(&l);
     assert_eq!(fits.len() % 2880, 0);
     assert!(fits.starts_with(b"SIMPLE  =                    T"));
