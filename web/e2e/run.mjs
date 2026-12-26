@@ -133,7 +133,14 @@ try {
   await page.evaluate(() => scrollTo(0, 0));
   await page.getByRole("button", { name: "Undo" }).click();
   await page.getByRole("button", { name: "Red", exact: true }).click();
+  await idle();
   await page.locator("#level-1").fill("0.3");
+  // A picture update that ends now must not remove the typed number.
+  const update = () => page.evaluate(() => document.querySelector("#clipping").click());
+  await update();
+  await idle();
+  assert.equal(await page.locator("#level-1").inputValue(), "0.3");
+  await update();
   await page.locator("#level-1").blur();
   await idle();
   const red = await average();
@@ -299,10 +306,16 @@ try {
   const fitsFile = await save("fits");
   for (const [name, bytes] of [["a.jpg", jpeg], ["b.tif", tiff], ["c.fits", fitsFile], ["d.dng", readFileSync(photos.find((p) => p.endsWith(".dng") && !p.endsWith("broken.dng")))]]) {
     writeFileSync(join(outputs, name), bytes);
+    // An open layer of the last picture must not stop the next one.
+    await page.getByRole("tab", { name: "Layers" }).click();
+    await page.locator("#add-layer").selectOption("curves");
+    await page.locator("#layer-opacity").waitFor();
+    await idle();
     await page.getByText("Open another picture").click();
     await page.setInputFiles("#picture", join(outputs, name));
     await visible(page, `${name}, `);
     await idle();
+    assert.equal(await page.locator(".layer-name").count(), 0);
     await shot(page, `open-${name}`);
   }
   await page.getByRole("button", { name: "Nebula" }).click();

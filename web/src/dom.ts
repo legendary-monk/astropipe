@@ -25,3 +25,24 @@ export function choice(label: string, id: string, groups: [string, [string, stri
   const box = row("field", element("label", { htmlFor: id, textContent: label }), select);
   return { box, select };
 }
+
+/** A field for a number from 0 to 1. A picture update can end while the user types, so `show`
+ *  leaves the text alone until the user is done. */
+export function numberField(id: string, entered: (value: number) => void) {
+  const input = element("input", { type: "number", id, min: "0", max: "1", step: "0.005", inputMode: "decimal" });
+  let typing = false, shown = "";
+  input.oninput = () => (typing = true);
+  input.onchange = () => {
+    typing = false;
+    entered(input.valueAsNumber);
+  };
+  input.onblur = () => {
+    typing = false;
+    input.value = shown;
+  };
+  const show = (value: number, digits: number) => {
+    shown = String(Number(value.toFixed(digits)));
+    if (!typing) input.value = shown;
+  };
+  return { input, show };
+}

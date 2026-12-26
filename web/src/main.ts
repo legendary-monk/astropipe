@@ -222,8 +222,7 @@ async function openResult(r: Result) {
     if ((JSON.parse(r.master) as { finished?: boolean }).finished) auto = { ...auto, stretch: 0.4, colour: 0.4 };
     look = { ...auto, ...(JSON.parse(localStorage.getItem(`look ${r.dir}`) ?? "{}") as Partial<Look>) };
     [steps, now] = [[{ look, label: "Open" }], 0];
-    layerPanel.at = -1;
-    layerPanel.rest();
+    layerPanel.start(look.layers);
     tab = "looks";
     for (const tool of ["corners"]) $(tool).closest<HTMLElement>(".tool")!.hidden = !corners;
     await prepareCompare(r);

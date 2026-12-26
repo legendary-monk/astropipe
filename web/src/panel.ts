@@ -43,7 +43,7 @@ function before(f: (v: number) => number, to: number): number {
 }
 
 export class LayerPanel {
-  /** Position of the open layer, -1 without one. */
+  /** Position of the open layer, -1 without one. The controls follow it only through `show`. */
   at = -1;
   touch: Touch = { does: "move" };
   maskShown = false;
@@ -105,6 +105,14 @@ export class LayerPanel {
     if (this.touch.does === "paint") this.maskShown = true;
     this.sync.forEach((f) => f());
     this.hooks.chosen();
+  }
+
+  /** Shows the layers of another picture, with none open. */
+  start(layers: Layer[]) {
+    this.at = -1;
+    this.touch = { does: "move" };
+    this.maskShown = false;
+    this.show(layers);
   }
 
   /** Ends painting and picking, for example when another tab opens. */

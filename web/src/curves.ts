@@ -1,6 +1,6 @@
 // The curve editor: a chart of the brightness below the layer, and a smooth curve through
 // points that the user drags.
-import { button, choice, element, pressed, row } from "./dom";
+import { button, choice, element, numberField, pressed, row } from "./dom";
 import { CURVES, curve, straight } from "./layers";
 import type { Curves, Point } from "./layers";
 
@@ -25,10 +25,11 @@ export class CurveEditor {
   private presets: HTMLSelectElement;
   private zoom: HTMLButtonElement;
   private remove: HTMLButtonElement;
-  private inputs: HTMLInputElement[];
+  private fields: ReturnType<typeof numberField>[];
 
   constructor(box: HTMLElement, private changed: (c: Curves, done: boolean) => void) {
     this.channels = CHANNELS.map((name, i) => button(name, () => {
+      this.fields.forEach((f) => f.input.blur());
       this.channel = i;
       this.chosen = 0;
       this.draw(this.curves);
@@ -38,15 +39,11 @@ export class CurveEditor {
       if (found) this.set(found[1].map((p) => [...p]), 0, true);
     });
     this.presets = presets.select;
-    this.inputs = ["Input", "Output"].map((_, axis) => {
-      const input = element("input", { type: "number", id: `curve-${axis}`, min: "0", max: "1", step: "0.005", inputMode: "decimal" });
-      input.onchange = () => {
-        const p: Point = [...this.points[this.chosen]!];
-        if (Number.isFinite(input.valueAsNumber)) p[axis] = input.valueAsNumber;
-        this.place(p, true);
-      };
-      return input;
-    });
+    this.fields = ["Input", "Output"].map((_, axis) => numberField(`curve-${axis}`, (v) => {
+      const p: Point = [...this.points[this.chosen]!];
+      if (Number.isFinite(v)) p[axis] = v;
+      this.place(p, true);
+    }));
     this.remove = button("Remove point", () => this.drop());
     this.zoom = button("Zoom shadows", () => {
       this.span = this.span === 1 ? 0.1 : 1;
@@ -54,7 +51,7 @@ export class CurveEditor {
     });
     box.append(
       row("choices", ...this.channels), row("chart curve", this.canvas),
-      row("numbers two", ...this.inputs.map((input, i) => row("", element("label", { htmlFor: input.id, textContent: ["Input", "Output"][i] }), input))),
+      row("numbers two", ...this.fields.map(({ input }, i) => row("", element("label", { htmlFor: input.id, textContent: ["Input", "Output"][i] }), input))),
       row("choices", this.zoom, this.remove, button("Clear", () => this.set(straight()[0], 0, true))), presets.box,
     );
     this.drag();
@@ -149,7 +146,7 @@ export class CurveEditor {
     const { clientWidth: w, clientHeight: h } = this.canvas;
     this.chosen = Math.min(this.chosen, this.points.length - 1);
     const p = this.points[this.chosen]!;
-    this.inputs.forEach((input, i) => (input.value = String(Math.round(p[i]! * 10000) / 10000)));
+    this.fields.forEach((f, i) => f.show(p[i]!, 4));
     this.channels.forEach((b, i) => pressed(b, i === this.channel));
     pressed(this.zoom, this.span !== 1);
     this.remove.disabled = this.points.length <= 2;

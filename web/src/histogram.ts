@@ -1,5 +1,6 @@
 // The histogram tool: shows the brightness of all pixels and moves the black point, the
 // midtone and the white point, for all colours or for one.
+import { numberField } from "./dom";
 import type { Levels } from "./tools";
 
 const BINS = 512;
@@ -25,7 +26,7 @@ export class Histogram {
   private log = true;
   private canvas = document.createElement("canvas");
   private points: HTMLElement[] = [];
-  private inputs: HTMLInputElement[] = [];
+  private fields: ReturnType<typeof numberField>[] = [];
   private channelButtons: HTMLButtonElement[] = [];
   private zoomButton: HTMLButtonElement;
   private logButton: HTMLButtonElement;
@@ -41,6 +42,8 @@ export class Histogram {
 
     const channels = row("choices");
     this.channelButtons = CHANNELS.map((name, i) => button(name, () => {
+      // A typed number belongs to the old channel. Not every browser moves the focus to a button.
+      this.fields.forEach((f) => f.input.blur());
       this.channel = i;
       this.draw(this.levels);
     }));
@@ -54,17 +57,16 @@ export class Histogram {
     chart.append(this.canvas, strip);
 
     const numbers = row("numbers");
-    this.inputs = POINTS.map((name, i) => {
-      const input = Object.assign(document.createElement("input"), { type: "number", id: `${id}-${i}`, min: "0", max: "1", step: "0.005", inputMode: "decimal" });
-      input.onchange = () => {
-        if (Number.isFinite(input.valueAsNumber)) this.move(i, input.valueAsNumber, true);
+    this.fields = POINTS.map((name, i) => {
+      const field = numberField(`${id}-${i}`, (v) => {
+        if (Number.isFinite(v)) this.move(i, v, true);
         else this.draw(this.levels);
-      };
+      });
       const cell = row("");
-      cell.append(Object.assign(document.createElement("label"), { htmlFor: input.id, textContent: name }), input);
-      return input;
+      cell.append(Object.assign(document.createElement("label"), { htmlFor: field.input.id, textContent: name }), field.input);
+      return field;
     });
-    numbers.append(...this.inputs.map((i) => i.parentElement!));
+    numbers.append(...this.fields.map((f) => f.input.parentElement!));
 
     this.zoomButton = button("Zoom shadows", () => {
       this.span = this.span === 1 ? 0.25 : 1;
@@ -147,7 +149,7 @@ export class Histogram {
       this.points[i]!.style.left = `${Math.min(1, v / this.span) * 100}%`;
       this.points[i]!.hidden = v > this.span * 1.001;
     });
-    this.inputs.forEach((input, i) => (input.value = String(Math.round(l[i]! * 1000) / 1000)));
+    this.fields.forEach((f, i) => f.show(l[i]!, 3));
     this.channelButtons.forEach((b, i) => b.setAttribute("aria-pressed", String(i === this.channel)));
     this.zoomButton.setAttribute("aria-pressed", String(this.span !== 1));
     this.logButton.setAttribute("aria-pressed", String(this.log));
