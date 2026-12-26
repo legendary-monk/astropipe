@@ -17,11 +17,24 @@ function offline(): Plugin {
         type: "asset",
         fileName: "sw.js",
         source: `const NAME = "app-${hash.digest("hex").slice(0, 12)}", FILES = ${JSON.stringify(files)};
-addEventListener("install", (e) => e.waitUntil(caches.open(NAME).then((c) => c.addAll(FILES))));
-addEventListener("activate", (e) => e.waitUntil(caches.keys().then((all) => Promise.all(all.filter((k) => k !== NAME).map((k) => caches.delete(k))))));
+// The page comes from the network when there is one, so a new version shows at once. All other
+// files have unique names. The cache of the version before stays, because an open page may need it.
+addEventListener("install", (e) => { skipWaiting(); e.waitUntil(caches.open(NAME).then((c) => c.addAll(FILES))); });
+addEventListener("activate", (e) => e.waitUntil(caches.keys().then((all) => Promise.all(all.filter((k) => k !== NAME).slice(0, -1).map((k) => caches.delete(k)))).then(() => clients.claim())));
+const saved = (r) => caches.open(NAME).then((c) => c.match(r, { ignoreSearch: true, ignoreVary: true })).then((hit) => hit ?? caches.match(r, { ignoreSearch: true, ignoreVary: true }));
+const page = async (r) => {
+  const hit = await saved(r);
+  try {
+    const fresh = await fetch(r, { cache: "no-cache", signal: hit ? AbortSignal.timeout(4000) : undefined });
+    return fresh.ok || !hit ? fresh : hit;
+  } catch (e) {
+    if (hit) return hit;
+    throw e;
+  }
+};
 addEventListener("fetch", (e) => {
-  if (e.request.method === "GET" && new URL(e.request.url).origin === location.origin)
-    e.respondWith(caches.open(NAME).then((c) => c.match(e.request, { ignoreSearch: true, ignoreVary: true })).then((hit) => hit ?? fetch(e.request)));
+  if (e.request.method !== "GET" || new URL(e.request.url).origin !== location.origin) return;
+  e.respondWith(e.request.mode === "navigate" ? page(e.request.url) : saved(e.request).then((hit) => hit ?? fetch(e.request)));
 });
 `,
       });
