@@ -4,17 +4,47 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use serde::{Deserialize, Serialize};
 
 use crate::analyse::{analyse, median};
 use crate::decode::decode;
 use crate::frame::{Frame, Meta, Source};
+use crate::icc;
 use crate::linear::{Linear, Rect};
 
 /// Larger pictures are reduced, because a phone browser cannot hold them.
 const MOST_PIXELS: usize = 26_000_000;
 
-/// The error text is written for the end user.
+/// What the numbers in a TIFF or PNG file mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Values {
+    /// Brightness on a screen, as in a finished picture.
+    Display,
+    /// Proportional to light, as in a stack.
+    Light,
+}
+
+impl std::str::FromStr for Values {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, String> {
+        match name {
+            "display" => Ok(Values::Display),
+            "light" => Ok(Values::Light),
+            _ => Err(format!("Unknown kind of values: {name}. Use light or display")),
+        }
+    }
+}
+
+/// Opens a picture and decides by itself what its numbers mean. [`Meta::unsure`] tells if that was
+/// a guess. The error text is written for the end user.
 pub fn open(bytes: Vec<u8>) -> Result<Linear, String> {
+    open_as(bytes, None)
+}
+
+/// The same with the choice of the user. It has no effect on RAW and FITS files.
+pub fn open_as(bytes: Vec<u8>, values: Option<Values>) -> Result<Linear, String> {
+    let picture = |b: &[u8]| picture(b, values, true);
     if bytes.starts_with(b"SIMPLE") {
         return fits(&bytes);
     }
@@ -38,6 +68,13 @@ pub fn open(bytes: Vec<u8>) -> Result<Linear, String> {
 /// Opens one photo for stacking. RAW gives the best result, but finished pictures and FITS files
 /// of astronomy cameras work too. The error text is written for the end user.
 pub fn photo(bytes: Vec<u8>) -> Result<Frame, String> {
+    photo_as(bytes, None)
+}
+
+/// The same with the choice of the user for TIFF and PNG files.
+pub fn photo_as(bytes: Vec<u8>, values: Option<Values>) -> Result<Frame, String> {
+    // Without a guess from the brightness, because it could change in the middle of a session.
+    let picture = |b: &[u8]| picture(b, values, false);
     if bytes.starts_with(b"SIMPLE") {
         let fits = Fits::read(&bytes)?;
         return match fits.pattern()? {
@@ -158,12 +195,34 @@ fn remove_hot_pixels(frame: &mut Frame, noise: [f32; 3]) {
 
 // ------------------------------------------------------------------------ TIFF, PNG, JPEG
 
-/// Display value to linear light.
-fn linear(v: f32) -> f32 {
-    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+enum Pixels {
+    Float(Vec<f32>),
+    Word(Vec<u16>),
+    Byte(Vec<u8>),
 }
 
-fn picture(bytes: &[u8]) -> Result<Linear, String> {
+/// Tells what the numbers of a picture mean, and if this is only a guess. `sky` holds values of the
+/// whole picture from 0 to 1.
+fn meaning(whole: bool, profile: Option<bool>, sky: &mut [f32]) -> (Values, bool) {
+    if profile == Some(true) {
+        return (Values::Light, false);
+    }
+    let level = median(sky);
+    let black = sky.iter().filter(|v| **v <= 0.0).count() as f32 / sky.len().max(1) as f32;
+    // Such a dark sky with all its noise is of no use on a screen. Stacks look like that. Some programs
+    // add the profile of a screen to all their files, so it proves nothing here.
+    if level < 0.02 && black < 0.01 {
+        return (Values::Light, false);
+    }
+    // 32 bits are usual for stacks only, but a bright one can be finished already.
+    if !whole {
+        return (Values::Light, level > 0.12);
+    }
+    (Values::Display, level < 0.12 && profile.is_none())
+}
+
+/// `values` is the choice of the user. `guess` permits a decision from the brightness.
+fn picture(bytes: &[u8], values: Option<Values>, guess: bool) -> Result<Linear, String> {
     let damaged = |e: image::ImageError| format!("This picture could not be opened. {e}");
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     reader.no_limits();
@@ -174,32 +233,54 @@ fn picture(bytes: &[u8]) -> Result<Linear, String> {
     }
     let turn = decoder.orientation().map_err(damaged)?;
     let kind = decoder.color_type();
+    let profile = decoder.icc_profile().ok().flatten();
+    let own = profile.as_ref().is_some_and(|p| *p == icc::srgb());
+    let profile = profile.and_then(|p| icc::is_linear(&p));
     let mut image = DynamicImage::from_decoder(decoder).map_err(damaged)?;
     image.apply_orientation(turn);
     let (w, h) = (image.width() as usize, image.height() as usize);
 
-    // Stacking programs write light values as 32-bit numbers. All others are display values.
-    let light = matches!(kind, ColorType::Rgb32F | ColorType::Rgba32F);
-    let deep = !matches!(kind, ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8);
-    let get: Box<dyn Fn(usize, usize) -> f32> = if light {
-        let v = image.into_rgb32f();
-        Box::new(move |i, c| v.as_raw()[3 * i + c])
-    } else if deep {
-        let v = image.into_rgb16();
-        let table: Vec<f32> = (0..=65535).map(|v| linear(v as f32 / 65535.0)).collect();
-        Box::new(move |i, c| table[v.as_raw()[3 * i + c] as usize])
-    } else {
-        let v = image.into_rgb8();
-        let table: Vec<f32> = (0..=255).map(|v| linear(v as f32 / 255.0)).collect();
-        Box::new(move |i, c| table[v.as_raw()[3 * i + c] as usize])
+    let pixels = match kind {
+        ColorType::Rgb32F | ColorType::Rgba32F => Pixels::Float(image.into_rgb32f().into_raw()),
+        ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8 => {
+            Pixels::Byte(image.into_rgb8().into_raw())
+        }
+        _ => Pixels::Word(image.into_rgb16().into_raw()),
     };
-    let mut out = collect(w, h, light, get);
-    out.finished = !light;
-    if !light {
+    let (whole, deep) = (!matches!(pixels, Pixels::Float(_)), !matches!(pixels, Pixels::Byte(_)));
+    let top = if deep { 65535 } else { 255 };
+    let (found, unsure) = match values {
+        Some(v) => (v, false),
+        None if deep && guess && !own => {
+            let green = (0..w * h).step_by(31).map(|i| match &pixels {
+                Pixels::Float(v) => v[3 * i + 1],
+                Pixels::Word(v) => v[3 * i + 1] as f32 / 65535.0,
+                Pixels::Byte(v) => v[3 * i + 1] as f32 / 255.0,
+            });
+            meaning(whole, profile, &mut green.filter(|v| v.is_finite()).collect::<Vec<_>>())
+        }
+        None if !whole || profile == Some(true) => (Values::Light, false),
+        None => (Values::Display, false),
+    };
+    let light = found == Values::Light;
+    let change = if light { |v| v } else { icc::linear };
+    let table: Vec<f32> = (0..=top).map(|v| change(v as f32 / top as f32)).collect();
+    let mut out = collect(w, h, !whole && light, |i, c| match &pixels {
+        Pixels::Float(v) => change(v[3 * i + c]),
+        Pixels::Word(v) => table[v[3 * i + c] as usize],
+        Pixels::Byte(v) => table[v[3 * i + c] as usize],
+    });
+    drop(pixels);
+    (out.finished, out.source.meta.unsure) = (!light, unsure);
+    if whole {
         // Distance between two display values at the brightness of the sky, in linear light.
         let sky = median(&mut out.rgb[1].iter().step_by(31).copied().collect::<Vec<_>>()).clamp(0.0, 1.0);
-        let slope = if sky < 0.003_130_8 { 1.0 / 12.92 } else { 2.4 / 1.055 * (sky.powf(1.0 / 2.4)).powf(1.4) };
-        let steps = if deep { 65535.0 } else { 255.0 };
+        let slope = match sky {
+            _ if light => 1.0,
+            ..0.003_130_8 => 1.0 / 12.92,
+            _ => 2.4 / 1.055 * (sky.powf(1.0 / 2.4)).powf(1.4),
+        };
+        let steps = top as f32;
         out.source.meta = Meta { bits: if deep { 16 } else { 8 }, white: steps / slope, ..out.source.meta };
         estimate_noise(&mut out);
     }

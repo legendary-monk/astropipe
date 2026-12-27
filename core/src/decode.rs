@@ -106,6 +106,7 @@ pub fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
                 white: white[0],
                 shading: false,
                 developed: false,
+                unsure: false,
             },
             shading: SkyMap::default(),
         },

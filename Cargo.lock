@@ -60,6 +60,7 @@ dependencies = [
  "astro-synth",
  "image",
  "rawler",
+ "rayon",
  "serde",
  "serde_json",
  "uuid",

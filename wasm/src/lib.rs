@@ -424,9 +424,11 @@ pub struct Master(Linear);
 
 #[wasm_bindgen]
 impl Master {
-    /// Opens one picture of any supported format.
-    pub fn open(file: Inbox) -> Outcome<Master> {
-        astro_core::import::open(file.0).map(Master).map_err(fail)
+    /// Opens one picture of any supported format. `values` is the choice of the user, `light` or
+    /// `display`. Without it, `source.meta.unsure` in the header tells that the user should be asked.
+    pub fn open(file: Inbox, values: Option<String>) -> Outcome<Master> {
+        let values = values.map(|v| v.parse()).transpose().map_err(fail)?;
+        astro_core::import::open_as(file.0, values).map(Master).map_err(fail)
     }
 
     /// Empty stack with the header of a saved one. The planes come from the saved file.

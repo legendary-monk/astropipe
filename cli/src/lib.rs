@@ -5,7 +5,7 @@ use astro_core::analyse::{Analysis, analyse};
 use astro_core::calibrate::{Calibration, Kind, Master};
 use astro_core::comet::{Stars, Track};
 use astro_core::frame::Frame;
-use astro_core::import::photo;
+use astro_core::import::{Values, photo, photo_as};
 use astro_core::linear::Linear;
 use astro_core::register::Plan;
 use astro_core::session::{Job, Mode, Piece, Settings, Survey};
@@ -24,6 +24,8 @@ pub struct Options<'a> {
     pub calibration: Calibration,
     /// Also makes a file of every photo in the stack, for a time-lapse or another program.
     pub aligned: Option<(Choice, &'a Save<'a>)>,
+    /// What the numbers in TIFF and PNG photos mean. `None` reads the colour profile.
+    pub values: Option<Values>,
 }
 
 pub struct Session {
@@ -65,7 +67,7 @@ pub fn run(
 ) -> Result<Session, String> {
     let batch = rayon::current_num_threads().clamp(1, 8);
     let open = |i: usize| -> Result<Frame, String> {
-        let mut frame = load(i).and_then(photo)?;
+        let mut frame = load(i).and_then(|b| photo_as(b, options.values))?;
         if options.calibration.mismatch(&frame).is_none() {
             options.calibration.apply(&mut frame);
         }

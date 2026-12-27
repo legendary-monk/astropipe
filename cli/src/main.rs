@@ -42,6 +42,7 @@ Stacking:
   --dark PATH        dark photo or folder: same exposure and ISO, lens covered
   --bias PATH        bias photo or folder: shortest exposure, lens covered
   --flat PATH        flat photo or folder: evenly lit surface
+  --values V         numbers in TIFF and PNG photos: light (linear) or display (sRGB)
 
 Editing:
   --stretch V        0 to 1, default 0.5
@@ -49,7 +50,9 @@ Editing:
   --colour V         0 to 1, default 0.5
   --noise V          0 to 1, default 0.5
   --stars V          0 to 1, default 0.5
-  --land V           brightness of the landscape, 0 to 1, default 0.5";
+  --land V           brightness of the landscape, 0 to 1, default 0.5
+  --deblur V         smaller and rounder stars, 0 to 1, default 0
+  --glow V           decoration: a soft glow around bright stars, 0 to 1, default 0";
 
 fn main() {
     if let Err(e) = start() {
@@ -162,6 +165,10 @@ fn start() -> Result<(), String> {
                 options.settings.comet = true;
                 continue;
             }
+            "--values" => {
+                options.values = Some(value()?.parse()?);
+                continue;
+            }
             "--dark" | "--bias" | "--flat" => {
                 let kind = match arg.as_str() {
                     "--dark" => Kind::Dark,
@@ -177,6 +184,8 @@ fn start() -> Result<(), String> {
             "--noise" => &mut look.noise,
             "--stars" => &mut look.stars,
             "--land" => &mut look.land,
+            "--deblur" => &mut look.deblur,
+            "--glow" => &mut look.glow,
             a if a.starts_with('-') => return Err(format!("Unknown option {a}\n\n{USAGE}")),
             _ => {
                 inputs.push(PathBuf::from(arg));
@@ -265,7 +274,11 @@ fn start() -> Result<(), String> {
             std::fs::write(&path, linear).map_err(|e| format!("{}: {e}", path.display()))
         },
         || {
-            let picture = Edit::new(session.linear).develop(&look);
+            let edit = Edit::new(session.linear);
+            if let Some(why) = edit.star_shape().err().filter(|_| look.deblur > 0.0) {
+                eprintln!("No deblurring: {why}");
+            }
+            let picture = edit.develop(&look);
             let (jpg, tif) = rayon::join(|| export::jpeg(&picture), || export::tiff(&picture));
             save("jpg", jpg?)?;
             save("tif", tif)
