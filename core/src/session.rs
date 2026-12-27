@@ -18,8 +18,8 @@ use crate::landscape::{Cues, Problem, SkyMask, Stroke, Tripod, demosaic, mask, r
 use crate::linear::{Linear, Rect, covered_area};
 use crate::raster::Raster;
 use crate::register::{Kind, Plan, Reject, plan};
-use crate::skymap::cell_size;
 use crate::sharpen::sharpen;
+use crate::skymap::cell_size;
 use crate::stack::{CLIP, Cell, Pass, Strip};
 use crate::streaks::{self, Streak};
 
@@ -239,8 +239,15 @@ impl Job {
         if settings.equal {
             plan.frames.iter_mut().flatten().for_each(|p| p.weight = 1.0);
         }
-        let mut job =
-            Job { plan, mode: Mode::Sky, settings: settings.clone(), land: None, streaks: Vec::new(), level: None, bytes: 0 };
+        let mut job = Job {
+            plan,
+            mode: Mode::Sky,
+            settings: settings.clone(),
+            land: None,
+            streaks: Vec::new(),
+            level: None,
+            bytes: 0,
+        };
         let fits = cues.cols > 0 && Cues::new(job.plan.width, job.plan.height).same_grid(cues);
         if settings.mode != Mode::Sky && fits {
             let tripod = Tripod::new(&job.plan);
@@ -343,7 +350,9 @@ impl Job {
     pub fn area(&self, cover: &[f32]) -> Rect {
         match self.mode {
             // The ground covers what the sky leaves empty.
-            Mode::Landscape | Mode::Trails => Rect { x: 0, y: 0, width: self.plan.out.width, height: self.plan.out.height },
+            Mode::Landscape | Mode::Trails => {
+                Rect { x: 0, y: 0, width: self.plan.out.width, height: self.plan.out.height }
+            }
             _ => covered_area(cover, self.plan.out.width),
         }
     }
@@ -403,7 +412,8 @@ impl Job {
         rgb.iter_mut().for_each(|p| *p = demosaic::moved(p, w, h, offset, shown));
         let variance = demosaic::moved_variance(variance, w, shown);
         compose::to_sky_zero(&mut rgb, shown.width, &light);
-        let alpha: Vec<f32> = demosaic::moved(&alpha, w, h, offset, shown).into_iter().map(|a| a.clamp(0.0, 1.0)).collect();
+        let alpha: Vec<f32> =
+            demosaic::moved(&alpha, w, h, offset, shown).into_iter().map(|a| a.clamp(0.0, 1.0)).collect();
         let cover = compose::coverage(plan, &land.mask, &land.tripod, land.margin);
         let settings = compose::Settings {
             frames: plan.accepted() as f32,
@@ -411,7 +421,17 @@ impl Job {
             blend: land.blend,
             match_level: true,
         };
-        let (joined, weight) = compose::compose(&out.rgb, &rgb, &alpha, &land.mask, &cover, offset, shown, [&out.variance, &variance], &settings);
+        let (joined, weight) = compose::compose(
+            &out.rgb,
+            &rgb,
+            &alpha,
+            &land.mask,
+            &cover,
+            offset,
+            shown,
+            [&out.variance, &variance],
+            &settings,
+        );
         for c in 0..3 {
             for (i, v) in out.variance[c].iter_mut().enumerate() {
                 let (k, sky) = (weight[i], if v.is_finite() { *v } else { 0.0 });

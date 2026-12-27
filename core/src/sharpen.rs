@@ -147,9 +147,10 @@ mod tests {
             let mut variance = [0; 3].map(|_| vec![1.0; W * W]);
             sharpen(&mut after, &mut variance, W, 0.25);
             let moment = |v: &[f32]| {
-                let (sum, two) = v.iter().enumerate().fold((0f32, 0f32), |(s, t), (i, v)| {
-                    (s + v, t + v * ((i % W) as f32 - 47.7).powi(2))
-                });
+                let (sum, two) = v
+                    .iter()
+                    .enumerate()
+                    .fold((0f32, 0f32), |(s, t), (i, v)| (s + v, t + v * ((i % W) as f32 - 47.7).powi(2)));
                 (sum, two / sum)
             };
             let ((light, wide), (kept, narrow)) = (moment(&before[1]), moment(&after[1]));

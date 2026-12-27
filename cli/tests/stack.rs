@@ -431,7 +431,9 @@ fn sizes_agree_with_the_scene() {
                 .collect();
             let mid = d.len() / 2;
             let claimed = (*d.select_nth_unstable_by(mid, f32::total_cmp).1 / 0.455).sqrt();
-            println!("{size:?} {ground}: light {light:.3}, offset {offset:.3}, sigma {wide:.2}, noise {claimed:.2} of the claim");
+            println!(
+                "{size:?} {ground}: light {light:.3}, offset {offset:.3}, sigma {wide:.2}, noise {claimed:.2} of the claim"
+            );
             assert!((light - 1.0).abs() < 0.03 && offset < 0.1);
             assert!((0.85..1.2).contains(&claimed));
             let bytes = 36.0 * zoom * zoom + if ground { 12.0 } else { 0.0 };

@@ -187,7 +187,7 @@ fn plan_in_order(frames: &[Analysis], base: Option<usize>) -> Result<Plan, Strin
         return Err("No frame has enough stars. Check focus and exposure time.".into());
     }
 
-    let mut camera = fit_camera(&sightings, &good, size);
+    let mut camera = fit_camera(&sightings, &good, size, None);
     let reference = pick_reference(frames, &main);
     let mut poses = fit_poses(&sightings, &good, reference, &camera);
     // Tracks break when the camera moves or a star fades. Match every frame to one star
@@ -195,7 +195,7 @@ fn plan_in_order(frames: &[Analysis], base: Option<usize>) -> Result<Plan, Strin
     let mut links = 0;
     for _ in 0..6 {
         let now = relink(&mut sightings, frames, &used, reference, &camera, &mut poses);
-        camera = fit_camera(&sightings, &keys(&poses), size);
+        camera = fit_camera(&sightings, &keys(&poses), size, Some(&camera));
         poses = fit_poses(&sightings, &keys(&poses), reference, &camera);
         if now <= links + links / 100 {
             break;
@@ -402,8 +402,9 @@ type Shared = (usize, usize, Vec<(usize, usize)>);
 /// Fits focal length, optical centre and distortion.
 ///
 /// Between two frames the sky only rotates. The right lens model makes the star directions
-/// of both frames differ by exactly one rotation.
-fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize)) -> Camera {
+/// of both frames differ by exactly one rotation. `known` is a result from nearly the same stars. The search
+/// then starts there.
+fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize), known: Option<&Camera>) -> Camera {
     let w = size.0 as f64;
     let (cx, cy) = ((size.0 as f64 - 1.0) / 2.0, (size.1 as f64 - 1.0) / 2.0);
     let build = |p: &[f64; 5]| Camera { f: w * p[0].exp(), k1: p[1], k2: p[2], cx: cx + p[3] * w, cy: cy + p[4] * w };
@@ -433,13 +434,21 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize))
         for (first, second, shared) in &pairs {
             let stars = || shared.iter().map(|&(a, b)| (rays[*first][a], rays[*second][b]));
             let r = fit_rotation(stars().map(|(a, b)| (a, b, 1.0)));
+            let f2 = camera.f * camera.f;
+            let mut product = 1.0f64;
             for (a, b) in stars() {
                 let q = apply(&r, a);
-                let e2 = (0..3).map(|i| (q[i] - b[i]).powi(2)).sum::<f64>() * camera.f * camera.f;
-                // Grows slowly for large errors, so wrong matches have little effect.
-                sum += (1.0 + e2).ln();
-                n += 1.0;
+                let e2 = ((q[0] - b[0]).powi(2) + (q[1] - b[1]).powi(2) + (q[2] - b[2]).powi(2)) * f2;
+                // The logarithm grows slowly for large errors, so wrong matches have little effect. One logarithm
+                // of many factors is much faster than many logarithms.
+                product *= 1.0 + e2;
+                if product > 1e200 {
+                    sum += product.ln();
+                    product = 1.0;
+                }
             }
+            sum += product.ln();
+            n += shared.len() as f64;
         }
         // The error in pixels shrinks with the focal length. Without this limit a short session can end
         // at a focal length of zero, where everything agrees.
@@ -450,6 +459,10 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize))
             + 1e-3 * ((p[1] / 0.1).powi(2) + (p[2] / 0.1).powi(2) + (p[3] / 0.01).powi(2) + (p[4] / 0.01).powi(2))
     };
 
+    if let Some(c) = known {
+        let start = [(c.f / w).ln(), c.k1, c.k2, (c.cx - cx) / w, (c.cy - cy) / w];
+        return build(&nelder_mead(&cost, start, [0.02, 0.01, 0.01, 0.001, 0.001], 400));
+    }
     let start = [0.45, 0.6, 0.72, 0.9, 1.3, 2.0, 4.0, 10.0, 30.0]
         .map(|f: f64| [f.ln(), 0.0, 0.0, 0.0, 0.0])
         .into_iter()
