@@ -41,6 +41,23 @@ pub struct Trail {
     pub level: f64,
 }
 
+/// A comet. It moves on a great circle against the stars, with the same speed all the time.
+pub struct Comet {
+    /// Head and end of the tail at the start of the session.
+    pub head: V3,
+    pub tail: V3,
+    /// Axis of the great circle, and the speed in radians per hour.
+    pub axis: V3,
+    pub speed: f64,
+    /// Total light of the nucleus, which looks like a star.
+    pub nucleus: [f32; 3],
+    /// Peak brightness of the round cloud around it, and of the tail.
+    pub coma: [f32; 3],
+    pub ion: [f32; 3],
+    /// Half of the width of the coma at half of its brightness, in pixels.
+    pub radius: f64,
+}
+
 pub struct Scene {
     pub width: usize,
     pub height: usize,
@@ -74,6 +91,7 @@ pub struct Scene {
     pub cloudy: Vec<usize>,
     pub stars: Vec<Star>,
     pub glows: Vec<Glow>,
+    pub comet: Option<Comet>,
     /// Brightness range of the trails, in sensor units.
     pub satellite_level: [f64; 2],
     pub ground: Option<Ground>,
@@ -88,6 +106,8 @@ pub struct Scene {
     pub seed: u64,
 }
 
+/// Positions of a star during one exposure.
+const STEPS: usize = 3;
 const SIDEREAL: f64 = 7.292_115e-5;
 
 fn unit(v: V3) -> V3 {
@@ -150,6 +170,7 @@ impl Scene {
             cloudy: Vec::new(),
             stars: list,
             glows: Vec::new(),
+            comet: None,
             satellite_level: [100.0, 300.0],
             ground: None,
             haze: 0.0,
@@ -177,6 +198,30 @@ impl Scene {
                 level: [0.9 * v, 1.6 * v, 0.9 * v],
             });
         }
+        self
+    }
+
+    /// Adds a comet near the picture centre. `motion` is its way against the stars in pixels per hour, and
+    /// `light` the peak of its coma in sensor units. The nucleus has the light of a middling star.
+    pub fn with_comet(mut self, motion: [f64; 2], light: f32) -> Self {
+        let at = |x: f64, y: f64| unit([x / self.focal, y / self.focal, 1.0]);
+        // Never exactly on a pixel.
+        let (x, y) = (-0.06 * self.width as f64 + 0.3, 0.04 * self.height as f64 - 0.2);
+        let (head, next) = (at(x, y), at(x + motion[0], y + motion[1]));
+        let cross = |a: V3, b: V3| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        let turn = cross(head, next);
+        let sine = (turn[0] * turn[0] + turn[1] * turn[1] + turn[2] * turn[2]).sqrt();
+        let length = 0.22 * self.width as f64;
+        self.comet = Some(Comet {
+            head,
+            tail: at(x + 0.8 * length, y - 0.6 * length),
+            axis: if sine > 0.0 { unit(turn) } else { [0.0, 0.0, 1.0] },
+            speed: sine.asin(),
+            nucleus: [14.0 * light, 20.0 * light, 13.0 * light],
+            coma: [0.5 * light, light, 0.7 * light],
+            ion: [0.12 * light, 0.22 * light, 0.3 * light],
+            radius: 0.008 * self.width as f64,
+        });
         self
     }
 
@@ -319,7 +364,7 @@ impl Scene {
         self.draw_trail(&mut self.start(frame))
     }
 
-    /// Stars and nebulae of one channel at every pixel, as a perfect camera would see them with
+    /// Stars, nebulae and comet of one channel at every pixel, as a perfect camera would see them with
     /// the geometry of `frame`: no noise, sky level, haze, shading or ground. In sensor units.
     pub fn truth(&self, frame: usize, channel: usize) -> Vec<f32> {
         let mut light = vec![0f32; self.width * self.height];
@@ -327,7 +372,74 @@ impl Scene {
         light
     }
 
-    /// Adds glows and stars.
+    /// Position of the head of the comet at mid-exposure.
+    pub fn comet_at(&self, frame: usize) -> Option<[f64; 2]> {
+        let t = self.mid(frame);
+        self.project_at(self.comet_ends(t)?[0], t, self.shift(frame))
+    }
+
+    /// Head and end of the tail.
+    fn comet_ends(&self, seconds: f64) -> Option<[V3; 2]> {
+        let c = self.comet.as_ref()?;
+        Some([c.head, c.tail].map(|v| rotate(v, c.axis, c.speed * seconds / 3600.0)))
+    }
+
+    /// Light of the comet alone, like [`Scene::truth`].
+    pub fn comet_truth(&self, frame: usize, channel: usize) -> Vec<f32> {
+        let mut light = vec![0f32; self.width * self.height];
+        self.comet_light(&mut light, frame, self.psf_sigma, |_, _| channel, |_, _| 1.0);
+        light
+    }
+
+    fn comet_light(
+        &self,
+        light: &mut [f32],
+        frame: usize,
+        sigma: f64,
+        channel: impl Fn(usize, usize) -> usize,
+        clear: impl Fn(usize, usize) -> f32,
+    ) {
+        let (w, shift, mid) = (self.width, self.shift(frame), self.mid(frame));
+        let Some((c, [head, tail])) = self.comet.as_ref().zip(self.comet_ends(mid)) else { return };
+        let (Some(a), Some(b)) = (self.project_at(head, mid, shift), self.project_at(tail, mid, shift)) else { return };
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let length = dx.hypot(dy);
+        const REACH: f64 = 12.0;
+        for (i, v) in light.iter_mut().enumerate() {
+            let (x, y) = ((i % w) as f64 - a[0], (i / w) as f64 - a[1]);
+            let r = x.hypot(y) / c.radius;
+            let edge = 1.0 / (1.0 + REACH * REACH);
+            let round = (1.0 / (1.0 + r * r) - edge).max(0.0) as f32;
+            let along = (x * dx + y * dy) / (length * length);
+            let width = c.radius * (0.6 + 2.5 * along.max(0.0));
+            let across = (x * dy - y * dx) / length / width;
+            // Rises inside of the coma, so the tail has no edge at the head.
+            let ion = if (0.0..1.0).contains(&along) && across.abs() < 5.0 {
+                ((1.0 - along) * (1.0 - (-20.0 * along).exp()) * (-0.5 * across * across).exp()) as f32
+            } else {
+                0.0
+            };
+            if round + ion > 0.0 {
+                let c = (channel(i % w, i / w), c);
+                *v += (round * c.1.coma[c.0] + ion * c.1.ion[c.0]) * clear(i % w, i / w);
+            }
+        }
+        let norm = 1.0 / (std::f64::consts::TAU * sigma * sigma * STEPS as f64);
+        for t in self.steps(frame) {
+            let Some([px, py]) = self.comet_ends(t).and_then(|e| self.project_at(e[0], t, shift)) else { continue };
+            self.spot(px, py, sigma, |x, y, g| {
+                light[y * w + x] += c.nucleus[channel(x, y)] * clear(x, y) * (g * norm) as f32;
+            });
+        }
+    }
+
+    /// Moments of one exposure at which the stars are drawn.
+    fn steps(&self, frame: usize) -> [f64; STEPS] {
+        let start = frame as f64 * self.interval_s;
+        std::array::from_fn(|k| start + self.exposure_s * (k as f64 + 0.5) / STEPS as f64)
+    }
+
+    /// Adds glows, stars and the comet.
     fn sky_light(
         &self,
         light: &mut [f32],
@@ -349,12 +461,11 @@ impl Scene {
                 }
             }
         }
-        const STEPS: usize = 3;
-        let start = frame as f64 * self.interval_s;
+        self.comet_light(light, frame, sigma, &channel, &clear);
+        let steps = self.steps(frame);
         let norm = 1.0 / (std::f64::consts::TAU * sigma * sigma * STEPS as f64);
         for star in &self.stars {
-            for step in 0..STEPS {
-                let t = start + self.exposure_s * (step as f64 + 0.5) / STEPS as f64;
+            for t in steps {
                 let Some([px, py]) = self.project_at(star.dir, t, shift) else { continue };
                 self.spot(px, py, sigma, |x, y, g| {
                     light[y * w + x] += star.flux[channel(x, y)] * clear(x, y) * (g * norm) as f32;

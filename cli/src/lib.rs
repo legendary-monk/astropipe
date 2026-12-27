@@ -2,6 +2,7 @@
 
 use astro_core::analyse::{Analysis, analyse};
 use astro_core::calibrate::{Calibration, Kind, Master};
+use astro_core::comet::{Stars, Track};
 use astro_core::frame::Frame;
 use astro_core::import::photo;
 use astro_core::linear::Linear;
@@ -24,6 +25,8 @@ pub struct Session {
     pub plan: Plan,
     /// What the automatic mode has found.
     pub mode: Mode,
+    /// Motion of the comet that the stack follows.
+    pub track: Option<Track>,
 }
 
 /// Joins calibration photos. Each entry holds the kind and the bytes of one file.
@@ -94,40 +97,56 @@ pub fn run(
     }
 
     let sums = survey.common();
-    let job = Job::new(&measured, &sums.cues, &options.settings)?;
+    let mut job = Job::new(&measured, &sums.cues, &options.settings)?;
     let defects = job.defects(sums.sensor);
-    let mut pieces = Piece::split(&job, rayon::current_num_threads() * 4);
-    let used: Vec<usize> = (0..count).filter(|&i| job.plan.frames[i].is_ok()).collect();
-    for pass in [Pass::Add, Pass::Prune] {
-        let mut n = 0;
-        for ids in used.chunks(batch) {
-            let frames: Vec<(Frame, Option<Frame>)> = ids
-                .par_iter()
-                .map(|&i| {
-                    let mut frame = open(i)?;
-                    job.prepare(&mut frame, i, &defects);
-                    let sky = (job.mode == Mode::Landscape).then(|| {
-                        let mut sky = frame.clone();
-                        job.hide_ground(&mut sky, i);
-                        sky
-                    });
-                    Ok((frame, sky))
-                })
-                .collect::<Result<_, String>>()?;
-            pieces.par_iter_mut().for_each(|piece| {
-                for (&i, (frame, sky)) in ids.iter().zip(&frames) {
-                    piece.visit(&job, frame, sky.as_ref().unwrap_or(frame), i, pass);
+    let stack = |job: &Job, stars: Option<&Stars>| -> Result<(Linear, Vec<f32>), String> {
+        let mut pieces = Piece::split(job, rayon::current_num_threads() * 4);
+        let used: Vec<usize> = (0..count).filter(|&i| job.plan.frames[i].is_ok()).collect();
+        let mut cutouts = Vec::new();
+        for pass in [Pass::Add, Pass::Prune] {
+            let mut n = 0;
+            for ids in used.chunks(batch) {
+                let frames: Vec<(Frame, Option<Frame>)> = ids
+                    .par_iter()
+                    .map(|&i| {
+                        let mut frame = open(i)?;
+                        job.prepare(&mut frame, i, &defects);
+                        if let Some(stars) = stars {
+                            stars.remove(&mut frame, job, i);
+                        }
+                        let sky = (job.mode == Mode::Landscape).then(|| {
+                            let mut sky = frame.clone();
+                            job.hide_ground(&mut sky, i);
+                            sky
+                        });
+                        Ok((frame, sky))
+                    })
+                    .collect::<Result<_, String>>()?;
+                if pass == Pass::Add {
+                    ids.iter().zip(&frames).for_each(|(&i, (frame, _))| cutouts.extend(job.cutout(frame, i)));
                 }
-            });
-            n += ids.len();
-            progress(if pass == Pass::Add { "Stacked" } else { "Checked" }, n);
+                pieces.par_iter_mut().for_each(|piece| {
+                    for (&i, (frame, sky)) in ids.iter().zip(&frames) {
+                        piece.visit(job, frame, sky.as_ref().unwrap_or(frame), i, pass);
+                    }
+                });
+                n += ids.len();
+                progress(if pass == Pass::Add { "Stacked" } else { "Checked" }, n);
+            }
         }
+        let area = job.area(&pieces.iter().flat_map(Piece::cover).collect::<Vec<_>>());
+        let mut planes = vec![Vec::with_capacity(area.width * area.height); job.planes()];
+        for piece in pieces {
+            planes.iter_mut().zip(piece.planes(job, &area).1).for_each(|(plane, part)| plane.extend(part));
+        }
+        Ok((job.finish(&area, planes), cutouts))
+    };
+    let (mut linear, cutouts) = stack(&job, None)?;
+    if let Some((second, stars)) = job.follow(&linear, &cutouts) {
+        let comet = stack(&second, Some(&stars))?.0;
+        let both = second.settings.follow.as_ref().is_some_and(|f| f.stars);
+        linear = if both { second.unite(linear, &comet, &stars) } else { comet };
+        job = second;
     }
-
-    let area = job.area(&pieces.iter().flat_map(Piece::cover).collect::<Vec<_>>());
-    let mut planes = vec![Vec::with_capacity(area.width * area.height); job.planes()];
-    for piece in pieces {
-        planes.iter_mut().zip(piece.planes(&job, &area).1).for_each(|(plane, part)| plane.extend(part));
-    }
-    Ok(Session { linear: job.finish(&area, planes), mode: job.mode, plan: job.plan })
+    Ok(Session { linear, mode: job.mode, plan: job.plan, track: job.track })
 }

@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::analyse::{Analysis, Residual, analyse};
+use crate::comet::Track;
 use crate::defects::{Defects, SensorStats};
 use crate::frame::Frame;
 use crate::landscape::compose::{self, Field, Rgb};
@@ -175,6 +176,9 @@ pub struct Job {
     pub streaks: Vec<Vec<Streak>>,
     /// Mean sky brightness of the session in camera coordinates. Missing in [`Mode::Sky`].
     pub level: Option<[Field; 3]>,
+    /// The comet of [`Settings::follow`], see [`crate::comet`].
+    #[serde(default)]
+    pub track: Option<Track>,
 }
 
 /// Rounds to whole pieces of the coverage map and of the sky model.
@@ -218,8 +222,21 @@ impl Job {
         if settings.equal {
             plan.frames.iter_mut().flatten().for_each(|p| p.weight = 1.0);
         }
-        let mut job =
-            Job { plan, mode: Mode::Sky, settings: settings.clone(), land: None, streaks: Vec::new(), level: None };
+        let track = match &settings.follow {
+            Some(_) if settings.mode == Mode::Trails => {
+                return Err("Star trails cannot follow a comet. Select another result.".into());
+            }
+            follow => follow.as_ref().map(|f| Track::new(&plan, &chosen, f)).transpose()?,
+        };
+        let mut job = Job {
+            plan,
+            mode: Mode::Sky,
+            settings: settings.clone(),
+            land: None,
+            streaks: Vec::new(),
+            level: None,
+            track,
+        };
         let fits = cues.cols > 0 && Cues::new(job.plan.width, job.plan.height).same_grid(cues);
         if settings.mode != Mode::Sky && fits {
             let tripod = Tripod::new(&job.plan);

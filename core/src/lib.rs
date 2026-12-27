@@ -2,6 +2,7 @@
 
 pub mod analyse;
 pub mod calibrate;
+pub mod comet;
 pub mod decode;
 pub mod defects;
 pub mod edit;
