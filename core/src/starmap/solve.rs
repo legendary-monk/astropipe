@@ -26,7 +26,7 @@ const SIDES: [f64; 2] = [0.1, 0.45];
 /// Steps of the focal length.
 const STEP: f64 = 1.045;
 /// Each table of triangles serves fields whose sizes differ by this much.
-const BAND: f64 = 1.25;
+const BAND: f64 = 1.4;
 /// Triangles tried for one focal length.
 const TRIANGLES: usize = 500;
 /// An answer with a smaller error than this part of the picture is final. A larger error can mean that the
@@ -109,27 +109,62 @@ fn triangle(v: [V3; 3], id: [usize; 3]) -> Triangle {
 /// the same number of stars in the Milky Way and at its poles, and more than one part of a picture with
 /// lamps gets a turn.
 fn select(points: impl Iterator<Item = (usize, V3)>, radius: f64, most: usize) -> Vec<usize> {
-    let cell = |v: V3| v.map(|c| ((c + 1.0) / radius) as i32);
-    let mut grid: std::collections::HashMap<[i32; 3], Vec<V3>> = Default::default();
+    let mut grid = Grid::new(radius);
+    let limit = (radius * radius) as f32;
     let mut out = Vec::new();
     for (i, v) in points {
-        let c = cell(v);
-        let mut n = 0;
-        'count: for k in 0..27 {
-            let list = grid.get(&[c[0] + k % 3 - 1, c[1] + k / 3 % 3 - 1, c[2] + k / 9 - 1]);
-            for p in list.into_iter().flatten() {
-                n += usize::from(distance2(*p, v) < radius * radius);
-                if n >= most {
-                    break 'count;
-                }
-            }
-        }
-        if n < most {
-            grid.entry(c).or_default().push(v);
+        if grid.around(v).filter(|p| p.1 < limit).take(most).count() < most {
+            grid.add(v);
             out.push(i);
         }
     }
     out
+}
+
+/// Points of the sphere in cubes, for a fast list of all points near a place.
+struct Grid {
+    side: usize,
+    /// First point in each cube, and the next one after each point.
+    first: Vec<u32>,
+    points: Vec<([f32; 3], u32)>,
+}
+
+impl Grid {
+    const NONE: u32 = u32::MAX;
+
+    /// `reach` is the largest distance that [`Grid::around`] must cover.
+    fn new(reach: f64) -> Grid {
+        let side = ((2.0 / reach) as usize).clamp(1, 80);
+        Grid { side, first: vec![Self::NONE; side.pow(3)], points: Vec::new() }
+    }
+
+    fn cube(&self, v: V3) -> [usize; 3] {
+        v.map(|c| (((c + 1.0) / 2.0 * self.side as f64) as usize).min(self.side - 1))
+    }
+
+    fn add(&mut self, v: V3) {
+        let [x, y, z] = self.cube(v);
+        let first = &mut self.first[(z * self.side + y) * self.side + x];
+        self.points.push((v.map(|c| c as f32), *first));
+        *first = self.points.len() as u32 - 1;
+    }
+
+    /// Numbers of the points in the order of [`Grid::add`], and their squared distances.
+    fn around(&self, v: V3) -> impl Iterator<Item = (usize, f32)> {
+        let at = v.map(|c| c as f32);
+        let [x, y, z] = self.cube(v).map(|c| c.saturating_sub(1)..(c + 2).min(self.side));
+        z.flat_map(move |z| y.clone().map(move |y| (z, y)))
+            .flat_map(move |(z, y)| x.clone().map(move |x| self.first[(z * self.side + y) * self.side + x]))
+            .flat_map(move |first| {
+                let known = |i: &u32| *i != Self::NONE;
+                std::iter::successors(Some(first).filter(known), move |i| Some(self.points[*i as usize].1).filter(known))
+            })
+            .map(move |i| {
+                let p = self.points[i as usize].0;
+                let d = [p[0] - at[0], p[1] - at[1], p[2] - at[2]];
+                (i as usize, d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+            })
+    }
 }
 
 impl Table {
@@ -156,19 +191,13 @@ impl Table {
     fn fill(&mut self, field: f64) {
         // A little wider than the triangles of the picture.
         let [least, most] = [0.85 * SIDES[0] * field, 1.15 * SIDES[1] * field];
-        let grid = |v: V3| v.map(|c| ((c + 1.0) / most) as i32);
-        let mut cells: std::collections::HashMap<[i32; 3], Vec<usize>> = Default::default();
+        let mut grid = Grid::new(most);
         let mut near: Vec<(usize, V3)> = Vec::new();
         for i in 0..self.corners.len() {
             let v = self.corners[i].at();
-            let c = grid(v);
+            let limits = (least * least) as f32..(most * most) as f32;
             near.clear();
-            for k in 0..27 {
-                let key = [c[0] + k % 3 - 1, c[1] + k / 3 % 3 - 1, c[2] + k / 9 - 1];
-                let fits = |p: V3| (least * least..most * most).contains(&distance2(p, v));
-                let list = cells.get(&key).into_iter().flatten().map(|&j| (j, self.corners[j].at()));
-                near.extend(list.filter(|p| fits(p.1)));
-            }
+            near.extend(grid.around(v).filter(|p| limits.contains(&p.1)).map(|p| (p.0, self.corners[p.0].at())));
             for (n, a) in near.iter().enumerate() {
                 for b in &near[..n] {
                     if (least * least..most * most).contains(&distance2(a.1, b.1)) {
@@ -176,7 +205,7 @@ impl Table {
                     }
                 }
             }
-            cells.entry(c).or_default().push(i);
+            grid.add(v);
         }
         let key = |t: &Triangle| cell(t.ratio[0] as f64) * CELLS + cell(t.ratio[1] as f64);
         self.triangles.sort_unstable_by(|a, b| key(a).cmp(&key(b)).then(a.long.total_cmp(&b.long)));
@@ -372,7 +401,8 @@ impl Solver<'_> {
                 let mut hits = 0;
                 for (n, &i) in near.iter().enumerate() {
                     hits += usize::from(table.tests.nearest(apply_inverse(&r, hand(ray(i), mirrored))).is_some());
-                    if hits >= NEED || hits + near.len() - n <= NEED {
+                    // Nearly all wrong answers have no hit among the first stars.
+                    if hits >= NEED || hits + near.len() - n <= NEED || hits < n / 7 {
                         break;
                     }
                 }
@@ -437,18 +467,25 @@ impl Solver<'_> {
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         let mut rms = 0.0;
         for round in 0..14 {
+            // The brightest stars show soon that an answer is wrong.
+            let first = round < 3;
+            let most = if first { 120 } else { spots.len() }.min(spots.len());
             let places: Vec<(usize, [f64; 2])> =
-                sky.iter().filter_map(|&k| Some((k, d.project(self.stars[k].at())?))).collect();
+                sky.iter().take(3 * most / 2).filter_map(|&k| Some((k, d.project(self.stars[k].at())?))).collect();
             let mut taken = vec![false; places.len()];
             pairs.clear();
-            for (i, &s) in spots.iter().enumerate().filter(|(_, s)| far(**s, middle) < reach) {
-                let near = (0..places.len()).filter(|&k| !taken[k]).map(|k| (far(places[k].1, s), k));
-                if let Some((_, k)) = near.filter(|n| n.0 < limit).min_by(|a, b| a.0.total_cmp(&b.0)) {
+            let mut near = 0;
+            for (i, &s) in spots[..most].iter().enumerate().filter(|(_, s)| far(**s, middle) < reach) {
+                near += 1;
+                let star = (0..places.len()).filter(|&k| !taken[k]).map(|k| (far(places[k].1, s), k));
+                if let Some((_, k)) = star.filter(|n| n.0 < limit).min_by(|a, b| a.0.total_cmp(&b.0)) {
                     taken[k] = true;
                     pairs.push((i, places[k].0));
                 }
             }
-            if pairs.len() < 6 {
+            let density = places.len() as f64 / (w * h);
+            let expected = near as f64 * (1.0 - (-density * std::f64::consts::PI * limit * limit).exp());
+            if pairs.len() < 6 || first && (pairs.len() as f64) < 1.3 * expected + 4.0 {
                 return None;
             }
             let matched: Vec<(V3, [f64; 2])> = pairs.iter().map(|&(i, k)| (self.stars[k].at(), spots[i])).collect();

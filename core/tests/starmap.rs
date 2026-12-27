@@ -204,6 +204,58 @@ fn rate(name: &str, view: &View, count: usize, deep: bool, seed: u64) -> (f64, u
 /// Everything that makes a real night photo hard, at once.
 const HARD: View = View { bend: -0.04, noise: [1.0, 0.5], missing: 0.3, wrong: 0.4, land: 0.4, most: 250, ..PHONE };
 
+/// Star fields that do not exist: even, in clouds, or lamps along streets.
+fn nonsense(kind: usize, size: [f64; 2], rng: &mut Rng) -> Vec<Spot> {
+    let centres: Vec<[f64; 2]> = (0..6).map(|_| [rng.uniform() * size[0], rng.uniform() * size[1]]).collect();
+    let mut out: Vec<Spot> = Vec::new();
+    while out.len() < 300 {
+        let c = centres[rng.below(6)];
+        let p = match kind {
+            0 => [rng.uniform() * size[0], rng.uniform() * size[1]],
+            1 => [c[0] + 0.15 * size[0] * rng.normal(), c[1] + 0.15 * size[1] * rng.normal()],
+            _ => [(rng.below(40) as f64 + 0.02 * rng.normal()) * size[0] / 40.0, c[1] + 4.0 * rng.normal()],
+        };
+        if (0.0..size[0]).contains(&p[0]) && (0.0..size[1]).contains(&p[1]) {
+            // Magnitudes with the slope of the real sky.
+            out.push([p[0], p[1], rng.uniform().max(1e-3).powf(-0.8)]);
+        }
+    }
+    out.sort_by(|a, b| b[2].total_cmp(&a[2]));
+    out
+}
+
+/// Number of answers for fields that do not exist.
+fn false_answers(count: usize, deep: bool, seed: u64) -> usize {
+    let stars = catalogue::load(deep.then_some(catalogue::DEEP)).unwrap();
+    let mut rng = Rng::new(seed);
+    let mut found = 0;
+    for i in 0..count {
+        let spots = nonsense(i % 3, PHONE.size, &mut rng);
+        let solver = Solver { stars: &stars, deep, size: PHONE.size, spots: &spots };
+        found += usize::from(matches!(solver.run(&Known::default()), Outcome::Found(_)));
+    }
+    println!("{found} answers for {count} fields that do not exist, faint stars: {deep}");
+    found
+}
+
+#[test]
+fn finds_the_place_of_a_photo() {
+    for (view, least) in [
+        (View { diagonal: 100.0, ..HARD }, 9),
+        (View { diagonal: 75.0, ..HARD }, 9),
+        (View { diagonal: 75.0, mirrored: true, ..HARD }, 9),
+        (View { diagonal: 28.0, size: [3000.0, 4000.0], ..PHONE }, 10),
+    ] {
+        let (right, wrong) = rate("test", &view, 10, false, 5);
+        assert!(right >= least as f64 / 10.0 && wrong == 0);
+    }
+}
+
+#[test]
+fn finds_nothing_where_no_sky_is() {
+    assert_eq!(false_answers(6, false, 3), 0);
+}
+
 /// Success rates for the documentation: `N=200 cargo test --release --test starmap -- --ignored --nocapture`.
 #[test]
 #[ignore]
@@ -232,4 +284,8 @@ fn table() {
     run("few 20", View { most: 40, diagonal: 20.0, ..PHONE }, false);
     run("lamps 75", View { land: 0.7, ..PHONE }, false);
     run("bad list 75", View { wrong: 1.0, missing: 0.4, ..PHONE }, false);
+    if "nonsense".contains(&pick) {
+        false_answers(3 * n, false, 7);
+        false_answers(n, true, 8);
+    }
 }
