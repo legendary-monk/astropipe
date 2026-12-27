@@ -61,6 +61,7 @@ dependencies = [
  "image",
  "rawler",
  "serde",
+ "serde_json",
  "uuid",
 ]
 
