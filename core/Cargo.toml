@@ -10,6 +10,10 @@ rawler = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 
+# WebAssembly has no threads, see `par.rs`.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1"
+
 # rawler needs a randomness source for `uuid` on this target.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1", features = ["js"] }
