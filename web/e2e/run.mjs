@@ -302,19 +302,19 @@ async function tablet(file) {
 
   // An action adds layers. Each one can be hidden, moved, changed and deleted.
   await e.show("actions");
-  await e.tap("Lighten nebulae, dim stars");
+  await e.tap("Enhance nebulae, reduce stars");
   await e.idle();
   await e.show("layers");
-  const names = ["Dimmer stars", "Lighter nebulae", "Levels", "Levels", "Curves", "Levels", "Curves", "Base"];
+  const names = ["Smaller stars", "Nebula detail and colour", "Levels", "Levels", "Curves", "Levels", "Curves", "Base"];
   assert.deepEqual(await e.layers(), names);
   await e.fits();
   await shot(page, "tablet-layers");
   assert.notDeepEqual(await e.average(), before);
-  await e.tap("Hide Dimmer stars");
-  await e.tap("Hide Lighter nebulae");
+  await e.tap("Hide Smaller stars");
+  await e.tap("Hide Nebula detail and colour");
   assert.deepEqual(await e.average(), before);
   await e.tap("Move layer down");
-  assert.deepEqual((await e.layers()).slice(0, 2), ["Lighter nebulae", "Dimmer stars"]);
+  assert.deepEqual((await e.layers()).slice(0, 2), ["Nebula detail and colour", "Smaller stars"]);
   await page.locator(".ly .grab").first().scrollIntoViewIfNeeded();
   await e.drag(page.locator(".ls"), [0.95, 0.05], [0.95, 0.24]);
   assert.deepEqual((await e.layers()).slice(0, 2), names.slice(0, 2));
