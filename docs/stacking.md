@@ -11,10 +11,10 @@ The literature study is in [research/algorithms.md](research/algorithms.md). Mos
 | Align | One camera model with lens distortion for all photos, a rotation and a small lens shift for each photo | Bundle adjustment |
 | Weigh | Signal against noise, star width, cloud. Photos with more than 3 times light loss are left out | Optimal coaddition |
 | Match the sky | Smooth brightness surface per photo, cloud veil from star brightness | LSST-style background matching |
-| Resample | Each RAW sample goes to the 3x3 nearest output pixels with a quadratic B-spline. No debayer step. Fewer than 16 photos: a wider 5x5 kernel | Bayer drizzle; kernel regression (Wronski 2019) |
+| Resample | Each RAW sample goes to the 3x3 nearest output pixels with a quadratic B-spline. No debayer step. Fewer than 8 photos: a wider 5x5 kernel | Bayer drizzle; kernel regression (Wronski 2019) |
 | Reject | Two passes. Centre: mean without the two brightest samples. Limit: 5 sigma of the **known** sensor noise, plus a tolerance on star slopes | Variance-based clipping |
-| Sharpen | One step that removes the known blur of the B-spline | Iterative back-projection, one round |
-| Landscape | Sky mask by graph cut from colour, texture and movement of the whole session; ground stacked in tripod coordinates; blended at the horizon | Boykov & Kolmogorov 2004 |
+| Sharpen | One step that removes half of the known blur of the B-spline. The full step gives 6 % narrower stars but 12 % more grain, with the same depth | Iterative back-projection, one round |
+| Landscape | Sky mask by graph cut from colour, texture and movement of the whole session; ground stacked in tripod coordinates; blended at the horizon | Boykov & Jolly 2001; cut by push-relabel, Goldberg & Tarjan 1988 |
 | Star trails | Maximum along the true path of the sky, so gaps close; ground from the ground stack | Own |
 
 Memory does not depend on the number of photos: 36 bytes per pixel, or 48 with a landscape.
@@ -25,12 +25,12 @@ Depth is the total light of the faintest star that a perfect detector finds at 5
 
 | Scene | New: depth | Star width | Old stacker, two modes: depth |
 |---|---|---|---|
-| Phone, 60 photos | **34.0** | 1.97 | 37.8 / 35.6 |
-| 12 photos, many satellites | **78.5** | 2.49 | 92.3 / 80.3 |
-| Faint satellites, 60 | **34.2** | 1.96 | 37.8 / 35.7 |
-| Moving cloud, 60 | **38.9** | 1.99 | 47.8 / 44.4 |
-| Tracked telescope, 40 | 60.8 | 2.79 | 66.1 / **60.4** (width 3.36) |
-| Landscape, 60 | **34.3** | 1.96 | 38.6 / 36.3 |
+| Phone, 60 photos | **34.0** | 2.10 | 37.8 / 35.6 |
+| 12 photos, many satellites | **77.1** | 2.07 | 92.3 / 80.3 |
+| Faint satellites, 60 | **34.2** | 2.10 | 37.8 / 35.7 |
+| Moving cloud, 60 | **39.1** | 2.13 | 47.8 / 44.4 |
+| Tracked telescope, 40 | 60.6 | 2.88 | 66.1 / **60.4** (width 3.36) |
+| Landscape, 60 | **34.4** | 2.10 | 38.6 / 36.3 |
 
 Tested and not used:
 
@@ -47,10 +47,12 @@ Tested and not used:
 
 Overlap with the true mask (IoU) in the experiments: 0.96 to 0.99 for hills, forest, a tower, lit ground and a town. It fails when the ground is as bright as the sky and has no texture. The user then paints a short line on the wrong part, and the graph cut uses the line as a fixed fact.
 
-## Two bugs that only better tests showed
+## Bugs that only better tests showed
 
 - **Real photos:** the map of sensor offsets took the glow around M13 for an offset and made a dark hole. It now uses wide structures only for phone photos with smoothed RAW data.
 - **Exact geometry:** the sky was up to 0.3 pixels away from the ground, because the lens shift of the reference photo was lost.
+- **Stars at the horizon:** a safety distance of 3.8 pixels removed a bright star that 30 photos showed clearly. It is now 0.3 star widths and half a mask cell, and the stacks mix over a wider band.
+- **Speed:** the search for a landscape took 8 of 11 seconds for 12 photos of pure sky. The new solver finds the same cut 9 times faster.
 
 ## Limits
 

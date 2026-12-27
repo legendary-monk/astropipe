@@ -378,8 +378,8 @@ fn pick_reference(frames: &[Analysis], good: &[usize]) -> usize {
 /// Shortest focal length in picture widths. A fisheye lens has about 0.4.
 const SHORTEST: f64 = 0.35;
 
-/// Star pairs seen in two frames.
-type Shared = Vec<([f64; 2], [f64; 2])>;
+/// Two frames, and the places of the stars that both have in their lists.
+type Shared = (usize, usize, Vec<(usize, usize)>);
 
 /// Fits focal length, optical centre and distortion.
 ///
@@ -394,11 +394,12 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize))
     let keys: Vec<usize> = (0..count).map(|k| good[k * (good.len() - 1) / (count - 1).max(1)]).collect();
     let mut pairs: Vec<Shared> = Vec::new();
     for (n, &a) in keys.iter().enumerate() {
-        let index: BTreeMap<u32, [f64; 2]> = sightings[a].iter().map(|s| (s.track, s.p)).collect();
-        for &b in &keys[n + 1..] {
-            let shared: Shared = sightings[b].iter().filter_map(|s| Some((*index.get(&s.track)?, s.p))).collect();
+        let index: BTreeMap<u32, usize> = sightings[a].iter().enumerate().map(|(i, s)| (s.track, i)).collect();
+        for (m, &b) in keys.iter().enumerate().skip(n + 1) {
+            let stars = sightings[b].iter().enumerate();
+            let shared: Vec<_> = stars.filter_map(|(i, s)| Some((*index.get(&s.track)?, i))).collect();
             if shared.len() >= 12 {
-                pairs.push(shared);
+                pairs.push((n, m, shared));
             }
         }
     }
@@ -408,11 +409,13 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize))
 
     let cost = |p: &[f64; 5]| {
         let camera = build(p);
+        // Each frame is in many pairs, and the direction of a star is the slow part.
+        let rays: Vec<Vec<V3>> = keys.iter().map(|&k| sightings[k].iter().map(|s| camera.ray(s.p)).collect()).collect();
         let (mut sum, mut n) = (0.0, 0.0);
-        for shared in &pairs {
-            let rays: Vec<(V3, V3)> = shared.iter().map(|&(a, b)| (camera.ray(a), camera.ray(b))).collect();
-            let r = fit_rotation(rays.iter().map(|&(a, b)| (a, b, 1.0)));
-            for (a, b) in rays {
+        for (first, second, shared) in &pairs {
+            let stars = || shared.iter().map(|&(a, b)| (rays[*first][a], rays[*second][b]));
+            let r = fit_rotation(stars().map(|(a, b)| (a, b, 1.0)));
+            for (a, b) in stars() {
                 let q = apply(&r, a);
                 let e2 = (0..3).map(|i| (q[i] - b[i]).powi(2)).sum::<f64>() * camera.f * camera.f;
                 // Grows slowly for large errors, so wrong matches have little effect.

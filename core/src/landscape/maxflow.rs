@@ -1,65 +1,74 @@
-//! Minimum cut on a pixel grid with 8 neighbours (Boykov and Kolmogorov 2004). Written new from
-//! the paper. Two search trees grow from both terminals and are repaired after each path.
-
-use std::collections::VecDeque;
+//! Minimum cut on a pixel grid with 8 neighbours: a push-relabel method (Goldberg and Tarjan 1988)
+//! with exact distances in every round.
+//!
+//! An open sky has many cells with a tiny cost and few stars that can pay for them. Methods that
+//! search one path after another are slow there. Here, the flow of all cells moves in each round.
 
 /// Neighbour offsets. Direction `d ^ 1` is the opposite of `d`.
 pub const STEPS: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)];
 
-const TERMINAL: u8 = 8;
-const ORPHAN: u8 = 9;
-const NONE: u8 = 10;
+const FAR: u32 = u32::MAX;
 
+#[derive(Clone, Default)]
+struct Node {
+    /// Remaining capacity to each neighbour.
+    link: [i32; 8],
+    /// Flow that waits here (positive), or remaining capacity to the sink (negative).
+    pull: i32,
+}
+
+/// The cells have a frame of empty cells around them, so that every cell has 8 neighbours and no
+/// step needs a test.
 pub struct Grid {
     cols: usize,
     rows: usize,
-    /// Remaining capacity to each neighbour.
-    link: Vec<[i32; 8]>,
-    /// Remaining capacity from the source (positive) or to the sink (negative).
-    pull: Vec<i32>,
-    parent: Vec<u8>,
-    sink: Vec<bool>,
-    stamp: Vec<u32>,
-    depth: Vec<u32>,
-    active: VecDeque<u32>,
-    queued: Vec<bool>,
-    orphans: VecDeque<u32>,
-    now: u32,
+    node: Vec<Node>,
+    /// Distance to each neighbour in `node`.
+    offset: [isize; 8],
+    /// Steps to the closest cell that can still pay, or [`FAR`].
+    away: Vec<u32>,
+    /// All cells with a way to the sink, the closest first.
+    order: Vec<u32>,
 }
 
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Self {
-        let n = cols * rows;
+        let n = (cols + 2) * (rows + 2);
         Grid {
             cols,
             rows,
-            link: vec![[0; 8]; n],
-            pull: vec![0; n],
-            parent: vec![NONE; n],
-            sink: vec![false; n],
-            stamp: vec![0; n],
-            depth: vec![0; n],
-            active: VecDeque::new(),
-            queued: vec![false; n],
-            orphans: VecDeque::new(),
-            now: 0,
+            node: vec![Node::default(); n],
+            offset: STEPS.map(|(x, y)| (y as isize) * (cols as isize + 2) + x as isize),
+            away: vec![FAR; n],
+            order: Vec::with_capacity(n),
         }
+    }
+
+    /// Place of a cell in `node`.
+    fn place(&self, i: usize) -> usize {
+        (i / self.cols + 1) * (self.cols + 2) + i % self.cols + 1
+    }
+
+    #[inline(always)]
+    fn beside(&self, i: usize, d: usize) -> usize {
+        i.wrapping_add_signed(self.offset[d])
     }
 
     /// Cost of the two labels of a cell. The cut picks the cheaper sum.
     pub fn set_cost(&mut self, i: usize, source_side: i32, sink_side: i32) {
-        self.pull[i] = sink_side - source_side;
+        let i = self.place(i);
+        self.node[i].pull = sink_side - source_side;
     }
 
     /// Cost when the cell and its neighbour in direction `d` get different labels.
     pub fn set_link(&mut self, i: usize, d: usize, cost: i32) {
         if let Some(j) = self.step(i, d) {
-            self.link[i][d] = cost;
-            self.link[j][d ^ 1] = cost;
+            let (i, j) = (self.place(i), self.place(j));
+            self.node[i].link[d] = cost;
+            self.node[j].link[d ^ 1] = cost;
         }
     }
 
-    #[inline]
     pub fn step(&self, i: usize, d: usize) -> Option<usize> {
         let (x, y) = ((i % self.cols) as i32 + STEPS[d].0, (i / self.cols) as i32 + STEPS[d].1);
         (x >= 0 && y >= 0 && x < self.cols as i32 && y < self.rows as i32).then(|| y as usize * self.cols + x as usize)
@@ -67,172 +76,57 @@ impl Grid {
 
     /// True for cells on the side of the sink.
     pub fn solve(mut self) -> Vec<bool> {
-        for i in 0..self.pull.len() {
-            if self.pull[i] != 0 {
-                self.sink[i] = self.pull[i] < 0;
-                self.parent[i] = TERMINAL;
-                self.depth[i] = 1;
-                self.activate(i);
-            }
+        while self.measure() {
+            self.push();
         }
-        while let Some(i) = self.active.front().map(|i| *i as usize) {
-            let found = if self.parent[i] == NONE { None } else { self.grow(i) };
-            self.now += 1;
-            match found {
-                Some((from, d)) => {
-                    self.augment(from, d);
-                    while let Some(o) = self.orphans.pop_front() {
-                        self.adopt(o as usize);
-                    }
-                }
-                None => {
-                    self.active.pop_front();
-                    self.queued[i] = false;
-                }
-            }
-        }
-        (0..self.pull.len()).map(|i| self.parent[i] != NONE && self.sink[i]).collect()
+        (0..self.cols * self.rows).map(|i| self.away[self.place(i)] != FAR).collect()
     }
 
-    fn activate(&mut self, i: usize) {
-        if !self.queued[i] {
-            self.queued[i] = true;
-            self.active.push_back(i as u32);
+    /// Finds the distances. False when no waiting flow can reach the sink any more.
+    fn measure(&mut self) -> bool {
+        self.away.fill(FAR);
+        self.order.clear();
+        for (i, n) in self.node.iter().enumerate() {
+            if n.pull < 0 {
+                self.away[i] = 0;
+                self.order.push(i as u32);
+            }
         }
+        let (mut at, mut waiting) = (0, false);
+        while let Some(&i) = self.order.get(at) {
+            at += 1;
+            for d in 0..8 {
+                // The frame has no links, so its cells never enter the list.
+                let j = self.beside(i as usize, d);
+                if self.away[j] == FAR && self.node[j].link[d ^ 1] > 0 {
+                    self.away[j] = self.away[i as usize] + 1;
+                    waiting |= self.node[j].pull > 0;
+                    self.order.push(j as u32);
+                }
+            }
+        }
+        waiting
     }
 
-    /// Extends the tree of `i`. Returns the link that joins both trees, from the source side.
-    fn grow(&mut self, i: usize) -> Option<(usize, usize)> {
-        for d in 0..8 {
-            let Some(j) = self.step(i, d) else { continue };
-            let open = if self.sink[i] { self.link[j][d ^ 1] } else { self.link[i][d] };
-            if open <= 0 {
-                continue;
-            }
-            if self.parent[j] == NONE {
-                self.sink[j] = self.sink[i];
-                self.parent[j] = (d ^ 1) as u8;
-                self.stamp[j] = self.stamp[i];
-                self.depth[j] = self.depth[i] + 1;
-                self.activate(j);
-            } else if self.sink[j] != self.sink[i] {
-                return Some(if self.sink[i] { (j, d ^ 1) } else { (i, d) });
-            } else if self.stamp[j] <= self.stamp[i] && self.depth[j] > self.depth[i] {
-                // A shorter way to the terminal.
-                self.parent[j] = (d ^ 1) as u8;
-                self.stamp[j] = self.stamp[i];
-                self.depth[j] = self.depth[i] + 1;
-            }
-        }
-        None
-    }
-
-    /// Pushes as much as possible through one path.
-    fn augment(&mut self, from: usize, d: usize) {
-        let Some(to) = self.step(from, d) else { return };
-        let mut most = self.link[from][d];
-        for (start, sink) in [(from, false), (to, true)] {
-            let mut i = start;
-            while self.parent[i] != TERMINAL {
-                let p = self.parent[i] as usize;
-                let Some(up) = self.step(i, p) else { return };
-                most = most.min(if sink { self.link[i][p] } else { self.link[up][p ^ 1] });
-                i = up;
-            }
-            most = most.min(self.pull[i].abs());
-        }
-        self.link[from][d] -= most;
-        self.link[to][d ^ 1] += most;
-        for (start, sink) in [(from, false), (to, true)] {
-            let mut i = start;
-            while self.parent[i] != TERMINAL {
-                let p = self.parent[i] as usize;
-                let Some(up) = self.step(i, p) else { return };
-                let (a, b, k) = if sink { (i, up, p) } else { (up, i, p ^ 1) };
-                self.link[a][k] -= most;
-                self.link[b][k ^ 1] += most;
-                if self.link[a][k] == 0 {
-                    self.parent[i] = ORPHAN;
-                    self.orphans.push_front(i as u32);
+    /// Moves all waiting flow towards the sink, from far to near. Flow that cannot go on waits where
+    /// it is. This does not change the cheapest cut.
+    fn push(&mut self) {
+        for &i in self.order.iter().rev() {
+            let i = i as usize;
+            for d in 0..8 {
+                if self.node[i].pull <= 0 {
+                    break;
                 }
-                i = up;
-            }
-            self.pull[i] += if sink { most } else { -most };
-            if self.pull[i] == 0 {
-                self.parent[i] = ORPHAN;
-                self.orphans.push_front(i as u32);
-            }
-        }
-    }
-
-    /// Finds a new parent for a cell that lost its way to the terminal.
-    fn adopt(&mut self, i: usize) {
-        let mut best = (u32::MAX, NONE);
-        for d in 0..8 {
-            let Some(j) = self.step(i, d) else { continue };
-            let open = if self.sink[i] { self.link[i][d] } else { self.link[j][d ^ 1] };
-            if open <= 0 || self.sink[j] != self.sink[i] || self.parent[j] == NONE {
-                continue;
-            }
-            // Follow the tree to its root.
-            let (mut k, mut length) = (j, 0u32);
-            let rooted = loop {
-                if self.stamp[k] == self.now {
-                    length += self.depth[k];
-                    break true;
-                }
-                length += 1;
-                match self.parent[k] {
-                    TERMINAL => {
-                        self.stamp[k] = self.now;
-                        self.depth[k] = 1;
-                        break true;
-                    }
-                    ORPHAN | NONE => break false,
-                    p => match self.step(k, p as usize) {
-                        Some(up) => k = up,
-                        None => break false,
-                    },
-                }
-            };
-            if !rooted {
-                continue;
-            }
-            if length < best.0 {
-                best = (length, d as u8);
-            }
-            let mut k = j;
-            while self.stamp[k] != self.now {
-                self.stamp[k] = self.now;
-                self.depth[k] = length;
-                length -= 1;
-                match self.step(k, self.parent[k] as usize) {
-                    Some(up) => k = up,
-                    None => break,
+                let j = self.beside(i, d);
+                let flow = self.node[i].pull.min(self.node[i].link[d]);
+                if flow > 0 && self.away[j] < self.away[i] {
+                    self.node[i].pull -= flow;
+                    self.node[i].link[d] -= flow;
+                    self.node[j].pull += flow;
+                    self.node[j].link[d ^ 1] += flow;
                 }
             }
         }
-        if best.1 != NONE {
-            self.parent[i] = best.1;
-            self.stamp[i] = self.now;
-            self.depth[i] = best.0 + 1;
-            return;
-        }
-        for d in 0..8 {
-            let Some(j) = self.step(i, d) else { continue };
-            if self.sink[j] != self.sink[i] || self.parent[j] == NONE {
-                continue;
-            }
-            let open = if self.sink[i] { self.link[i][d] } else { self.link[j][d ^ 1] };
-            if open > 0 {
-                self.activate(j);
-            }
-            if self.parent[j] == (d ^ 1) as u8 {
-                self.parent[j] = ORPHAN;
-                self.orphans.push_back(j as u32);
-            }
-        }
-        self.parent[i] = NONE;
     }
 }
 

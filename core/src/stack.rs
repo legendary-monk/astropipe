@@ -91,7 +91,7 @@ struct Sample {
 }
 
 /// Fewer frames than this use the wide kernel, because red and blue have few samples.
-pub const FEW: usize = 16;
+pub const FEW: usize = 8;
 
 /// Weights of the `N` pixels around a position `t` from the middle one, from -0.5 to 0.5.
 #[inline(always)]

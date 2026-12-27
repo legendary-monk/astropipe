@@ -17,7 +17,7 @@ const EXPERT: { key: "rejection" | "soft" | "equal" | "comet"; label: string; he
   { key: "rejection", label: "Satellites and other outliers", help: "The limit follows the measured noise of the sensor: 5 sigma, or 3 sigma with Strong.", choices: [
     { value: "standard", label: "Remove" }, { value: "strong", label: "Remove, strong" }, { value: "off", label: "Keep everything" },
   ] },
-  { key: "soft", label: "Star width", help: "Sharp removes the known blur of the resampling. The picture shows the same depth.", choices: [
+  { key: "soft", label: "Star width", help: "Sharp removes half of the known blur of the resampling. The picture shows the same depth.", choices: [
     { value: false, label: "Sharp" }, { value: true, label: "Soft, less grain" },
   ] },
   { key: "equal", label: "Weight of each photo", help: "Quality means noise, clear sky and star width.", choices: [

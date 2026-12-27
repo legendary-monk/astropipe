@@ -38,9 +38,11 @@ def errors(image, truth, mask):
     rest = np.zeros_like(image)
     edge = np.zeros_like(sky)
     edge[40:-12, 40:-40] = True
-    # Pixels on the line itself are part sky, part ground. Star cores show the sharpness, which
-    # compare.py measures.
-    good = edge & (near >= 2) & np.isfinite(image) & (truth < 20)
+    # Pixels on the line itself are part sky, part ground.
+    whole = edge & (near >= 2) & np.isfinite(image)
+    # First without stars, which shows the noise. Then with all stars that no program saturates, which
+    # also shows lost or blurred stars.
+    good, stars = whole & (truth < 20), whole & (truth < 600)
     for part in (sky, ~sky):
         # Level, smooth difference and brightness scale, without the border and without outliers.
         use = part & edge & (near > 30) & (truth < 1500)
@@ -50,11 +52,13 @@ def errors(image, truth, mask):
             r = (image - a @ c) / c[-1]
             use &= np.abs(r) < 4 * 1.4826 * np.median(np.abs(r[use]))
         rest[part] = r[part]
-    rms = lambda m: np.sqrt((rest[m & good] ** 2).mean())
-    return rms(sky & (near > 24)), *(rms((near > a) & (near <= b)) for a, b in RINGS), rms(~sky & (near > 24))
+    rms = lambda m, kind=good: np.sqrt((rest[m & kind] ** 2).mean())
+    rings = [(near > a) & (near <= b) for a, b in RINGS]
+    return rms(sky & (near > 24)), *map(rms, rings), rms(~sky & (near > 24)), *(rms(m, stars) for m in rings)
 
 
-print(f"{'':28}{'sky':>8}" + "".join(f"{f'{a}-{b} px':>9}" for a, b in RINGS) + f"{'ground':>8}")
+names = "".join(f"{f'{a}-{b} px':>9}" for a, b in RINGS)
+print(f"{'':28}{'sky':>8}{names}{'ground':>8}   with stars:{names}")
 rows = [
     ("astro-pipe", raw("ours"), raw("truth-ours"), "sky-ours"),
     ("astro-pipe, soft", raw("ours-soft"), raw("truth-ours"), "sky-ours"),
@@ -64,5 +68,5 @@ for arg in sys.argv[2:]:
     data = fits.getdata(path).astype(np.float32)
     rows.append((name, data[1], raw("truth-middle"), "sky"))
 for name, image, truth, mask in rows:
-    a, *b, c = errors(image.reshape(-1, W).astype(np.float64), truth.reshape(-1, W).astype(np.float64), mask)
-    print(f"{name:28}{a:8.2f}" + "".join(f"{v:9.2f}" for v in b) + f"{c:8.2f}")
+    a, *b, c, d, e, f = errors(image.reshape(-1, W).astype(np.float64), truth.reshape(-1, W).astype(np.float64), mask)
+    print(f"{name:28}{a:8.2f}" + "".join(f"{v:9.2f}" for v in b) + f"{c:8.2f}{'':14}{d:9.2f}{e:9.2f}{f:9.2f}")

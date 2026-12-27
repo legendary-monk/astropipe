@@ -202,8 +202,8 @@ pub struct Settings {
     /// Frames in the stack, and the noise of one frame per channel.
     pub frames: f32,
     pub noise: [f32; 3],
-    /// Pixels next to the border that the sky stack does not have.
-    pub margin: f32,
+    /// Width in pixels of the change from the ground stack to the sky stack.
+    pub blend: f32,
     /// Matches the sky of both stacks before they are mixed.
     pub match_level: bool,
 }
@@ -221,7 +221,7 @@ pub fn compose(
     w: usize,
     settings: &Settings,
 ) -> (Rgb, Vec<f32>) {
-    let m = settings.margin;
+    let m = settings.blend;
     let border = |i: usize| mask.distance((i % w) as f64 - offset[0], (i / w) as f64 - offset[1]);
     let n = alpha.len();
     let weight: Vec<f32> = (0..n)
@@ -242,7 +242,7 @@ pub fn compose(
                     |c: usize| (sky[c][i] - ground[c][i]) / settings.noise[c] * (shown * [0.25, 0.5, 0.25][c]).sqrt();
                 smooth(((0..3).map(z).fold(0.0, f32::max) - 3.0) / 2.0)
             };
-            (near * smooth((part - 0.05) / 0.25)).max(clear * alpha[i] * alpha[i])
+            (near * smooth((part - 0.05) / 0.95)).max(clear * alpha[i] * alpha[i])
         })
         .collect();
     let rgb = [0, 1, 2].map(|c| {
