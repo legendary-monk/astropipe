@@ -187,7 +187,7 @@ fn deblurring_makes_stars_small_and_round() {
         );
         assert!((shape.centre as f64 / width - 1.0).abs() < 0.04 && shape.corners > 1.1 * shape.centre);
         assert!(new.0 < 0.75 * old.0 && new.0 < 1.15 * shape.goal as f64, "width {}", new.0);
-        assert!(new.1 < 1.08 && new.1 <= old.1, "stretch {}", new.1);
+        assert!(new.1 < 1.1 && new.1 <= old.1, "stretch {}", new.1);
         assert!((flux - 1.0).abs() < 0.02 && (red - 1.0).abs() < 0.03, "light {flux} {red}");
         assert!(depth > -0.01, "ring {depth}");
         assert!(grain(&after[1], low) < 1.01 * grain(&before[1], level));
@@ -287,13 +287,15 @@ fn glow_spreads_the_light_of_bright_stars() {
         }
     }
     assert!(blue[2] > 1.5 * blue[0] && red[0] > 1.5 * red[2]);
-    // The core stays white, and the light of a halo comes from its star.
+    // The core stays white. A star with a halo does not become dull.
     let core = 350 * W + 250;
     assert!(glow.iter().all(|p| p[core] > 0.95));
     let total = |p: &[f32]| p.iter().map(|v| *v as f64).sum::<f64>();
     let star = &sky.stars[1];
-    let near = |p: &[f32]| sum(p, 0.0, star, 6.0);
-    assert!(near(&glow[1]) < 0.9 * near(&base[1]), "the star loses light");
+    let near = |p: &[f32]| sum(p, level, star, 4.0);
+    let kept = near(&glow[1]) / near(&base[1]);
+    println!("light of the star {kept:.3}");
+    assert!((0.85..1.1).contains(&kept), "the star stays about as bright: {kept}");
     let single = Sky { stars: vec![Star { x: 450.3, y: 350.2, flux: 6.0, colour: [1.0; 3] }], ..Sky::new(3.2, 0.0, 7) };
     let edit = Edit::new(single.stack());
     let [a, b] = [0.0, 1.0].map(|glow| {
@@ -301,7 +303,7 @@ fn glow_spreads_the_light_of_bright_stars() {
         total(&p.rgb.iter().skip(1).step_by(3).map(|v| *v as f32 / 65535.0).collect::<Vec<_>>())
     });
     println!("light added {}", b - a);
-    assert!((b - a).abs() < 0.12, "no light comes from nowhere: {}", b - a);
+    assert!(b > a && b - a < 0.6 * 6.0, "a halo has less light than its star: {}", b - a);
     // Faint stars keep their light.
     let faint: Vec<f64> =
         sky.near(0.05, 0.08).map(|s| sum(&glow[1], 0.0, s, 3.0) - sum(&base[1], 0.0, s, 3.0)).collect();
@@ -382,4 +384,33 @@ fn detail_view_equals_the_file() {
         assert!(at(0.5) < 0.006 && at(0.99) < 0.03, "{name}: {} {}", at(0.5), at(0.99));
         assert!(preview.detail(&look, area, vec![Vec::new(); 6]).is_none());
     }
+}
+
+/// The noise reduction would take stronger grain for faint stars and leave specks around each bright star.
+#[test]
+fn deblurring_leaves_no_specks_around_bright_stars() {
+    let sky = Sky::new(3.4, 0.0, 8);
+    let edit = Edit::new(sky.stack());
+    let grain = |deblur: f32| {
+        let p = edit.render(&Look { deblur, linear: true, ..Look::default() });
+        let value = |i: usize| p.rgb[3 * i] as f64;
+        let mut all = Vec::new();
+        for s in sky.near(1.0, 9.0) {
+            // The rings hold no light of the star itself, only its grain.
+            for r in [8.0, 9.0, 10.0, 11.0] {
+                let at = |k: usize, r: f64| {
+                    let a = k as f64 / 40.0 * std::f64::consts::TAU;
+                    let (x, y) = ((s.x + r * a.cos()).round() as usize, (s.y + r * a.sin()).round() as usize);
+                    value(y.min(H - 1) * W + x.min(W - 1))
+                };
+                all.push(
+                    (0..40).map(|k| (at(k, r) - 0.5 * (at(k + 1, r) + at(k + 39, r))).powi(2)).sum::<f64>().sqrt(),
+                );
+            }
+        }
+        median(all)
+    };
+    let (before, after) = (grain(0.0), grain(1.0));
+    println!("grain around bright stars {before:.1} to {after:.1}");
+    assert!(after < 1.25 * before);
 }

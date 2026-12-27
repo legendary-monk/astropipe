@@ -485,6 +485,8 @@ impl Kernels {
 const TILE: usize = 64;
 /// Most steps for one tile.
 const STEPS: usize = 9;
+/// Light in units of the noise that gives half of the fine structure.
+const FINE: f32 = 6.0;
 /// A step is a little longer than that of the plain method. This saves time.
 const LONG: f32 = 1.9;
 /// Changes below this many times the noise do not count.
@@ -716,6 +718,12 @@ impl<B: Fn(usize) -> bool + Sync> Work<'_, B> {
         }
         // Places that can change, and places where the model of the picture is necessary for that.
         let mut active = highest(&clear, side, side, r + 1);
+        // Fine structure needs light well above the noise. The wings of a bright star do not have it.
+        let mut trust = vec![0f32; side * side];
+        for (light, noise) in t.light.iter().zip(&t.noise) {
+            trust.iter_mut().zip(light).zip(noise).for_each(|((v, l), s)| *v += (l / s - BELOW).max(0.0).powi(2) / 3.0);
+        }
+        trust.iter_mut().for_each(|v| *v /= *v + FINE * FINE);
         let edges = self.edges();
         let changing = lanes(&active, side, edges.1);
         active.fill(0.0);
@@ -744,14 +752,17 @@ impl<B: Fn(usize) -> bool + Sync> Work<'_, B> {
                 }
             }
             sure.iter_mut().for_each(|v| *v = LONG * (1.0 - DOUBT * DOUBT / v.max(1e-9)).max(0.0));
-            // The rim of a star has to lose the light that its centre gains, also where it is faint.
-            let sure = highest(&sure, side, side, r);
+            // The rim of a star has to lose the light that its centre gains, also where it is faint. That
+            // loss is smooth, so the faint part gets a soft step, which does not make its grain stronger.
+            let rim = highest(&sure, side, side, r);
+            sure.iter_mut().zip(&trust).for_each(|(s, t)| *s *= t);
             let mut most = 0f32;
             for c in 0..3 {
+                let soft = soften(&step[c], side);
                 for &at in &changing {
-                    let [sure, step, floor] = [&sure, &step[c], &floor[c]].map(|p| lane(p, at));
+                    let [sure, rim, step, soft, floor] = [&sure, &rim, &step[c], &soft, &floor[c]].map(|p| lane(p, at));
                     for (i, v) in now[c][at..][..LANE].iter_mut().enumerate() {
-                        let k = (sure[i] * step[i]).max(-0.6);
+                        let k = (sure[i] * step[i] + (rim[i] - sure[i]) * soft[i]).max(-0.6);
                         most = most.max(k.abs());
                         *v = (*v * (1.0 + k)).max(floor[i]);
                     }
@@ -780,6 +791,19 @@ impl<B: Fn(usize) -> bool + Sync> Work<'_, B> {
         }
         Some((tx * TILE, ty * TILE, tw, out))
     }
+}
+
+/// A blur over about five pixels in each direction.
+fn soften(plane: &[f32], side: usize) -> Vec<f32> {
+    let pass = |from: &[f32], step: usize| {
+        let mut to = vec![0f32; side * side];
+        for i in 4 * step..side * side - 4 * step {
+            let pair = |k: usize| from[i - k * step] + from[i + k * step];
+            to[i] = 0.25 * from[i] + 0.21 * pair(1) + 0.11 * pair(2) + 0.04 * pair(3) + 0.015 * pair(4);
+        }
+        to
+    };
+    pass(&pass(plane, 1), side)
 }
 
 /// The darkest place around each pixel, without fine grain, or the pixel itself if it is darker. Nothing

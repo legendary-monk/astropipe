@@ -1,8 +1,8 @@
 //! A soft halo around the bright stars, like that of a diffusion filter in front of the lens.
 //!
-//! This is decoration. The filter scatters a part of the light of each star over its surroundings, so the
-//! halo has the colour of the star and its light is missing in the star. Most stars are too faint for a
-//! visible halo. The halos of the brightest ones let constellations stand out in wide pictures.
+//! This is decoration. A filter scatters a part of the light of each star over its surroundings, so the halo
+//! has the colour of the star and grows with its light. The star itself loses only a part of that light,
+//! because it would look dull otherwise. Most stars are too faint for a visible halo. The halos of the brightest ones let constellations stand out in wide pictures.
 //!
 //! The list of the stars comes from the full picture. So a preview shows the same halos as the file.
 
@@ -22,8 +22,10 @@ const TYPICAL: usize = 80;
 const SIZE: f32 = 0.004;
 /// The halo ends at this many times its size.
 const REACH: f32 = 14.0;
-/// Largest part of the light that a star can lose.
+/// Largest light of a halo as a part of the light of its star.
 const LOSS: f32 = 0.6;
+/// Part of the light of its halo that a star loses. With all of it, the stars would look dull.
+const CORE: f32 = 0.35;
 
 /// Position and light of a star, in pixels of the full picture.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -158,9 +160,10 @@ impl Lamps {
                     (0..3).for_each(|c| grid[y * cols + x][c] += k * colour[c]);
                 }
             }
-            // The star lights up its halo with its own light.
             if !a.burnt {
-                dim(rgb, w, h, scale, from, a, peak * light / own);
+                // With a halo that is too weak to be seen it would only become darker, so it then keeps its light.
+                let seen = (peak / (amount * unit)).min(1.0);
+                dim(rgb, w, h, scale, from, a, CORE * seen * peak * light / own);
             }
         }
         for (c, plane) in rgb.iter_mut().enumerate() {
