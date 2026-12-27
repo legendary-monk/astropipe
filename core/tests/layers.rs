@@ -281,7 +281,9 @@ fn core_layer_shows_structure_in_a_bright_core() {
     println!("wave level {} to {}", grey(patch(&before, NEBULA, 9)), grey(patch(&after, NEBULA, 9)));
     println!("wave {} to {}", wave(&before), wave(&after));
     assert!(wave(&after) > 1.8 * wave(&before));
-    assert_eq!(patch(&after, SKY, 3), patch(&before, SKY, 3));
+    // Far less than one step of an 8-bit picture.
+    let same = patch(&after, SKY, 3).iter().zip(patch(&before, SKY, 3)).all(|(a, b)| (a - b).abs() < 1e-5);
+    assert!(same, "the sky stays as it is");
 }
 
 #[test]

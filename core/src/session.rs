@@ -536,15 +536,20 @@ impl Piece {
         self.sky.as_ref().map(Strip::cover).unwrap_or_default()
     }
 
-    /// Small picture of this piece while the stack grows. `visits` is the number of photos in the
-    /// current visit, and `share` the part of the second visit that is done, zero in the first.
+    /// Small picture of this piece while the stack grows. A block has `step` pixels of the sensor along each
+    /// side. `visits` is the number of photos in the current visit, and `share` the part of the second visit
+    /// that is done, zero in the first.
     pub fn glance(&self, job: &Job, step: usize, visits: usize, share: f32) -> Glance {
-        let sky = self.sky.as_ref().map(|s| s.glance(step, share));
+        // In half size, a block of the ground must hold whole pixels of the result.
+        let step = if job.plan.out.zoom < 1.0 { step.next_multiple_of(2) } else { step };
+        let sky = self.sky.as_ref().map(|s| s.glance(job.plan.out.scaled(step), share));
         let ground = self.ground.as_ref().zip(job.level.as_ref());
         let ground = ground.map(|(g, level)| g.glance(&job.plan, step, visits, share, level));
         match (sky, ground) {
             (Some(mut sky), Some(ground)) => {
-                let empty = sky.blocks.iter_mut().zip(ground.blocks).filter(|(b, _)| b.count.contains(&0.0));
+                // An odd line at the edge of the sensor has no pixel in the half size.
+                let lines = sky.blocks.chunks_mut(sky.width).zip(ground.blocks.chunks(ground.width));
+                let empty = lines.flat_map(|(s, g)| s.iter_mut().zip(g)).filter(|(b, _)| b.count.contains(&0.0));
                 empty.for_each(|(b, g)| (b.sum, b.count) = (g.sum, g.count));
                 sky
             }

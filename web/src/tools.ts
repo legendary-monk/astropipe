@@ -41,7 +41,7 @@ export const GROUPS: { label: string; tools: Tool[] }[] = [
     { key: "corners", label: "Dark corner repair", help: "Replaces flat frames. Starts at 0 when a large nebula fills the centre." },
     { key: "sky", label: "Sky darkness", help: "Deepens the background. Too much hides faint nebulae.", middle: true },
     { key: "noise", label: "Noise reduction", help: "Cleans the sky and leaves the stars sharp." },
-    { key: "deblur", label: "Deblur", help: "Removes blur with the star shape measured in this picture. Invents nothing." },
+    { key: "deblur", label: "Deblur", help: "Makes stars smaller and rounder, from their measured shape. Nothing is invented." },
   ] },
   { label: "Light", tools: [
     { key: "stretch", label: "Faint detail", help: "Lifts dim nebulae out of the dark." },
@@ -56,7 +56,7 @@ export const GROUPS: { label: string; tools: Tool[] }[] = [
   { label: "Stars", tools: [
     { key: "stars", label: "Star size", help: "Smaller stars let a nebula stand out." },
     { key: "starlight", label: "Star brightness", help: "Zero removes the stars." },
-    { key: "glow", label: "Star glow", help: "Soft light around bright stars, as a fog filter gives." },
+    { key: "glow", label: "Star glow", help: "Decoration: a soft halo around the brightest stars, like a diffusion filter. It is not in the data." },
   ] },
   { label: "Landscape", tools: [
     { key: "land", label: "Landscape brightness", help: "Zero is a dark outline. The sky does not change." },

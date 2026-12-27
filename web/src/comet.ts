@@ -1,44 +1,14 @@
 // The user shows the app where the comet is, in two photos far apart in time.
 import { button, element, row, toggle } from "./dom";
-import { develop } from "./live";
 import { clock } from "./plot";
-import { Remote } from "./rpc";
-import type { Mark, Photo, Settings } from "./store";
+import { Previewer } from "./motion";
+import type { Preview } from "./motion";
+import type { Mark, Measured, Photo, Settings } from "./store";
 
 type Follow = NonNullable<Settings["follow"]>;
-/** One photo for the screen. `toPhoto` turns pixels of the image into pixels of the photo. */
-export type Preview = { image: HTMLCanvasElement | ImageBitmap; toPhoto(x: number, y: number): [number, number] };
-export type PhotoPreview = (file: File, index: number) => Promise<Preview>;
-
-/** Longest side of the photos that the worker reads. Four pixels of a large photo make one on the screen. */
-const SIDE = 2400;
+/** Longest side of the photos on this screen. */
+const SIDE = 2000;
 const ZOOM = 6, LOUPE = 148;
-
-/** Reads a photo with a worker of its own, so its memory is free again after closing. */
-export const photoPreview: PhotoPreview = async (file) => {
-  const worker = new Remote();
-  try {
-    const bytes = await worker.call("show", file, SIDE);
-    const [wide, high, block] = new Float32Array(bytes, 0, 3) as unknown as [number, number, number], raw = new Float32Array(bytes, 12);
-    const bin = wide < 1600 ? 1 : 2, [width, height, step] = [Math.floor(wide / bin), Math.floor(high / bin), bin * block], rgb = new Float32Array(width * height * 3);
-    for (let y = 0, i = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const at = 3 * bin * (y * wide + x), right = 3 * (bin - 1), below = right * wide;
-        for (let c = at; c < at + 3; c++) rgb[i++] = (raw[c]! + raw[c + right]! + raw[c + below]! + raw[c + below + right]!) / 4;
-      }
-    }
-    // The middle value is the sky. Half of the pixels are closer to it than 0.67 times the noise.
-    const some = (c: number) => Float32Array.from({ length: 4000 }, (_, i) => rgb[Math.floor((i * width * height) / 4000) * 3 + c]!).sort();
-    const sky = [0, 1, 2].map((c) => some(c)[2000]!), noise = (some(1)[3000]! - some(1)[1000]!) / 1.35;
-    for (let i = 0; i < rgb.length; i++) rgb[i]! -= sky[i % 3]!;
-    const image = element("canvas");
-    // Equal light in all colours of the sky is enough to find a comet.
-    develop(image, { width, height, rgb, noise, colour: { wb: [sky[1]! / sky[0]!, 1, sky[1]! / sky[2]!], to_srgb: null } });
-    return { image, toPhoto: (x, y) => [x * step, y * step] };
-  } finally {
-    worker.close();
-  }
-};
 
 /** One of the two photos, with its mark and a loupe. */
 class Side {
@@ -51,7 +21,7 @@ class Side {
   /** Position of the comet in pixels of the image. */
   private at: [number, number] | undefined;
 
-  constructor(private index: number, private photos: Photo[], private files: Map<number, File>, private read: PhotoPreview, name: string, private limits: () => [number, number], private changed: () => void) {
+  constructor(private index: number, private photos: Photo[], private files: Map<number, File>, private read: Previewer["photo"], name: string, private limits: () => [number, number], private changed: () => void) {
     this.canvas.setAttribute("role", "application");
     this.canvas.ariaLabel = `${name}. Tap the comet, or move the mark with the arrow keys`;
     const step = (by: number) => () => void this.load(this.index + by, by);
@@ -96,7 +66,7 @@ class Side {
     this.loupe.hidden = true;
     this.changed();
     try {
-      const preview = await this.read(this.files.get(index)!, index);
+      const preview = await this.read(this.files.get(index)!);
       if (this.index !== index) return;
       this.preview = preview;
       const { width, height } = preview.image;
@@ -157,10 +127,11 @@ class Side {
 }
 
 /** Opens the screen. Returns the marks, null to stack without a comet, or nothing after a cancel. */
-export function markComet(photos: Photo[], files: Map<number, File>, now: Follow | null, read: PhotoPreview = photoPreview): Promise<Follow | null | undefined> {
+export function markComet(photos: Photo[], files: Map<number, File>, now: Follow | null, measured: Measured): Promise<Follow | null | undefined> {
   return new Promise((done) => {
     let result: Follow | null | undefined;
     let stars = now?.stars ?? true;
+    const reader = new Previewer(measured, SIDE), read = reader.photo;
     const box = element("dialog", { className: "comet", ariaLabel: "Mark the comet" });
     const use = button({ text: "Follow the comet", className: "b go" }, () => {
       result = { marks: [first.mark!, second.mark!], stars };
@@ -181,6 +152,7 @@ export function markComet(photos: Photo[], files: Map<number, File>, now: Follow
       })] : []), use),
     );
     box.onclose = () => {
+      reader.close();
       box.remove();
       done(result);
     };

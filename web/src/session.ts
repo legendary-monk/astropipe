@@ -1,8 +1,10 @@
 // Runs one session: measure all photos, align, stack in two passes, finish.
 import { Remote, WorkerError } from "./rpc";
+import { count } from "./calibration";
 import { VERSION, readFile, removeFiles, saveState, tidy, writeFile } from "./store";
 import { advice, guide, lonelyStar } from "./insight";
 import type { Guide } from "./insight";
+import type { Calibrator } from "./calibration";
 import type { FileId, Measured, Mode, Photo, Rejected, Session, Settings, State } from "./store";
 
 export type Step = "calibrate" | "measure" | "align" | "stack" | "clean" | "finish";
@@ -26,7 +28,6 @@ export type Watch = {
   grown(small: Small, noise: number, done: number, second: boolean): void;
 };
 
-export type Calibrator = { kind: "dark" | "bias" | "flat"; file: File };
 export type Analysis = {
   width: number;
   height: number;
@@ -42,7 +43,11 @@ export type Analysis = {
 };
 type Job = {
   mode: Mode;
-  plan: { width: number; height: number; reference: number; drift: number; source: Colour; frames: ({ Ok: { weight: number; noise: number[] } } | { Err: string })[] };
+  /** Memory of the unfinished stack. */
+  bytes: number;
+  /** The way of a comet. The order of the photos replaces their times when the files have none. */
+  track: { clock: "taken" | "order" } | null;
+  plan: { width: number; height: number; /** Size of the result. */ out: { width: number; height: number; zoom: number }; reference: number; /** Why the base photo of the user is not the base. */ base_fault: string | null; drift: number; source: Colour; frames: ({ Ok: { weight: number; noise: number[] } } | { Err: string })[] };
 };
 
 export const BY_YOU = "Left out by you";
@@ -56,9 +61,6 @@ const REASONS: Record<string, string> = {
   blurred: "Blurred",
   left_out: BY_YOU,
 };
-/** Memory of the unfinished stack in bytes per pixel. */
-const CELLS: Record<Mode, number> = { auto: 48, sky: 36, landscape: 48, trails: 18 };
-
 /** The image is cut into pieces, so the number of workers can change when a session resumes. */
 const PIECES = 6;
 /** Longest side of the picture that grows on the screen. */
@@ -115,16 +117,21 @@ export class Runner {
     }
   }
 
-  /** Stacks measured photos again with other settings. */
-  async again(measured: Measured, files: Map<number, File>, settings: Settings, from: string) {
+  /** Stacks measured photos again with other settings. Other calibration photos change every photo, so
+   *  the app measures all of them again. */
+  async again(measured: Measured, files: Map<number, File>, settings: Settings, from: string, calibrators?: Calibrator[]) {
     try {
       this.hire(false);
       this.watch.begin(measured.files.length);
-      this.units = { done: 0, total: 2 * measured.files.length, start: performance.now() };
-      await this.crew[0]!.call("loadStats", measured.dir);
-      if (measured.calibrated) await this.calibrate(measured.dir);
+      if (calibrators) measured = await this.measure(measured.files.map((_, i) => files.get(i)!), calibrators);
+      else {
+        this.units = { done: 0, total: 2 * measured.files.length, start: performance.now() };
+        await this.crew[0]!.call("loadStats", measured.dir);
+        if (measured.calibrated) await this.calibrate(measured.dir);
+      }
       await this.run(await this.plan(measured, settings, from), files);
     } finally {
+      delete this.state.measuring;
       this.crew.forEach((w) => w.close());
     }
   }
@@ -216,7 +223,7 @@ export class Runner {
     await writeFile(dir, "analyses.json", `[${analyses.join()}]`);
     await chief!.call("saveStats", dir);
     const mismatch = (await Promise.all(this.crew.map((w) => w.call("mismatch")))).find((v) => v);
-    return { dir, mismatch, files: files.map(({ name, size }) => ({ name, size })), rejected, calibrated: calibrators.length > 0 };
+    return { dir, mismatch, files: files.map(({ name, size }) => ({ name, size })), rejected, calibrated: count(calibrators) };
   }
 
   /** Aligns the photos and decides how to stack them. The first worker must hold the sums. */
@@ -228,7 +235,7 @@ export class Runner {
     const list = await (await readFile(measured.dir, "analyses.json")).text();
     const analyses = JSON.parse(list) as (Analysis | null)[];
     const text = await chief.call("plan", list, JSON.stringify(settings));
-    const { plan, mode } = JSON.parse(text) as Job;
+    const { plan, mode, track } = JSON.parse(text) as Job;
     const used: Session["files"] = [];
     let exposure = 0;
     const photos: Photo[] = plan.frames.map((f, index) => {
@@ -256,9 +263,13 @@ export class Runner {
     await writeFile(dir, "plan.json", text);
     await writeFile(dir, "defects.bin", defects);
     const summary: Session["summary"] = { selected: measured.files.length, used: used.length, exposure, rejected, seconds: 0, mode };
-    if (measured.mismatch) summary.note = `Calibration not used: ${measured.mismatch}`;
-    else if (settings.mode === "sky" && settings.strokes.some((p) => !p.sky)) summary.note = "The result is Sky, so the painted landscape was not used.";
-    else if (settings.mode === "landscape" && mode === "sky") summary.note = "No landscape found. The sky was stacked alone.";
+    const notes: string[] = [];
+    if (measured.mismatch) notes.push(`Darks and flats not used: ${measured.mismatch}`);
+    if (settings.mode === "sky" && settings.strokes.some((p) => !p.sky)) notes.push("The result is Sky, so the painted landscape was not used.");
+    else if (settings.mode === "landscape" && mode === "sky") notes.push("No landscape found. The sky was stacked alone.");
+    if (plan.base_fault) notes.push(`${measured.files[settings.base!]!.name} cannot be the base photo: ${(REASONS[plan.base_fault] ?? plan.base_fault).toLowerCase()}. The app chose another one.`);
+    if (track?.clock === "order") notes.push("The files have no usable times. The app assumes the same time between all photos to follow the comet.");
+    if (notes.length) summary.note = notes.join(" ");
     const session: Session = {
       version: VERSION, dir, files: used, reference: plan.reference, prune: false, done: 0, slot: null, running: true, summary, settings, measured, photos, from,
     };
@@ -302,10 +313,12 @@ export class Runner {
     session.summary.seconds += this.lap();
     // The joined picture has the area of the first stack.
     const { x, y } = JSON.parse(second && follow?.stars ? second.area : area) as { x: number; y: number };
-    this.state.result = { ...done, dir: session.dir, area: { x, y }, summary: session.summary, settings: session.settings, measured: session.measured, photos: session.photos, reference: session.reference, from: session.from };
+    const { zoom } = (JSON.parse(text) as Job).plan.out;
+    this.state.result = { ...done, dir: session.dir, area: { x, y }, zoom, summary: session.summary, settings: session.settings, measured: session.measured, photos: session.photos, reference: session.reference, from: session.from };
     delete this.state.session;
     await saveState(this.state);
-    await removeFiles(session.dir, (name) => /^(cells|part|defects|plan|cuts|stars)/.test(name));
+    // The star map needs the camera of the first plan.
+    await removeFiles(session.dir, (name) => /^(cells|part|defects|plan2|cuts|stars)/.test(name));
     await tidy(this.state);
   }
 
@@ -330,7 +343,7 @@ export class Runner {
   /** Both passes over all photos. Leaves one worker with free memory, and the pieces in files. */
   private async stack(session: Session, files: Map<number, File>) {
     const text = await (await readFile(session.dir, session.second ? "plan2.json" : "plan.json")).text();
-    const { plan, mode } = JSON.parse(text) as Job;
+    const { plan, mode, bytes } = JSON.parse(text) as Job;
     const defects = new Uint8Array(await (await readFile(session.dir, "defects.bin")).arrayBuffer());
     const share = this.crew.map((_, k) => Array.from({ length: PIECES }, (_, p) => p).filter((p) => p % this.crew.length === k));
     await Promise.all(this.crew.map((w, k) => w.call("begin", text, defects, share[k]!, PIECES)));
@@ -352,9 +365,8 @@ export class Runner {
     const typical = plan.frames.flatMap((f) => ("Ok" in f ? [f.Ok.noise[1]!] : [])).sort((a, b) => a - b);
     const look = (prune: boolean, done: number) => void this.look(share, step, plan.source, typical[typical.length >> 1] ?? 0, done, session.files.length, prune);
 
-    const cells = plan.width * plan.height * CELLS[mode];
     const { quota = 0, usage = 0 } = await navigator.storage.estimate();
-    const checkpoints = quota - usage > 3.5 * cells;
+    const checkpoints = quota - usage > 3.5 * bytes;
     this.facts.checkpoints = checkpoints;
 
     const n = session.files.length;

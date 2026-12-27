@@ -1,6 +1,7 @@
 // Saved state in the private storage of the browser. One unfinished session and one result.
 import type { Finished } from "./worker";
 
+import type { Count } from "./calibration";
 import type { Guide } from "./insight";
 
 export type FileId = { name: string; size: number };
@@ -30,7 +31,7 @@ export type Settings = {
 export const DEFAULTS: Settings = { mode: "auto", rejection: "standard", soft: false, equal: false, comet: false, base: null, limits: null, size: "full", follow: null, left_out: [], strokes: [] };
 
 /** The first step of a session. It stays valid when only the settings change. */
-export type Measured = { dir: string; files: FileId[]; rejected: Rejected[]; calibrated: boolean; /** Why the calibration photos were not used. */ mismatch?: string };
+export type Measured = { dir: string; files: FileId[]; rejected: Rejected[]; /** Number of calibration photos of each kind, or nothing without any. Older versions only know if there were some. */ calibrated: Count | boolean; /** Why the calibration photos were not used. */ mismatch?: string };
 /** Measured values of one photo. The optional ones are missing in stacks of older versions. */
 export type Photo = {
   name: string;
@@ -65,7 +66,7 @@ export type Summary = {
 };
 
 /** Changes when the saved work of an older version cannot continue. */
-export const VERSION = 3;
+export const VERSION = 4;
 
 export type Session = {
   version: number;
@@ -93,7 +94,7 @@ export type Session = {
   from?: string;
 };
 
-export type Result = Finished & { dir: string; area: { x: number; y: number }; summary: Summary; /** Name of the opened file. Absent for a stack made here. */ imported?: string; settings?: Settings; measured?: Measured; photos?: Photo[]; /** The photo that sets the geometry. */ reference?: number; from?: string };
+export type Result = Finished & { dir: string; area: { x: number; y: number }; /** Pixels of the result for one pixel of a photo. */ zoom?: number; summary: Summary; /** Name of the opened file. Absent for a stack made here. */ imported?: string; settings?: Settings; measured?: Measured; photos?: Photo[]; /** The photo that sets the geometry. */ reference?: number; from?: string };
 export type State = { session?: Session; result?: Result; /** Folder of a measurement that is not complete. */ measuring?: string };
 
 const root = () => navigator.storage.getDirectory();

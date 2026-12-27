@@ -59,7 +59,16 @@ async function read(file: Blob): Promise<Raw> {
 
 async function open(dir: string, name: string, create = false): Promise<FileSystemSyncAccessHandle> {
   const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir, { create });
-  return (await folder.getFileHandle(name, { create })).createSyncAccessHandle();
+  const file = await folder.getFileHandle(name, { create });
+  // The view at 100 % and a saved file can read the same picture. One of them waits a moment.
+  for (let tries = 40; ; tries--) {
+    try {
+      return await file.createSyncAccessHandle();
+    } catch (e) {
+      if (!tries || (e as Error).name !== "NoModificationAllowedError") throw e;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
 }
 
 /** Writes parts one after another. Each part is requested only when it is needed. */
@@ -138,6 +147,9 @@ async function text(dir: string, name: string): Promise<string | undefined> {
   }
 }
 
+/** Star width now and with the full deblur in pixels, or the reason why the picture cannot be deblurred. */
+export type StarShape = { centre: number; goal: number; stars: number } | string;
+
 export type Finished = { master: string; preview: string; width: number; height: number };
 
 function count(prune: boolean) {
@@ -172,12 +184,6 @@ const api = {
     const raw = await read(file);
     const small = side ? raw.glance(side).buffer as ArrayBuffer : undefined;
     return { analysis: engine.measure(raw, i, count), small };
-  },
-  /** One photo for the screen, see `Raw.glance`. */
-  async show(file: Blob, side: number): Promise<ArrayBuffer> {
-    const raw = await read(file), small = raw.glance(side).buffer as ArrayBuffer;
-    raw.free();
-    return small;
   },
   /** Sums of this worker. Each photo size has its own ones. */
   takeStats() {
@@ -320,13 +326,13 @@ const api = {
     return engine.aligned(i, await read(file), choice).buffer as ArrayBuffer;
   },
 
-  /** Opens one picture and saves it like a finished stack. */
-  async importPicture(dir: string, file: Blob, side: number): Promise<Finished & { frames: number }> {
+  /** Opens one picture and saves it like a finished stack. `values` says what its numbers mean. */
+  async importPicture(dir: string, file: Blob, side: number, values?: "light" | "display"): Promise<Finished & { frames: number }> {
     const hints = sky_hints(new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer()));
     await save(dir, "hints.json", 1, () => new TextEncoder().encode(hints));
     const inbox = new Inbox(file.size);
     view(inbox.span()).set(new Uint8Array(await file.arrayBuffer()));
-    const { out, header, small } = await keep(dir, Master.open(inbox), side);
+    const { out, header, small } = await keep(dir, Master.open(inbox, values), side);
     const before = small.original() as Uint8Array<ArrayBuffer>;
     await save(dir, "before.jpg", 1, () => before);
     return { ...out, frames: (JSON.parse(header) as { frames: number }).frames };
@@ -338,7 +344,8 @@ const api = {
     await restore(dir, "preview.bin", room.count(), (i) => view(room.plane(i)));
     const facts = {
       width: room.width(), height: room.height(), corners: room.has_flat(), lens: room.trusts_flat(),
-      land: room.has_land(), trails: room.has_trails(),
+      land: room.has_land(), trails: room.has_trails(), lamps: room.has_lamps(),
+      shape: JSON.parse(room.star_shape()) as StarShape,
     };
     easel = room.preview();
     return facts;
@@ -346,6 +353,26 @@ const api = {
   render: (look: string, layer?: number): ArrayBuffer => easel!.render(look, layer).buffer as ArrayBuffer,
   stages: (look: string): ArrayBuffer => easel!.stages(look).buffer as ArrayBuffer,
   mask: (look: string, layer: number): ArrayBuffer => easel!.mask(look, layer).buffer as ArrayBuffer,
+  /** A part of the picture as in the saved file, one pixel for each pixel. `area` is left, top, width and
+   *  height in the uncut picture, `size` the size of the picture. */
+  async detail(dir: string, look: string, area: number[], size: [number, number]): Promise<ArrayBuffer> {
+    const [x, y, width, height] = easel!.detail_area(...(area as [number, number, number, number])) as unknown as [number, number, number, number];
+    const file = await open(dir, "master.bin");
+    let planes: Float32Array;
+    try {
+      const plane = size[0] * size[1] * 4, count = Math.round(file.getSize() / plane), row = width * 4;
+      planes = new Float32Array(width * height * count);
+      const bytes = new Uint8Array(planes.buffer);
+      for (let p = 0, to = 0; p < count; p++) {
+        for (let line = y; line < y + height; line++, to += row) {
+          file.read(bytes.subarray(to, to + row), { at: p * plane + (line * size[0] + x) * 4 });
+        }
+      }
+    } finally {
+      file.close();
+    }
+    return easel!.detail(look, new Uint32Array(area), planes).buffer as ArrayBuffer;
+  },
   sample: (look: string, layer: number, x: number, y: number): number[] => [...easel!.sample(look, layer, x, y)],
   /** Full-size file. Needs a fresh worker, because the memory of a worker never shrinks. */
   async develop(dir: string, header: string, kind: "jpeg" | "tiff" | "fits" | "tiff32", look: string): Promise<ArrayBuffer> {

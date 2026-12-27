@@ -3,8 +3,10 @@ import { PREVIEW, Runner, matchFiles, settings } from "./session";
 import type { Progress, Step } from "./session";
 import { loadState, readFile, saveState, tidy } from "./store";
 import type { Result, Settings, State } from "./store";
+import { Slots } from "./calibration";
+import type { Calibrator } from "./calibration";
 import { Options } from "./stacking";
-import { $, element, tooltips } from "./dom";
+import { $, button, element, tooltips } from "./dom";
 import { Model } from "./model";
 import { Studio } from "./studio";
 import { AUTO } from "./tools";
@@ -47,7 +49,9 @@ function goHome(problem = "") {
   const s = state.session;
   $("unfinished").hidden = !s;
   if (s) {
-    const share = Math.round(((s.done + (s.prune ? s.files.length : 0)) / (2 * s.files.length)) * 100);
+    // A comet needs two stacks.
+    const passes = s.done / s.files.length + (s.prune ? 1 : 0), both = s.settings.follow ? 2 : 1;
+    const share = Math.round(((passes + (s.second ? 2 : 0)) / (2 * both)) * 100);
     $("unfinished-text").textContent = `${plural(s.summary.selected, "photo")}, first ${s.files[0]?.name}. Stacking is ${share}% complete.`;
   }
   $("problem").hidden = !problem;
@@ -98,8 +102,8 @@ function take(all: File[]) {
   if (photos.length === 1) return void openFile(photos[0]!);
   if (photos.length < 3) return goHome("Two photos are too few for a stack. Select at least 3 photos of one night, or one picture to edit it.");
   void work(async (r) => {
-    await r.start(photos, options.value, options.calibrators);
-    remember(photos);
+    await r.start(photos, options.value, slots.files);
+    remember(photos, slots.files);
   });
 }
 
@@ -141,7 +145,30 @@ let opening = false;
 
 function setOpening(on: boolean) {
   opening = on;
-  for (const id of ["files", "again", "discard", "last", "go-on"]) $<HTMLInputElement>(id).disabled = on;
+  for (const id of ["files", "first-dark", "first-flat", "first-bias", "again", "discard", "last", "go-on"]) $<HTMLInputElement>(id).disabled = on;
+}
+
+/** The numbers of some 16-bit files do not tell what they mean, so the user decides. */
+function isLinear(name: string): Promise<boolean> {
+  return new Promise((done) => {
+    const box = element("dialog", { className: "ask", ariaLabel: "Kind of picture" });
+    let linear = false;
+    const answer = (value: boolean) => () => {
+      linear = value;
+      box.close();
+    };
+    box.append(
+      element("h2", { textContent: "Is this picture stretched?" }),
+      element("p", { textContent: `${name} does not say it. A stretched picture already looks bright on any screen. A linear stack looks almost black until you stretch it.` }),
+      element("div", { className: "row" }, button({ text: "Stretched picture", className: "b go" }, answer(false)), button({ text: "Linear stack", className: "b" }, answer(true))),
+    );
+    box.onclose = () => {
+      box.remove();
+      done(linear);
+    };
+    document.body.append(box);
+    box.showModal();
+  });
 }
 
 /** Opens one picture in the editor. */
@@ -155,7 +182,10 @@ async function openFile(file: File) {
   const dir = `picture-${Date.now()}`;
   let problem = "";
   try {
-    const { frames, ...done } = await worker.call("importPicture", dir, file, PREVIEW);
+    let { frames, ...done } = await worker.call("importPicture", dir, file, PREVIEW);
+    if ((JSON.parse(done.master) as { source: { meta: { unsure?: boolean } } }).source.meta.unsure && (await isLinear(file.name))) {
+      ({ frames, ...done } = await worker.call("importPicture", dir, file, PREVIEW, "light"));
+    }
     state.result = {
       ...done, dir, area: { x: 0, y: 0 }, imported: file.name,
       summary: { selected: frames, used: frames, exposure: 0, rejected: [], seconds: 0 },
@@ -174,15 +204,17 @@ async function openFile(file: File) {
   await openResult(state.result!);
 }
 
-const options = new Options($("options"), "first", true, () => ($("stacking-now").textContent = options.summary));
+const slots = new Slots("first", "Darks and flats, if you have them: add them first", "Now choose the photos of the sky. The stack starts at once.");
+$("calibration").append(slots.box);
+const options = new Options($("options"), "first", () => ($("stacking-now").textContent = options.summary));
 $("stacking-now").textContent = options.summary;
 /** Photos of the last stack by their number. They allow a new stack without another selection. */
-let known: { dir: string; files: Map<number, File> } | undefined;
+let known: { dir: string; files: Map<number, File>; calibrators: Calibrator[] } | undefined;
 
-function remember(photos: File[]) {
+function remember(photos: File[], calibrators: Calibrator[] = []) {
   const measured = state.result?.measured;
   const found = measured && matchFiles(measured.files.map((f, index) => ({ ...f, index })), photos);
-  known = found instanceof Map ? { dir: measured!.dir, files: found } : undefined;
+  known = found instanceof Map ? { dir: measured!.dir, files: found, calibrators } : undefined;
 }
 
 const files = $<HTMLInputElement>("files");
@@ -199,17 +231,19 @@ const source = {
     if (selected) remember(selected);
     return dir && known?.dir === dir ? known.files : undefined;
   },
-  stack: (settings: Settings) => stackAgain(settings),
+  calibrators: () => (known && known.dir === state.result?.measured?.dir ? known.calibrators : []),
+  stack: stackAgain,
 };
 
-/** Another stack of the same photos. The edits stay. */
-function stackAgain(settings: Settings) {
+/** Another stack of the same photos. The edits stay. `calibrators` replace the ones of the last stack. */
+function stackAgain(settings: Settings, calibrators?: Calibrator[]) {
   const { dir, measured } = state.result!, files = source.files();
   if (!measured || !files) return;
   studio?.close();
   studio = undefined;
   void work(async (r) => {
-    await r.again(measured, files, settings, dir);
+    await r.again(measured, files, settings, dir, calibrators);
+    known = { dir: state.result!.measured!.dir, files, calibrators: calibrators ?? known?.calibrators ?? [] };
   });
 }
 
@@ -329,9 +363,9 @@ async function openResult(r: Result) {
  *  full frame, so it is cut to the area of the picture. */
 async function firstPicture(r: Result): Promise<HTMLCanvasElement> {
   const photo = await createImageBitmap(await readFile(r.dir, "before.jpg"));
-  const canvas = element("canvas");
-  [canvas.width, canvas.height] = r.imported ? [photo.width, photo.height] : [Math.round(r.width / 2), Math.round(r.height / 2)];
-  canvas.getContext("2d")!.drawImage(photo, -r.area.x / 2, -r.area.y / 2);
+  const canvas = element("canvas"), step = 2 * (r.zoom ?? 1);
+  [canvas.width, canvas.height] = r.imported ? [photo.width, photo.height] : [Math.round(r.width / step), Math.round(r.height / step)];
+  canvas.getContext("2d")!.drawImage(photo, -r.area.x / step, -r.area.y / step);
   photo.close();
   return canvas;
 }

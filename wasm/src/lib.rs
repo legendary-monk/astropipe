@@ -624,6 +624,19 @@ impl Darkroom {
         self.0.has_trails()
     }
 
+    /// The measured shape of the stars, or the reason why the picture cannot be deblurred, as JSON.
+    pub fn star_shape(&self) -> Outcome<String> {
+        match self.0.star_shape() {
+            Ok(shape) => json(&shape),
+            Err(reason) => json(&reason.to_string()),
+        }
+    }
+
+    /// Some stars are bright enough to glow.
+    pub fn has_lamps(&self) -> bool {
+        self.0.has_lamps()
+    }
+
     pub fn has_flat(&self) -> bool {
         self.0.has_flat()
     }
@@ -672,6 +685,27 @@ impl Easel {
     /// Share of a layer at each visible pixel, from 0 to 255.
     pub fn mask(&mut self, look: &str, layer: usize) -> Outcome<Vec<u8>> {
         Ok(self.0.mask(&parse::<Look>(look)?, layer))
+    }
+
+    /// Left, top, width and height of the part of the full picture that [`Self::detail`] needs.
+    pub fn detail_area(&self, x: usize, y: usize, width: usize, height: usize) -> Vec<usize> {
+        let r = self.0.detail_area(Rect { x, y, width, height });
+        vec![r.x, r.y, r.width, r.height]
+    }
+
+    /// A part of the picture as in the saved file. `planes` holds the needed part of each plane, one after
+    /// the other. As 32-bit numbers: width and height, then the pixels as 8-bit RGBA.
+    pub fn detail(&mut self, look: &str, area: &[usize], planes: Vec<f32>) -> Outcome<Vec<u8>> {
+        let [x, y, width, height] = area[..] else { return Err(fail("Unknown part of the picture")) };
+        let area = Rect { x, y, width, height };
+        let need = self.0.detail_area(area);
+        let parts = planes.chunks((need.width * need.height).max(1)).map(<[f32]>::to_vec).collect();
+        drop(planes);
+        let p = self.0.detail(&parse::<Look>(look)?, area, parts).ok_or_else(|| fail("Unknown part of the picture"))?;
+        let mut out = Vec::with_capacity(8 + p.width * p.height * 4);
+        out.extend([p.width as u32, p.height as u32].iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(p.rgba8());
+        Ok(out)
     }
 
     /// Average colour that a layer receives around a position in the uncut picture.

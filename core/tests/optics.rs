@@ -352,7 +352,7 @@ fn detail_view_equals_the_file() {
         out: [0.0, 1.0],
     });
     curve.mask.strokes = vec![painted];
-    let even = Layer::new(Effect::Gradient { fine: 0.0, tint_only: false });
+    let even = Layer::new(Effect::Gradient { fine: 0.0, tint_only: false, keep: false });
     for (name, mut l) in [("sky", sky.stack()), ("landscape", landscape(&sky))] {
         let look =
             Look { deblur: 1.0, glow: 0.7, warmth: 0.6, layers: vec![curve.clone(), even.clone()], ..Look::default() };

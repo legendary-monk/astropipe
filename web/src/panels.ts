@@ -1,17 +1,20 @@
 // The panels beside the picture: layers, actions, base settings, history and histogram.
 import { markComet } from "./comet";
-import { features } from "./features";
+import { Slots } from "./calibration";
+import { saveAligned } from "./motion";
+import type { Choice as Aligned } from "./motion";
 import { BY_YOU } from "./session";
 import { Options } from "./stacking";
 import { PhotoTable } from "./table";
 import type { Choice } from "./table";
 import { histogram, lost, quantile, surface } from "./charts";
-import { askName, button, choice, draggable, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
+import { askName, button, choice as list, draggable, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import { icon } from "./icons";
 import type { Icon } from "./icons";
 import { ACTIONS, AREAS, BLENDS, KINDS, isPass } from "./layers";
 import type { Area, Blend, Effect, Kind, Layer, Mask } from "./layers";
 import { forget, save, saved } from "./presets";
+import type { Settings } from "./store";
 import type { Studio } from "./studio";
 import { describe } from "./tone";
 import { GROUPS, LOOKS, NEED_CURVE } from "./tools";
@@ -164,8 +167,8 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
   }
 
   const opacity = slider("layer-opacity", { label: "Strength" }, (v, done) => set({ opacity: v }, "strength", done));
-  const blend = choice("Blend", "layer-blend", BLENDS, (v) => set({ blend: v as Blend }, "blend"));
-  const area = choice("Acts on", "layer-area", AREAS, (v) => mask({ area: v as Area }, "area"));
+  const blend = list("Blend", "layer-blend", BLENDS, (v) => set({ blend: v as Blend }, "blend"));
+  const area = list("Acts on", "layer-area", AREAS, (v) => mask({ area: v as Area }, "area"));
   const invert = toggle("layer-invert", "Everywhere else instead", (on) => mask({ invert: on }, "invert mask"));
   sync.push(() => {
     const l = own();
@@ -253,15 +256,19 @@ export function basePanel(s: Studio): Panel {
     row("looks", ...([["stars", "Stars", "Size and brightness"], ["nebula", "Nebula", "Contrast and faint detail"], ["core", "Bright cores", "Hold back the light"], ["colour", "Colour", "Strength and warmth"]] as const).map(([kind, name, help]) => card(name, help, () => s.addLayer(kind)))));
   const sync: (() => void)[] = [];
   const fits = (key: string) => s.has[key as keyof typeof s.has] ?? true;
+  // Deblur says what it measured, or why it cannot work.
+  const { starShape: shape } = s;
+  const why = (key: string) => (key !== "deblur" ? undefined : typeof shape === "string" ? shape : `Makes stars smaller and rounder, from ${shape.centre.toFixed(1)} to ${shape.goal.toFixed(1)} pixels at 100. Uses their measured shape and invents nothing. Zoom in to see it.`);
   const groups = GROUPS.filter((g) => g.tools.some((t) => fits(t.key))).map(({ label, tools }) => element("div", { className: "group" }, element("h3", { textContent: label }), ...tools.map((t) => {
-    const own = slider(t.key, { label: t.label, help: t.help, step: 0.02, ...(t.middle ? { from: -0.5, to: 0.5 } : {}) }, (v, done) => {
+    const own = slider(t.key, { label: t.label, help: why(t.key) ?? t.help, step: 0.02, ...(t.middle ? { from: -0.5, to: 0.5 } : {}) }, (v, done) => {
       model.try({ [t.key]: v + (t.middle ? 0.5 : 0) });
       if (done) model.commit(t.label);
       s.update();
     });
+    own.input.disabled = !fits(t.key);
     sync.push(() => {
       own.show(model.look[t.key] - (t.middle ? 0.5 : 0));
-      own.box.hidden = !fits(t.key) || (model.look.linear && NEED_CURVE.includes(t.key));
+      own.box.hidden = (!fits(t.key) && !why(t.key)) || (model.look.linear && NEED_CURVE.includes(t.key));
     });
     return own.box;
   })));
@@ -284,7 +291,7 @@ export function basePanel(s: Studio): Panel {
 
 /** Everything to stack the same photos again in another way. */
 export function stackPanel(s: Studio): Panel {
-  const { settings, photos = [], reference } = s.file;
+  const { settings, photos = [], reference, measured } = s.file;
   const choice: Choice = { out: new Set(settings?.left_out), base: settings?.base ?? null };
   let follow = settings?.follow ?? null;
   /** What waits until the user has selected the photos. */
@@ -303,12 +310,14 @@ export function stackPanel(s: Studio): Panel {
     next = run;
     same.click();
   };
-  const start = () => withFiles(() => {
-    const now = { ...options.value, left_out: [...choice.out].sort((a, b) => a - b), base: choice.base, follow, strokes: s.border.strokes };
+  const chosen = (): Settings => {
+    const now = { ...options.value, left_out: [...choice.out].sort((a, b) => a - b), base: choice.base, strokes: s.border.strokes };
     // Painted ground is a landscape, also when the app did not find one.
     if (now.strokes.some((p) => !p.sky) && now.mode === "auto") now.mode = "landscape";
-    s.source.stack(now);
-  });
+    // Trails show the way of the stars, so nothing can stand still.
+    return { ...now, follow: now.mode === "trails" ? null : follow };
+  };
+  const start = () => withFiles(() => s.source.stack(chosen(), slots.fresh));
 
   const table = new PhotoTable(photos, choice, reference, () => draw(), start);
   const count = element("small"), baseText = element("small"), cometText = element("small");
@@ -323,13 +332,16 @@ export function stackPanel(s: Studio): Panel {
     choice.base = null;
     draw();
   });
-  const comet = wide("comet", "Follow a comet", cometText, () => withFiles((files) => void markComet(photos, files, follow).then((to) => {
+  const comet = wide("comet", "Follow a comet", cometText, () => withFiles((files) => void markComet(photos, files, follow, measured!).then((to) => {
     if (to !== undefined) follow = to;
     draw();
   })));
   comet.id = "comet";
-  const options = new Options(element("div"), "again", false, undefined, [comet]);
+  const options: Options = new Options(element("div"), "again", () => {
+    comet.disabled = options.value.mode === "trails";
+  }, [comet]);
   if (settings) options.value = settings;
+  const slots = new Slots("again", "Darks and flats", "The app measures all photos again with them, so this stack takes longer.", [...s.source.calibrators()], measured?.calibrated);
 
   const lines = button({ icon: "undo", text: "Remove last line" }, () => {
     s.border.strokes.pop();
@@ -337,11 +349,27 @@ export function stackPanel(s: Studio): Panel {
   });
   const go = button({ icon: "stack", text: "Stack again", className: "b go" }, start);
   go.id = "restack";
-  const aligned = button({ icon: "save", text: "Save aligned photos for a time-lapse" }, () => withFiles((files) => {
-    say("Aligning the photos");
-    features.aligned!(files, photos, (done, total) => say(`${done} of ${total} photos saved`)).catch((e: unknown) => say(`Not saved: ${e instanceof Error ? e.message : e}`));
-  }));
-  aligned.hidden = !features.aligned;
+  const kind: Pick<Aligned, "still" | "format"> = { still: "sky", format: "jpeg" };
+  let saving: AbortController | undefined;
+  const save = () => {
+    const files = s.source.files();
+    // The browser opens the folder window only after a tap, so the photos come first.
+    if (!files) return withFiles(() => say("The photos are ready. Tap the button again"));
+    saving = new AbortController();
+    const { signal } = saving;
+    aligned.querySelector(".t")!.textContent = "Stop saving";
+    saveAligned({ measured: measured!, settings: chosen(), files, choice: { ...kind, stretch: 0.5, colour: 0.5 }, signal, progress: (done, total) => signal.aborted || say(`${done} of ${total} photos saved`) })
+      .then((n) => n && say(`${n} aligned photos saved`), (e: unknown) => say(signal.aborted ? "Stopped. The finished photos stay" : `Not saved: ${e instanceof Error ? e.message : e}`))
+      .finally(() => {
+        saving = undefined;
+        aligned.querySelector(".t")!.textContent = "Save aligned photos";
+      });
+  };
+  const aligned = button({ icon: "save", text: "Save aligned photos" }, () => (saving ? saving.abort() : save()));
+  aligned.id = "aligned";
+  const still = segment<Aligned["still"]>("What stands still", [["sky", "Stars stand still"], ["ground", "Ground stands still"]], (v) => still.show((kind.still = v)));
+  still.show(kind.still);
+  const format = list("File type", "aligned-format", [["jpeg", "JPEG"], ["tiff", "TIFF, 16 bit"], ["linear", "TIFF, linear 32 bit"]], (v) => (kind.format = v as Aligned["format"]));
 
   function draw() {
     lines.disabled = !s.border.strokes.length;
@@ -352,11 +380,12 @@ export function stackPanel(s: Studio): Panel {
   }
   return {
     box: element("section", { className: "pn", ariaLabel: "Stacking" }, head(s, "Stack again"),
-      row("bd", open, baseText, reset, options.box,
+      row("bd", open, baseText, reset, options.box, slots.box,
         element("div", { className: "group" }, element("h3", { textContent: "Horizon" }),
           element("p", { className: "dim", textContent: "Is a part of the landscape blurred or missing? Paint a line on it and stack again. One short line is often enough." }),
           row("row", button({ icon: "paintIn", text: "Sky", label: "Paint sky" }, () => s.use("sky")), button({ icon: "paintIn", text: "Landscape", label: "Paint landscape" }, () => s.use("land"))), lines),
-        aligned),
+        element("div", { className: "group", hidden: !measured }, element("h3", { textContent: "Photos for a time-lapse" }),
+          element("p", { className: "dim", textContent: "Saves each photo by itself, all with the same position and brightness." }), still.box, format.box, aligned)),
       row("ft", same, go)),
     draw,
   };

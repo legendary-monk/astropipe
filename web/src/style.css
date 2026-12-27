@@ -36,6 +36,11 @@
   --studio: 356px;
   /* Width to height of the photos. Known after the first one. */
   --shape: 1.5;
+  /* The star map is light on the picture, like the marks of a lens. */
+  --map-line: #fff;
+  --map-text: #f4f4f4;
+  --map-object: #cfcfcf;
+  --map-font: var(--font);
   color-scheme: dark;
 }
 @media (pointer: fine) {
@@ -153,7 +158,9 @@ input[type="range"]:disabled { opacity: .4; cursor: default; }
 .column summary small { margin-left: 5px; color: var(--dim); font-size: 15px; }
 .column details ul { padding: 0 0 0 18px; color: var(--dim); }
 .column details li { padding: 3px 0; }
-#pick + .quiet { margin-bottom: 18px; }
+#pick + .quiet { margin-bottom: 14px; }
+#calibration { margin-bottom: 18px; }
+#calibration h3 { font-size: 16px; font-weight: var(--normal); }
 #unfinished { display: grid; gap: 8px; margin-bottom: 20px; padding-top: 16px; border-top: 1px solid var(--flag); }
 .column details[open] { padding-bottom: 14px; }
 #stacking .quiet { padding-top: 4px; }
@@ -241,6 +248,18 @@ progress::-moz-progress-bar { background: var(--lit); }
 .option .g2 { margin-top: 8px; }
 .option .b { width: 100%; }
 
+/* One place for each kind of calibration photos */
+.slots { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.slot { position: relative; display: flex; flex: 1 1 0; min-width: 88px; }
+.slot .b:not(.sq) { flex: 1; min-width: 0; }
+.slot .full { justify-content: flex-start; background: var(--press); color: var(--lit); }
+.slot .sq { width: calc(var(--h) * .8); min-width: 0; margin-left: calc(var(--h) * -.8); }
+.slots > .b { flex: 1 1 100%; }
+.calibration .quiet { color: var(--dim); font-size: .93em; line-height: 1.35; }
+.ask { max-width: min(460px, 100vw - 24px); padding: 20px; }
+.ask h2 { font-size: 21px; }
+.ask p { margin: 10px 0 18px; line-height: 1.4; }
+
 /* ------------------------------------------------------------------------------ workspace */
 #app {
   display: grid; height: 100vh; height: 100dvh; overflow: hidden; overscroll-behavior: none; background: var(--room);
@@ -306,8 +325,9 @@ svg.i { display: block; flex: none; width: 22px; height: 22px; fill: none; strok
 #stage[data-tool="crop"] { cursor: default; }
 #sheet { position: absolute; transform-origin: center; }
 #sheet canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#sheet :is(#starmap, #pixels) { inset: auto; }
 #sheet.near canvas:not(#starmap) { image-rendering: pixelated; }
-:is(#mask, #starmap) { pointer-events: none; }
+:is(#mask, #starmap, #pixels) { pointer-events: none; }
 #border { touch-action: none; cursor: crosshair; }
 #ring { position: absolute; border: 1.5px solid #fff; border-radius: 50%; outline: 1px solid #000a; pointer-events: none; transform: translate(-50%, -50%); }
 #crop { position: absolute; border: 1px solid #fff; outline: 200vmax solid #000b; cursor: move; touch-action: none; }

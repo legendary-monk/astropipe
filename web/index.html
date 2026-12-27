@@ -36,6 +36,7 @@
         <input id="files" type="file" multiple />
         <label class="b go tall" id="pick" for="files">Choose photos</label>
         <p class="quiet">RAW gives the best result. FITS, TIFF, JPEG and PNG work too. Nothing leaves this device.</p>
+        <div id="calibration"></div>
 
         <section id="unfinished" hidden>
           <h2>Unfinished stack</h2>
@@ -101,6 +102,7 @@
           <div id="stage">
             <div id="sheet">
               <canvas id="view" role="img" aria-label="Your picture"></canvas>
+              <canvas id="pixels" aria-hidden="true" hidden></canvas>
               <canvas id="before" role="img" aria-label="Picture before editing" hidden></canvas>
               <canvas id="mask" aria-hidden="true" hidden></canvas>
               <canvas id="starmap" aria-hidden="true" hidden></canvas>

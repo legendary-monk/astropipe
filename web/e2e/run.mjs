@@ -3,7 +3,7 @@
 // Usage: node e2e/run.mjs PHOTO_FOLDER REFERENCE.fits [SCREENSHOT_FOLDER]
 // REFERENCE.fits is the stack that the command-line tool makes from the same photos.
 // The environment variable LANDSCAPE can name a folder with photos that show a landscape, and DARKS a
-// folder with dark photos for them.
+// folder with dark photos for them. ORION can name the picture that `cargo run --example orion` draws.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -136,10 +136,8 @@ async function landscape(folder, darks) {
     assert.equal(await page.locator("#note").getAttribute("hidden"), "", "the dark photos fit");
   };
   if (darks) {
-    await page.locator("#stacking > summary").click();
-    await page.locator("#stacking").getByText("Exact settings").click();
     await page.setInputFiles("#first-dark", list(darks));
-    await visible(page, `Dark photos: ${list(darks).length}`);
+    await visible(page, `Darks: ${list(darks).length}`);
   }
   await shot(page, "stacking");
   await page.setInputFiles("#files", list(folder));
@@ -193,6 +191,98 @@ async function landscape(folder, darks) {
   await shot(page, "comet");
   await follow.click();
   await visible(page, "The comet stays sharp");
+
+  // One more stack with everything: the comet, half the size, and other dark photos, which need a new measurement.
+  await page.getByRole("region", { name: "Stacking" }).getByText("Exact settings").click();
+  await page.locator("#again-size").selectOption({ label: "Half size, less grain" });
+  if (darks) {
+    await visible(page, `uses the ${list(darks).length} darks of the last one again`);
+    await page.setInputFiles("#again-dark", list(darks).slice(0, 5));
+    await visible(page, `does not use the ${list(darks).length} darks of the last one`);
+  }
+  await page.locator("#restack").click();
+  await visible(page, darks ? "Finding the stars" : "Lining up the photos");
+  await done();
+  const [wide] = JSON.parse(await page.locator("#report").textContent()).size;
+  assert(wide > 400 && wide <= 512, `${wide} pixels`);
+  await e.show("stack");
+  if (darks) await visible(page, "Darks: 5");
+  assert((await e.at(0.5, 0.1)) !== (await e.at(0.5, 0.95)));
+  await shot(page, "comet-after");
+
+  // The made-up stars of the test photos are on no map.
+  await page.locator("#map").click();
+  await page.locator("#map-on").click();
+  await visible(page, "No star map: ");
+  await page.keyboard.press("Escape");
+
+  // Aligned photos come as one ZIP file when the browser cannot open folders.
+  await page.evaluate(() => delete Window.prototype.showDirectoryPicker && delete window.showDirectoryPicker);
+  const [zip] = await Promise.all([page.waitForEvent("download", { timeout: 90_000 }), page.locator("#aligned").click()]);
+  const bytes = readFileSync(await zip.path());
+  assert.equal(bytes.readUInt32LE(0), 0x04034b50);
+  assert.equal(bytes.readUInt16LE(bytes.length - 12), list(folder).length);
+  await visible(page, `${list(folder).length} aligned photos saved`);
+  await page.context().close();
+}
+
+/** A large picture of Orion with the real stars. Close to it, the editor shows the pixels of the full file, and
+ *  deblur makes its stars smaller. The star map finds the place. */
+async function orion(file) {
+  const page = await window({ viewport: { width: 1440, height: 900 } });
+  await open(page, file);
+  await page.getByRole("button", { name: "Automatic The app" }).click();
+  const e = editor(page), detail = page.locator("#pixels");
+  const sharp = () => detail.evaluate((c) => {
+    const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+    let sum = 0;
+    for (let i = 4; i < d.length; i += 4) sum += Math.abs(d[i + 1] - d[i - 3]);
+    return sum / (d.length / 4);
+  });
+  assert(!(await detail.isVisible()));
+  await page.keyboard.press("1");
+  await detail.waitFor({ timeout: 20_000 });
+  await shot(page, "near");
+  const [before, box] = [await sharp(), await detail.boundingBox()];
+  // One pixel of the file is one pixel of the screen.
+  assert(Math.abs(box.width - (await detail.evaluate((c) => c.width))) < 2, JSON.stringify(box));
+  const place = await page.evaluate(() => {
+    const at = (id) => document.querySelector(id).getContext("2d"), d = at("#pixels").canvas, v = at("#view").canvas, a = d.getBoundingClientRect(), b = v.getBoundingClientRect();
+    // The same part of the small picture, at the size of the sharp one.
+    const c = document.createElement("canvas");
+    [c.width, c.height] = [d.width >> 3, d.height >> 3];
+    const g = c.getContext("2d"), read = () => g.getImageData(0, 0, c.width, c.height).data.filter((_, i) => i % 4 === 1);
+    g.drawImage(d, 0, 0, c.width, c.height);
+    const one = read(), k = v.width / b.width;
+    g.drawImage(v, (a.left - b.left) * k, (a.top - b.top) * k, a.width * k, a.height * k, 0, 0, c.width, c.height);
+    const two = read(), mean = (x) => x.reduce((s, y) => s + y, 0) / x.length, [m, n] = [mean(one), mean(two)];
+    const sum = (f) => one.reduce((s, _, i) => s + f(one[i] - m, two[i] - n), 0);
+    return { same: sum((p, q) => p * q) / Math.sqrt(sum((p) => p * p) * sum((_, q) => q * q)), level: m - n };
+  });
+  assert(place.same > 0.9 && Math.abs(place.level) < 4, JSON.stringify(place));
+  await e.show("base");
+  await page.locator("#deblur").fill("1");
+  await e.idle();
+  await page.waitForFunction((old) => {
+    const c = document.querySelector("#pixels");
+    if (c.hidden) return false;
+    const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+    let sum = 0;
+    for (let i = 4; i < d.length; i += 4) sum += Math.abs(d[i + 1] - d[i - 3]);
+    return sum / (d.length / 4) !== old;
+  }, before, { timeout: 20_000 });
+  await shot(page, "near-deblur");
+  await page.keyboard.press("0");
+  await detail.waitFor({ state: "hidden" });
+
+  await page.locator("#map").click();
+  await page.locator("#map-on").click();
+  await page.locator("#starmap").waitFor({ timeout: 30_000 });
+  await page.keyboard.press("Escape");
+  await page.locator("#map").click();
+  await visible(page, /Orion.* Centre 5 h 36 min, −2\.0°/);
+  await page.keyboard.press("Escape");
+  await shot(page, "star-map");
   await page.context().close();
 }
 
@@ -681,6 +771,7 @@ try {
   await visible(page, "This file could not be opened");
 
   if (process.env.LANDSCAPE) await landscape(process.env.LANDSCAPE, process.env.DARKS);
+  if (process.env.ORION) await orion(process.env.ORION);
   await tablet(join(outputs, "c.fits"));
   await computer(join(outputs, "b.tif"));
 
