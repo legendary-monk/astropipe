@@ -1,7 +1,7 @@
 //! Layers on a synthetic picture: stars every 80 pixels, one nebula, noise.
 
-use astro_core::edit::{Edit, Look, NO_LEVELS, Picture, Preview};
-use astro_core::layers::{Area, Blend, Curve, Effect, Layer, Mask, Stroke};
+use astro_core::edit::{BINS, Edit, Look, NO_LEVELS, Picture, Preview};
+use astro_core::layers::{Area, Blend, Curve, Effect, Layer, Mask, Stroke, hyperbolic};
 use astro_core::linear::Linear;
 use astro_synth::rng::Rng;
 
@@ -167,6 +167,8 @@ fn painted_masks_follow_the_picture_through_turn_and_crop() {
     let dot = |x: usize, y: usize, erase: bool| Stroke {
         r: 0.05,
         erase,
+        fill: false,
+        strength: 1.0,
         points: vec![[x as f32 / W as f32, y as f32 / H as f32]],
     };
     let layer = |strokes: Vec<Stroke>| Layer { mask: Mask { strokes, ..Mask::default() }, ..Layer::new(lift()) };
@@ -314,7 +316,7 @@ fn linear_start_needs_a_curve() {
     let layer = Layer { blend: Blend::Light, ..Layer::new(lines(&points)) };
     let p = edit.render(&Look { linear: true, ..with(vec![layer]) });
     let (nebula, sky) = (grey(patch(&p, NEBULA, 4)), grey(patch(&p, SKY, 4)));
-    assert!(nebula > 0.25 && nebula > 2.0 * sky, "nebula {nebula}, sky {sky}");
+    assert!(nebula > 0.2 && nebula > 2.0 * sky, "nebula {nebula}, sky {sky}");
 }
 
 #[test]
@@ -422,4 +424,114 @@ fn stars_in_a_nebula_get_no_rings() {
             assert!(ring(&after, r) > 0.95 * ring(&after, 14), "ring at {r}");
         }
     }
+}
+
+/// Brightness below which half of the pixels lie, for one colour of a histogram.
+fn middle(histogram: &[u32], c: usize) -> f32 {
+    let own = &histogram[c * BINS..][..BINS];
+    let half = own.iter().sum::<u32>() / 2;
+    let mut sum = 0;
+    own.iter()
+        .position(|n| {
+            sum += n;
+            sum > half
+        })
+        .unwrap() as f32
+        / BINS as f32
+}
+
+#[test]
+fn a_stack_is_stretched_by_hand_in_many_passes() {
+    // Sky light with a tint, as in an unprocessed stack.
+    let edit = scene(1, |c, _, _| [0.030, 0.034, 0.022][c]);
+    let start = Look { linear: true, ..Look::default() };
+    let mut preview = Preview::new(edit);
+    let first = preview.render(&start, None).histogram;
+    let sky = middle(&first, 1);
+    assert!((0.02..0.05).contains(&sky), "the sky keeps its light: {sky}");
+    assert!((0..3).all(|c| (middle(&first, c) - sky).abs() < 0.002), "and is neutral");
+
+    // Curves lift the picture, levels cut the empty part. Each pass sees the result of the last.
+    let mut look = start;
+    let mut contrast = 0.0;
+    for pass in 0..6 {
+        let seen = preview.render(&look, None).histogram;
+        let at = middle(&seen, 1);
+        let effect = if pass % 2 == 0 {
+            let points =
+                (0..9).map(|i| i as f32 / 8.0).map(|y| [(y * 10f32.asinh()).sinh() / 10.0, y]).collect::<Vec<_>>();
+            lines(&points)
+        } else {
+            Effect::Levels { points: [[0.8 * at, 0.5, 1.0], NO_LEVELS, NO_LEVELS, NO_LEVELS], out: [0.0, 1.0] }
+        };
+        look.layers.push(Layer::new(effect));
+        let shown = preview.render(&look, Some(pass));
+        assert_eq!(shown.below, seen, "pass {pass} starts from the result of the last one");
+        let after = middle(&shown.histogram, 1);
+        assert!(if pass % 2 == 0 { after > 2.0 * at } else { after < 0.5 * at }, "pass {pass}: {at} to {after}");
+        if pass % 2 == 1 {
+            let next = grey(patch(&shown.picture, NEBULA, 4)) - grey(patch(&shown.picture, SKY, 4));
+            assert!(next > 1.3 * contrast, "pass {pass}: contrast {contrast} to {next}");
+            contrast = next;
+        }
+    }
+    assert!(contrast > 0.2, "{contrast}");
+    // The export repeats all passes.
+    let (shown, full) =
+        (preview.render(&look, None).picture, scene(1, |c, _, _| [0.030, 0.034, 0.022][c]).develop(&look));
+    assert_eq!(shown.rgb, full.rgb);
+}
+
+#[test]
+fn stages_show_the_picture_after_each_layer() {
+    let mut preview = Preview::new(plain(1));
+    let hidden = Layer { on: false, ..Layer::new(lift()) };
+    let look = Look {
+        turn: 1,
+        frame: 1.0,
+        ..with(vec![Layer::new(lift()), hidden, Layer::new(lines(&[[0.0, 1.0], [1.0, 0.0]]))])
+    };
+    let all = preview.stages(&look);
+    let mean = |p: &Picture| p.rgb.iter().map(|v| *v as f64).sum::<f64>() / p.rgb.len() as f64;
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().all(|p| p.width < p.height && p.height <= 180 && p.border == 0));
+    assert!(mean(&all[1]) > 1.2 * mean(&all[0]) && all[2].rgb == all[1].rgb && mean(&all[3]) > 30000.0);
+}
+
+#[test]
+fn hyperbolic_stretch_adds_most_contrast_at_its_centre() {
+    for focus in [-3.0, -1.0, -0.5, 0.0, 0.7, 4.0, 12.0] {
+        let f = hyperbolic(3.0, focus, 0.2, 0.05, 0.8);
+        let slope = |v: f32| (f(v + 0.002) - f(v - 0.002)) / 0.004;
+        assert!(f(0.0).abs() < 1e-6 && (f(1.0) - 1.0).abs() < 1e-6, "{focus}");
+        assert!((1..500).all(|i| f(i as f32 / 500.0) >= f((i - 1) as f32 / 500.0)), "{focus} always rises");
+        assert!(slope(0.2) > 1.5 && slope(0.2) > slope(0.1) && slope(0.2) > slope(0.5), "{focus}");
+        // Straight parts outside the limits, without a step.
+        assert!((slope(0.85) - slope(0.95)).abs() < 1e-2 && (slope(0.79) - slope(0.81)).abs() < 0.05, "{focus}");
+    }
+    let none = hyperbolic(0.0, 1.0, 0.2, 0.0, 1.0);
+    assert_eq!(none(0.37), 0.37);
+}
+
+#[test]
+fn a_lasso_fills_its_inside() {
+    let edit = plain(1);
+    let before = edit.render(&Look::default());
+    let around = |(x, y): (usize, usize), d: f32, strength: f32| Stroke {
+        r: 0.01,
+        erase: false,
+        fill: true,
+        strength,
+        points: [[-d, -d], [d, -d], [d, d], [-d, d]]
+            .map(|p| [(x as f32 + p[0]) / W as f32, (y as f32 + p[1]) / H as f32])
+            .to_vec(),
+    };
+    let layer = |s| Layer { mask: Mask { strokes: vec![s], ..Mask::default() }, ..Layer::new(lift()) };
+    let all = edit.render(&with(vec![Layer::new(lift())]));
+    let full = edit.render(&with(vec![layer(around(NEBULA, 60.0, 1.0))]));
+    let half = edit.render(&with(vec![layer(around(NEBULA, 60.0, 0.5))]));
+    assert_eq!(patch(&full, NEBULA, 3), patch(&all, NEBULA, 3));
+    assert_eq!(patch(&full, SKY, 3), patch(&before, SKY, 3));
+    let [a, b, c] = [&before, &half, &full].map(|p| grey(patch(p, NEBULA, 3)));
+    assert!((b - (a + c) / 2.0).abs() < 0.01, "{a} {b} {c}");
 }

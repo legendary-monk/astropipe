@@ -75,6 +75,30 @@ fn an_opened_picture_looks_unchanged_before_editing() {
     assert!(worst < 20, "{worst} of 65535");
 }
 
+/// Many stacking programs save 16-bit TIFF. The start by hand shows its values as other editors do.
+#[test]
+fn the_start_by_hand_shows_the_recorded_values() {
+    let raw = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    let photo = Edit::new(raw).render(&Look::default());
+    let look = Look { linear: true, background: 0.0, noise: 0.0, green: 0.0, ..Look::default() };
+    let back = Edit::new(import::open(export::tiff(&photo)).unwrap()).render(&look);
+    let mean = |p: &Picture| p.rgb.iter().map(|v| *v as f64).sum::<f64>() / p.rgb.len() as f64 / 65535.0;
+    let (a, b) = (mean(&photo), mean(&back));
+    assert!((a - b).abs() < 0.25 * a, "{a} to {b}");
+}
+
+#[test]
+fn the_start_by_hand_keeps_the_noise_of_a_sky_at_zero() {
+    let mut stack = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    for p in stack.rgb.iter_mut() {
+        let sky = p.iter().sum::<f32>() / p.len() as f32;
+        p.iter_mut().for_each(|v| *v -= sky);
+    }
+    let shown = Edit::new(stack).render(&Look { linear: true, ..Look::default() });
+    let black = shown.rgb.iter().filter(|v| **v == 0).count() as f64 / shown.rgb.len() as f64;
+    assert!(black < 0.01, "{black} of the picture is black");
+}
+
 #[test]
 fn turn_and_crop_select_the_right_part() {
     let edit = Edit::new(import::open(frame_dng(&dark_corners(), 0)).unwrap());

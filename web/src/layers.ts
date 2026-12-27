@@ -6,6 +6,7 @@ export type Curves = [Point[], Point[], Point[], Point[]];
 export type Effect =
   | { kind: "curves"; points: Curves }
   | { kind: "levels"; points: Levels[]; out: [number, number] }
+  | { kind: "hyperbolic"; amount: number; focus: number; centre: number; low: number; high: number }
   | { kind: "colour"; saturation: number; vibrance: number; hue: number; warmth: number; tint: number }
   | { kind: "mixer"; rows: [number, number, number][] }
   | { kind: "mono"; mix: [number, number, number]; colour: [number, number, number]; negative: boolean }
@@ -19,7 +20,8 @@ export type Effect =
 export type Kind = Effect["kind"];
 export type Blend = "normal" | "lighten" | "darken" | "screen" | "multiply" | "overlay" | "light" | "colour";
 export type Area = "all" | "stars" | "giants" | "nebula" | "sky" | "bright";
-export type Stroke = { r: number; erase: boolean; points: Point[] };
+/** `fill` covers the area inside the line. */
+export type Stroke = { r: number; erase: boolean; fill: boolean; strength: number; points: Point[] };
 export type Mask = { area: Area; invert: boolean; strokes: Stroke[] };
 export type Layer = { name: string; on: boolean; opacity: number; blend: Blend; mask: Mask; effect: Effect };
 
@@ -36,18 +38,32 @@ export const AREAS: [Area, string][] = [
 export type Field = { key: string; label: string; from?: number; to?: number; step?: number; unit?: number; help?: string };
 export type Switch = { key: string; label: string };
 
-type Info = { label: string; group: string; help: string; start: () => Effect; fields?: Field[]; switches?: Switch[] };
+type Info = { label: string; help: string; start: () => Effect; fields?: Field[]; switches?: Switch[] };
 
 const line = (): Point[] => [[0, 0], [1, 1]];
 export const straight = (): Curves => [line(), line(), line(), line()];
 const neutral = (): Levels[] => [0, 1, 2, 3].map(() => [0, 0.5, 1]);
+/** Layers that change the brightness step by step. Each one is a pass of the stretch. */
+export type Pass = Extract<Effect, { kind: "levels" | "curves" | "hyperbolic" }>;
+export const isPass = (e: Effect): e is Pass => ["levels", "curves", "hyperbolic"].includes(e.kind);
 const both = { from: -1 };
 
 export const KINDS: Record<Kind, Info> = {
-  curves: { label: "Curves", group: "Light and colour", help: "Tap the line to add a point, then drag it. Drag a point out of the chart to remove it.", start: () => ({ kind: "curves", points: straight() }) },
-  levels: { label: "Levels", group: "Light and colour", help: "", start: () => ({ kind: "levels", points: neutral(), out: [0, 1] }) },
+  curves: { label: "Curves", help: "", start: () => ({ kind: "curves", points: straight() }) },
+  levels: { label: "Levels", help: "", start: () => ({ kind: "levels", points: neutral(), out: [0, 1] }) },
+  hyperbolic: {
+    label: "Hyperbolic", help: "",
+    start: () => ({ kind: "hyperbolic", amount: 0, focus: 2, centre: 0, low: 0, high: 1 }),
+    fields: [
+      { key: "amount", label: "Strength", to: 8, unit: 1 },
+      { key: "focus", label: "Gather around the centre", from: -1, to: 12, step: 0.1, unit: 1 },
+      { key: "centre", label: "Brightness that gets the most contrast", step: 0.0005, unit: 255 },
+      { key: "low", label: "Protect darker than", step: 0.0005, unit: 255 },
+      { key: "high", label: "Protect brighter than", step: 0.0005, unit: 255 },
+    ],
+  },
   colour: {
-    label: "Colour", group: "Light and colour", help: "The brightness stays the same.",
+    label: "Colour", help: "The brightness stays the same.",
     start: () => ({ kind: "colour", saturation: 0, vibrance: 0, hue: 0, warmth: 0, tint: 0 }),
     fields: [
       { key: "saturation", label: "Saturation", ...both }, { key: "vibrance", label: "Pale colours", ...both },
@@ -55,39 +71,39 @@ export const KINDS: Record<Kind, Info> = {
     ],
   },
   mixer: {
-    label: "Channel mixer", group: "Light and colour", help: "Each new colour is a sum of the old red, green and blue.",
+    label: "Channel mixer", help: "Each new colour is a sum of the old red, green and blue.",
     start: () => ({ kind: "mixer", rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] }),
     fields: ["Red", "Green", "Blue"].flatMap((to, i) => ["red", "green", "blue"].map((from, j) => ({ key: `rows.${i}.${j}`, label: `${to} from ${from}`, from: -1, to: 2 }))),
   },
   mono: {
-    label: "Single colour", group: "Light and colour", help: "Turns the brightness into shades of one colour.",
+    label: "Single colour", help: "Turns the brightness into shades of one colour.",
     start: () => ({ kind: "mono", mix: [0.3, 0.5, 0.2], colour: [1, 1, 1], negative: false }),
     fields: [{ key: "mix.0", label: "From red" }, { key: "mix.1", label: "From green" }, { key: "mix.2", label: "From blue" }],
     switches: [{ key: "negative", label: "Negative" }],
   },
   gradient: {
-    label: "Gradient removal", group: "Clean", help: "Makes the sky even. Nebulae stay.",
+    label: "Gradient removal", help: "Makes the sky even. Nebulae stay.",
     start: () => ({ kind: "gradient", fine: 0.3, tint_only: false }),
     fields: [{ key: "fine", label: "Follow small patches", help: "High values can flatten faint nebulae." }],
     switches: [{ key: "tint_only", label: "Colour only, keep the brightness" }],
   },
   noise: {
-    label: "Noise reduction", group: "Clean", help: "Stars stay sharp.",
+    label: "Noise reduction", help: "Stars stay sharp.",
     start: () => ({ kind: "noise", light: 0.4, colour: 0.6, blotch: 0 }),
     fields: [{ key: "light", label: "Grain" }, { key: "colour", label: "Colour noise" }, { key: "blotch", label: "Colour blotches", help: "Wide patches of false colour." }],
   },
   banding: {
-    label: "Banding removal", group: "Clean", help: "Removes stripes that come from the camera sensor.",
+    label: "Banding removal", help: "Removes stripes that come from the camera sensor.",
     start: () => ({ kind: "banding", rows: 1, columns: 0 }),
     fields: [{ key: "rows", label: "Horizontal stripes" }, { key: "columns", label: "Vertical stripes" }],
   },
   halo: {
-    label: "Blue halo removal", group: "Clean", help: "Removes blue and violet rims of bright stars.",
+    label: "Blue halo removal", help: "Removes blue and violet rims of bright stars.",
     start: () => ({ kind: "halo", size: 0.2, amount: 1 }),
     fields: [{ key: "size", label: "Halo size" }, { key: "amount", label: "Removal" }],
   },
   detail: {
-    label: "Sharpen or soften", group: "Shape", help: "Right sharpens, left softens. Stars get no dark rings.",
+    label: "Sharpen or soften", help: "Right sharpens, left softens. Stars get no dark rings.",
     start: () => ({ kind: "detail", fine: 0.3, medium: 0.3, large: 0, fade: 0 }),
     fields: [
       { key: "fine", label: "Fine detail", ...both }, { key: "medium", label: "Medium structures", ...both }, { key: "large", label: "Large structures", ...both },
@@ -95,12 +111,12 @@ export const KINDS: Record<Kind, Info> = {
     ],
   },
   stars: {
-    label: "Star size and light", group: "Shape", help: "Zero brightness removes the stars.",
+    label: "Star size and light", help: "Zero brightness removes the stars.",
     start: () => ({ kind: "stars", size: 0.4, light: 1 }),
     fields: [{ key: "size", label: "Shrink" }, { key: "light", label: "Brightness" }],
   },
   spikes: {
-    label: "Star spikes", group: "Shape", help: "Decoration: these rays are drawn, not photographed.",
+    label: "Star spikes", help: "Decoration: these rays are drawn, not photographed.",
     start: () => ({ kind: "spikes", length: 0.25, width: 0.3, rays: 4, angle: 0, count: 0.2 }),
     fields: [
       { key: "length", label: "Length" }, { key: "width", label: "Width" }, { key: "rays", label: "Rays", from: 2, to: 8, step: 2, unit: 1 },
@@ -127,31 +143,9 @@ export const CURVES: [string, Point[]][] = [
   ...[10, 30, 100, 300, 1000].map((k): [string, Point[]] => [`Arcsinh ${k}`, arcsinh(k)]),
 ];
 
-/** The same smooth curve as in the core. */
-export function curve(points: Point[]): (v: number) => number {
-  const p = [...points].sort((a, b) => a[0] - b[0]);
-  const slope = p.slice(1).map((q, i) => (q[1] - p[i]![1]) / Math.max(1e-6, q[0] - p[i]![0]));
-  const bend = p.map((_, i) => {
-    if (i === 0 || i === p.length - 1) return slope[Math.min(i, slope.length - 1)] ?? 0;
-    const [a, b] = [slope[i - 1]!, slope[i]!];
-    return a * b <= 0 ? 0 : (2 * a * b) / (a + b);
-  });
-  return (v) => {
-    const [first, last] = [p[0], p[p.length - 1]];
-    if (!first || !last) return v;
-    if (v <= first[0]) return first[1];
-    if (v >= last[0]) return last[1];
-    let i = 0;
-    while (p[i + 1]![0] <= v) i++;
-    const [[x0, y0], [x1, y1]] = [p[i]!, p[i + 1]!];
-    const step = x1 - x0, t = (v - x0) / step, t2 = t * t, t3 = t2 * t;
-    const y = (2 * t3 - 3 * t2 + 1) * y0 + (t3 - 2 * t2 + t) * step * bend[i]! + (3 * t2 - 2 * t3) * y1 + (t3 - t2) * step * bend[i + 1]!;
-    return Math.min(1, Math.max(0, y));
-  };
-}
-
 // --------------------------------------------------------------------------------- actions
 
+/** A new layer that covers the whole picture. */
 export function layer(effect: Effect, name = KINDS[effect.kind].label, rest: Partial<Omit<Layer, "mask">> & { area?: Area; invert?: boolean } = {}): Layer {
   const { area = "all", invert = false, ...own } = rest;
   return { name, on: true, opacity: 1, blend: "normal", mask: { area, invert, strokes: [] }, effect, ...own };
@@ -162,9 +156,10 @@ const lift = (y: number) => all([[0, 0], [0.3, 0.3 + y], [1, 1]]);
 const colour = (change: object): Effect => ({ ...KINDS.colour.start(), ...change }) as Effect;
 const spikes = (name: string, length: number, width: number, count: number) => () => [layer({ kind: "spikes", length, width, rays: 4, angle: 0, count }, name)];
 
-/** Each action adds ordinary layers, so every step stays open to change. */
-export const ACTIONS: { group: string; items: [string, () => Layer[]][] }[] = [
-  { group: "Sky", items: [
+/** Each action adds ordinary layers, so every step stays open to change. A number is the width of
+ *  a black border. */
+export const ACTIONS: { group: string; items: [string, () => Layer[] | number][] }[] = [
+  { group: "Gradients", items: [
     ["Soft colour gradient removal", () => [layer({ kind: "gradient", fine: 0, tint_only: true }, "Soft gradient")]],
     ["Hard colour gradient removal", () => [layer({ kind: "gradient", fine: 1, tint_only: true }, "Hard gradient")]],
     ["Light pollution removal", () => [layer({ kind: "gradient", fine: 0.3, tint_only: false }, "Light pollution")]],
@@ -173,7 +168,7 @@ export const ACTIONS: { group: string; items: [string, () => Layer[]][] }[] = [
       layer(all([[0, 0], [0.12, 0.08], [0.4, 0.4], [1, 1]]), "Darker sky", { area: "sky", blend: "light" }),
     ]],
   ] },
-  { group: "Noise", items: [
+  { group: "Noise and banding", items: [
     ["Light noise reduction", () => [layer({ kind: "noise", light: 0.3, colour: 0.5, blotch: 0 }, "Noise")]],
     ["Deep noise reduction", () => [layer({ kind: "noise", light: 0.8, colour: 1, blotch: 0.4 }, "Deep noise")]],
     ["Colour blotch reduction", () => [layer({ kind: "noise", light: 0, colour: 0.4, blotch: 0.8 }, "Colour blotches")]],
@@ -202,16 +197,19 @@ export const ACTIONS: { group: string; items: [string, () => Layer[]][] }[] = [
     ["Adjust bright stars", () => [layer(all([[0, 0], [0.5, 0.42], [1, 1]]), "Bright stars", { area: "giants" })]],
     ["Remove small blue halos", () => [layer({ kind: "halo", size: 0.1, amount: 1 }, "Small halos")]],
     ["Remove large blue halos", () => [layer({ kind: "halo", size: 0.7, amount: 1 }, "Large halos")]],
-    ["Tiny star spikes", spikes("Tiny spikes", 0.06, 0.1, 0.4)],
-    ["Small star spikes", spikes("Small spikes", 0.15, 0.2, 0.25)],
-    ["Medium star spikes", spikes("Medium spikes", 0.35, 0.3, 0.15)],
-    ["Fat star spikes", spikes("Fat spikes", 0.4, 0.9, 0.1)],
   ] },
-  { group: "Filters and black and white", items: [
+  { group: "False colour", items: [
     ["Hydrogen (Ha) false colour", () => [layer({ kind: "mono", mix: [1, 0, 0], colour: [1, 0.16, 0.12], negative: false }, "Hydrogen red")]],
     ["Oxygen (OIII) false colour", () => [layer({ kind: "mono", mix: [0, 0.5, 0.5], colour: [0.1, 0.75, 0.8], negative: false }, "Oxygen teal")]],
     ["Green from red and blue", () => [layer({ kind: "mixer", rows: [[1, 0, 0], [0.5, 0, 0.5], [0, 0, 1]] }, "New green")]],
     ["Black and white", () => [layer({ kind: "mono", mix: [0.3, 0.5, 0.2], colour: [1, 1, 1], negative: false }, "Black and white")]],
     ["Negative black and white", () => [layer({ kind: "mono", mix: [0.3, 0.5, 0.2], colour: [1, 1, 1], negative: true }, "Negative")]],
+  ] },
+  { group: "Spikes and border", items: [
+    ["Tiny star spikes", spikes("Tiny spikes", 0.06, 0.1, 0.4)],
+    ["Small star spikes", spikes("Small spikes", 0.15, 0.2, 0.25)],
+    ["Medium star spikes", spikes("Medium spikes", 0.35, 0.3, 0.15)],
+    ["Fat star spikes", spikes("Fat spikes", 0.4, 0.9, 0.1)],
+    ["Black border with thin line", () => 0.3],
   ] },
 ];

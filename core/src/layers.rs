@@ -84,7 +84,8 @@ pub enum Area {
     Bright,
 }
 
-/// One line of a soft brush. Positions go from 0 to 1 over the picture before turn and crop.
+/// One line of a soft brush, or an outline that is filled. Positions go from 0 to 1 over the
+/// picture before turn and crop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
     /// Radius as a share of the longer picture side.
@@ -92,6 +93,11 @@ pub struct Stroke {
     /// Takes the layer away here. When the first stroke does this, the layer starts everywhere.
     #[serde(default)]
     pub erase: bool,
+    /// Fills the area inside the line. `r` is then the width of its soft edge.
+    #[serde(default)]
+    pub fill: bool,
+    #[serde(default = "full")]
+    pub strength: f32,
     pub points: Vec<[f32; 2]>,
 }
 
@@ -104,6 +110,10 @@ pub enum Effect {
     /// Black point, midtone, white point like [`crate::edit::Look::levels`], then the darkest and
     /// the brightest output.
     Levels { points: [[f32; 3]; 4], out: [f32; 2] },
+    /// The generalised hyperbolic stretch: most contrast at the brightness `centre`, less on both
+    /// sides. `amount` is the logarithm of the strength, `focus` gathers the contrast near the
+    /// centre. Below `low` and above `high` the curve goes on as a straight line.
+    Hyperbolic { amount: f32, focus: f32, centre: f32, low: f32, high: f32 },
     Colour {
         saturation: f32,
         /// Saturation of pale colours only.
@@ -458,9 +468,9 @@ fn paint(mask: &mut [f32], s: &Stroke, g: &Grid) {
     let side = g.sw.max(g.sh) as f32;
     let r = (s.r.clamp(0.0, 1.0) * side).max(0.75);
     let points: Vec<[f32; 2]> = s.points.iter().map(|p| [p[0] * g.sw as f32 - 0.5, p[1] * g.sh as f32 - 0.5]).collect();
-    let mut cover = vec![0f32; mask.len()];
+    let mut cover = if s.fill { inside(&points, r, g) } else { vec![0f32; mask.len()] };
     let pairs = points.windows(2).map(|p| (p[0], p[1])).chain(points.last().map(|p| (*p, *p)));
-    for (a, b) in pairs {
+    for (a, b) in pairs.filter(|_| !s.fill) {
         let range = |i: usize, n: usize| {
             let low = (a[i].min(b[i]) - r).ceil().max(0.0) as usize;
             low..((a[i].max(b[i]) + r).floor() + 1.0).clamp(0.0, n as f32) as usize
@@ -477,9 +487,38 @@ fn paint(mask: &mut [f32], s: &Stroke, g: &Grid) {
             }
         }
     }
+    let strength = s.strength.clamp(0.0, 1.0);
     for (m, c) in mask.iter_mut().zip(cover) {
+        let c = c * strength;
         *m = if s.erase { *m * (1.0 - c) } else { *m + (1.0 - *m) * c };
     }
+}
+
+/// The area inside a closed line, with a soft edge of the width `r`.
+fn inside(points: &[[f32; 2]], r: f32, g: &Grid) -> Vec<f32> {
+    let mut out = vec![0f32; g.cells()];
+    for (y, row) in out.chunks_mut(g.sw).enumerate() {
+        // Where the line crosses the middle of this row. The area lies between pairs of crossings.
+        let at = y as f32;
+        let mut cross: Vec<f32> = (0..points.len())
+            .filter_map(|i| {
+                let ([ax, ay], [bx, by]) = (points[i], points[(i + 1) % points.len()]);
+                ((ay <= at) != (by <= at)).then(|| ax + (at - ay) / (by - ay) * (bx - ax))
+            })
+            .collect();
+        cross.sort_by(f32::total_cmp);
+        for pair in cross.as_chunks::<2>().0 {
+            let range = pair[0].ceil().max(0.0) as usize..(pair[1].floor() + 1.0).clamp(0.0, g.sw as f32) as usize;
+            if range.start < range.end {
+                row[range].fill(1.0);
+            }
+        }
+    }
+    let gaps: Vec<usize> = (0..).map(|i| 1usize << i).take_while(|gap| 2.0 * *gap as f32 <= r).collect();
+    if !g.too_small() {
+        g.blur(&mut out, &gaps);
+    }
+    out
 }
 
 // ------------------------------------------------------------------------------- effects
@@ -500,6 +539,10 @@ impl Effect {
             }
             Effect::Levels { points: [all, each @ ..], out: [dark, bright] } => {
                 Box::new(move |p| std::array::from_fn(|c| dark + (bright - dark) * level(level(p[c], each[c]), all)))
+            }
+            Effect::Hyperbolic { amount, focus, centre, low, high } => {
+                let table = Table::new(hyperbolic(amount, focus, centre, low, high));
+                Box::new(move |p| p.map(|v| table.at(v)))
             }
             Effect::Colour { saturation, vibrance, hue, warmth, tint } => {
                 let turn = turn(hue * PI);
@@ -607,6 +650,47 @@ impl Curve {
             + (3.0 * t2 - 2.0 * t3) * y1
             + (t3 - t2) * step * m1;
         y.clamp(0.0, 1.0)
+    }
+}
+
+/// The stretch that D. Payne and M. Cranfield published for astrophotography. Its slope at the
+/// distance `u` from the centre is `d (1 + b d u)^-(1 + 1/b)`, and its integral has a simple form.
+pub fn hyperbolic(amount: f32, focus: f32, centre: f32, low: f32, high: f32) -> impl Fn(f32) -> f32 {
+    let d = f64::from(amount.clamp(0.0, 12.0)).exp_m1();
+    let b = f64::from(focus.clamp(-5.0, 15.0));
+    let centre = f64::from(centre.clamp(0.0, 1.0));
+    let (low, high) = (f64::from(low).clamp(0.0, centre), f64::from(high).clamp(centre, 1.0));
+    // The curve above its centre, and its slope.
+    let rise = move |u: f64| {
+        if b.abs() < 1e-4 {
+            1.0 - (-d * u).exp()
+        } else if (b + 1.0).abs() < 1e-4 {
+            (d * u).ln_1p()
+        } else if b < 0.0 {
+            (1.0 - (1.0 - b * d * u).powf((b + 1.0) / b)) / (b + 1.0)
+        } else {
+            1.0 - (1.0 + b * d * u).powf(-1.0 / b)
+        }
+    };
+    let slope = move |u: f64| {
+        if b.abs() < 1e-4 {
+            d * (-d * u).exp()
+        } else if b < 0.0 {
+            d * (1.0 - b * d * u).powf(1.0 / b)
+        } else {
+            d * (1.0 + b * d * u).powf(-(1.0 + b) / b)
+        }
+    };
+    let whole = move |v: f64| {
+        let side = |u: f64, edge: f64| if u <= edge { rise(u) } else { rise(edge) + slope(edge) * (u - edge) };
+        if v < centre { -side(centre - v, centre - low) } else { side(v - centre, high - centre) }
+    };
+    let (start, end) = (whole(0.0), whole(1.0));
+    move |v| {
+        if d < 1e-9 || end - start < 1e-12 {
+            return v;
+        }
+        ((whole(f64::from(v)) - start) / (end - start)) as f32
     }
 }
 

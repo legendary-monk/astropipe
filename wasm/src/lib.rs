@@ -356,15 +356,25 @@ pub struct Easel(Preview);
 
 #[wasm_bindgen]
 impl Easel {
-    /// As 32-bit numbers: width, height, border, the histogram of the picture before the levels,
-    /// and the histogram below the chosen layer. Then the pixels as 8-bit RGBA.
+    /// As 32-bit numbers: width, height, border, the histogram of the picture, and the histogram
+    /// below the chosen layer. Then the pixels as 8-bit RGBA.
     pub fn render(&mut self, look: &str, layer: Option<usize>) -> Outcome<Vec<u8>> {
         let shown = self.0.render(&parse::<Look>(look)?, layer);
         let p = shown.picture;
         let numbers = [p.width as u32, p.height as u32, p.border as u32];
-        let mut out = Vec::with_capacity(12 + p.histogram.len() * 8 + p.width * p.height * 4);
-        out.extend(numbers.iter().chain(&p.histogram).chain(&shown.below).flat_map(|v| v.to_le_bytes()));
+        let mut out = Vec::with_capacity(12 + shown.histogram.len() * 8 + p.width * p.height * 4);
+        out.extend(numbers.iter().chain(&shown.histogram).chain(&shown.below).flat_map(|v| v.to_le_bytes()));
         out.extend(p.rgba8());
+        Ok(out)
+    }
+
+    /// Small pictures before the layers and after each one. As 32-bit numbers: width, height. Then
+    /// the pixels of all pictures as 8-bit RGBA.
+    pub fn stages(&mut self, look: &str) -> Outcome<Vec<u8>> {
+        let all = self.0.stages(&parse::<Look>(look)?);
+        let size = all.first().map_or([0; 2], |p| [p.width as u32, p.height as u32]);
+        let mut out: Vec<u8> = size.iter().flat_map(|v| v.to_le_bytes()).collect();
+        all.iter().for_each(|p| out.extend(p.rgba8()));
         Ok(out)
     }
 

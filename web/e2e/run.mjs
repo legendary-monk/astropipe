@@ -1,10 +1,11 @@
-// End-to-end test of the built app on an emulated phone.
+// End-to-end test of the built app: stacking on an emulated phone, editing also on a tablet and a
+// computer.
 // Usage: node e2e/run.mjs PHOTO_FOLDER REFERENCE.fits [SCREENSHOT_FOLDER]
 // REFERENCE.fits is the stack that the command-line tool makes from the same photos.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { chromium, devices } from "playwright";
 import { preview } from "vite";
 
@@ -18,6 +19,8 @@ const address = "http://localhost:4173/?checkpoint=0.2";
 const profile = mkdtempSync(join(tmpdir(), "astro-e2e-"));
 const context = await chromium.launchPersistentContext(profile, { ...devices["Pixel 7"], acceptDownloads: true });
 
+const browser = await chromium.launch();
+
 const errors = [];
 async function visit() {
   const page = await context.newPage();
@@ -29,6 +32,343 @@ async function visit() {
 }
 const shot = (page, name) => shots && page.screenshot({ path: join(shots, `${name}.png`) });
 const visible = (page, text) => page.getByText(text).first().waitFor({ timeout: 90_000 });
+
+/** Opens a picture from the start page or from the editor. */
+async function open(page, file) {
+  if (await page.locator("#app").count()) {
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    await page.getByRole("button", { name: "Start page" }).click();
+  }
+  await page.setInputFiles("#picture", file);
+  await page.locator("#name").getByText(basename(file)).waitFor({ timeout: 90_000 });
+  await editor(page).idle();
+}
+
+/** What the tests need from the editor. */
+const editor = (page) => {
+  const idle = () => page.waitForFunction(() => document.querySelector("#busy")?.textContent === "" && document.querySelector("#view").width > 300);
+  /** Result of a function that gets the pixels of the shown picture. */
+  const read = async (f, ...more) => {
+    await idle();
+    return page.evaluate(([body, more]) => {
+      const c = document.querySelector("#view");
+      return new Function("d", "w", "h", "more", `return (${body})(d, w, h, ...more)`)(c.getContext("2d").getImageData(0, 0, c.width, c.height).data, c.width, c.height, more);
+    }, [f.toString(), more]);
+  };
+  return {
+    idle,
+    tap: (name) => page.getByRole("button", { name, exact: true }).locator("visible=true").first().click(),
+    show: (panel) => page.locator(`[data-panel=${panel}]`).click(),
+    pixels: () => read(async (d) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", d))].join()),
+    size: () => read((_, w, h) => [w, h]),
+    /** Average red, green and blue. */
+    average: () => read((d) => {
+      const sum = [0, 0, 0];
+      d.forEach((v, i) => i % 4 < 3 && (sum[i % 4] += v));
+      return sum.map((v) => (v * 4) / d.length);
+    }),
+    /** Average brightness around a position from 0 to 1. */
+    at: (x, y) => read((d, w, h, x, y) => {
+      let sum = 0;
+      for (let j = -5; j < 5; j++) for (let i = -5; i < 5; i++) for (let c = 0; c < 3; c++) sum += d[((Math.round(h * y) + j) * w + Math.round(w * x) + i) * 4 + c];
+      return sum / 300;
+    }, x, y),
+    /** Drags from one position to others, as shares of an element. */
+    async drag(target, ...path) {
+      const b = await target.boundingBox();
+      const [first, ...rest] = path.map(([x, y]) => [b.x + b.width * x, b.y + b.height * y]);
+      await page.mouse.move(...first);
+      await page.mouse.down();
+      for (const p of rest) await page.mouse.move(...p, { steps: 5 });
+      await page.mouse.up();
+    },
+    passes: () => page.locator("#passes b").allTextContents(),
+    layers: () => page.locator(".ly .nm b").allTextContents(),
+    /** The page never scrolls, and no fixed control lies outside the window or loses its text. */
+    async fits() {
+      const bad = await page.evaluate(() => {
+        const out = document.documentElement.scrollHeight > innerHeight || document.documentElement.scrollWidth > innerWidth ? ["page"] : [];
+        for (const b of document.querySelectorAll("#top button, #tools button, #rail button, .ft button, #opts button")) {
+          const r = b.getBoundingClientRect(), t = b.querySelector(".t");
+          if (!r.width) continue;
+          if (r.left < 0 || r.top < 0 || r.right > innerWidth + 1 || r.bottom > innerHeight + 1 || (t && t.scrollWidth > t.clientWidth + 1)) out.push(b.textContent || b.ariaLabel);
+        }
+        return out;
+      });
+      assert.deepEqual(bad, [], `at ${JSON.stringify(page.viewportSize())}`);
+    },
+  };
+};
+
+async function window(options) {
+  const other = await browser.newContext(options);
+  const page = await other.newPage();
+  page.on("pageerror", (e) => errors.push(String(e)));
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  await page.goto(address);
+  return page;
+}
+
+/** A stretch by hand in many passes, and every tool, on a tablet. */
+async function tablet(file) {
+  const page = await window({ viewport: { width: 1280, height: 854 }, hasTouch: true, isMobile: true });
+  const e = editor(page);
+  await open(page, file);
+  await e.fits();
+  await page.getByRole("button", { name: "Stretch by hand" }).click();
+  const dark = await e.average();
+
+  // Pass after pass: each one works on the result of the last one, and lifts the picture further.
+  await page.getByRole("button", { name: "Arcsinh 100:" }).click();
+  const first = await e.average();
+  assert(first.every((v, c) => v > dark[c] + 5), `${dark} to ${first}`);
+  await page.getByRole("button", { name: "Apply and next pass" }).click();
+  assert.equal(await page.locator("section.levels").count(), 1);
+  await e.idle();
+  await shot(page, "tablet-levels");
+  await e.fits();
+  // The black handle moves with a finger, and only darkens.
+  await e.drag(page.locator(".track .h0"), [0.5, 0.5], [1.2, 0.5]);
+  const black = Number(await page.locator("#level-0").inputValue());
+  assert(black > 5, `black point ${black}`);
+  const second = await e.average();
+  assert(second.every((v, c) => v < first[c]), `${first} to ${second}`);
+  // A tap right after a quick drag of the picture counts. The browser must not take the drag for a scroll.
+  const finger = await page.context().newCDPSession(page);
+  const touch = (type, ...touchPoints) => finger.send("Input.dispatchTouchEvent", { type, touchPoints });
+  await touch("touchStart", { x: 300, y: 400 });
+  for (let x = 316; x <= 500; x += 16) {
+    await page.waitForTimeout(16);
+    await touch("touchMove", { x, y: 400 });
+  }
+  await touch("touchEnd");
+  await page.locator("section.levels").getByRole("button", { name: "Red", exact: true }).tap();
+  assert.equal(await page.locator("section.levels").getByRole("button", { name: "Red", exact: true }).getAttribute("aria-pressed"), "true");
+  await page.locator("section.levels").getByRole("button", { name: "All", exact: true }).tap();
+  // Undo and redo work inside the pass. The preview switch shows the picture without it.
+  await e.tap("Undo");
+  assert.deepEqual(await e.average(), first);
+  await e.tap("Redo");
+  assert.deepEqual(await e.average(), second);
+  await e.tap("Preview");
+  assert.deepEqual(await e.average(), first);
+  await e.tap("Preview");
+
+  // Levels are saved under a name and used again in a later pass.
+  await e.tap("Save these settings as a preset");
+  await page.getByLabel("Name", { exact: true }).fill("Orion black");
+  await page.locator("#pop").getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Apply and next pass" }).click();
+  await page.getByRole("button", { name: "Arcsinh 10:" }).click();
+  const third = await e.average();
+  assert(third.every((v, c) => v > second[c]), `${second} to ${third}`);
+  await page.getByRole("button", { name: "Apply and next pass" }).click();
+  await page.getByRole("button", { name: "Presets" }).click();
+  await page.getByRole("button", { name: "Orion black", exact: true }).click();
+  assert.equal(Number(await page.locator("#level-0").inputValue()), black);
+  assert((await e.average()).every((v, c) => v < third[c]));
+  // Auto brings the sky back to a dark grey, without black pixels.
+  await e.tap("Apply");
+  await e.show("levels");
+  await e.tap("Auto");
+  const grey = await e.average();
+  assert(grey.every((v) => v > 10 && v < 30), `${grey}`);
+  await e.tap("Apply");
+  assert.deepEqual(await e.passes(), ["As recorded", "1. Curves", "2. Levels", "3. Curves", "4. Levels", "5. Levels"]);
+  await shot(page, "tablet-passes");
+
+  // Any pass opens again with its own histogram, and keeps the later passes.
+  await page.locator(".pass").nth(1).click();
+  const before = await e.average();
+  await page.getByRole("button", { name: "Arcsinh 300:" }).click();
+  assert.notDeepEqual(await e.average(), before);
+  await e.tap("Cancel");
+  assert.deepEqual(await e.average(), before);
+
+  // One colour changes alone. A picture update that ends now must not remove the typed number.
+  await e.show("levels");
+  await e.tap("Red");
+  await page.locator("#level-1").fill("2.5");
+  await e.tap("Mark clipped areas");
+  await e.idle();
+  assert.equal(await page.locator("#level-1").inputValue(), "2.5");
+  await e.tap("Mark clipped areas");
+  await page.locator("#level-1").blur();
+  const red = await e.average();
+  assert(red[0] > before[0] + 5 && Math.abs(red[1] - before[1]) < 0.1 && Math.abs(red[2] - before[2]) < 0.1, `${before} to ${red}`);
+  // The picker makes the tinted sky neutral.
+  await e.tap("Tap empty sky: it becomes dark and neutral");
+  await page.mouse.click(500, 620);
+  await page.waitForFunction(() => document.querySelector("#stage").dataset.tool === "hand");
+  const picked = await e.average();
+  await shot(page, "tablet-picked");
+  assert(Math.abs(picked[0] - picked[1]) < 0.4 * (red[0] - red[1]), `${red} to ${picked}`);
+  await e.tap("Cancel");
+  // The complete stretch in one pass.
+  await e.show("levels");
+  await page.getByRole("button", { name: "Presets" }).click();
+  await e.tap("Full automatic stretch");
+  await e.idle();
+  await e.tap("Cancel");
+
+  // A curve point moves with a finger. The hyperbolic stretch lifts the picture.
+  await e.show("curves");
+  await e.drag(page.locator(".graph canvas"), [0.5, 0.5], [0.5, 0.25]);
+  assert(Math.abs(Number(await page.locator("#curve-1").inputValue()) - 191) < 6);
+  assert((await e.average()).every((v, c) => v > before[c]));
+  await shot(page, "tablet-curves");
+  await e.tap("Delete point");
+  assert.deepEqual(await e.average(), before);
+  await e.tap("Cancel");
+  await e.show("hyperbolic");
+  await e.tap("Auto");
+  assert((await e.average()).every((v, c) => v > before[c]));
+  await e.fits();
+  await shot(page, "tablet-hyperbolic");
+  await e.tap("Cancel");
+
+  // An action adds layers. Each one can be hidden, moved, changed and deleted.
+  await e.show("actions");
+  await e.tap("Lighten nebulae, dim stars");
+  await e.idle();
+  await e.show("layers");
+  const names = ["Dimmer stars", "Lighter nebulae", "Levels", "Levels", "Curves", "Levels", "Curves", "Base"];
+  assert.deepEqual(await e.layers(), names);
+  await e.fits();
+  await shot(page, "tablet-layers");
+  assert.notDeepEqual(await e.average(), before);
+  await e.tap("Hide Dimmer stars");
+  await e.tap("Hide Lighter nebulae");
+  assert.deepEqual(await e.average(), before);
+  await e.tap("Move layer down");
+  assert.deepEqual((await e.layers()).slice(0, 2), ["Lighter nebulae", "Dimmer stars"]);
+  await page.locator(".ly .grab").first().scrollIntoViewIfNeeded();
+  await e.drag(page.locator(".ls"), [0.95, 0.05], [0.95, 0.24]);
+  assert.deepEqual((await e.layers()).slice(0, 2), names.slice(0, 2));
+
+  // The history returns to any step. A snapshot keeps a state under a name.
+  await e.show("history");
+  await e.tap("Keep this state under a name");
+  await page.getByLabel("Name", { exact: true }).fill("Two hidden");
+  await page.locator("#pop").getByRole("button", { name: "Save" }).click();
+  await page.locator("#steps").getByRole("button", { name: "As recorded" }).click();
+  assert.deepEqual(await e.average(), dark);
+  assert.deepEqual(await e.passes(), ["As recorded"]);
+  await e.tap("Two hidden");
+  assert.deepEqual(await e.average(), before);
+  await shot(page, "tablet-history");
+
+  // Crop with a handle, a shape and a turn. The full picture returns while the tool is open.
+  const full = await e.size();
+  await e.tap("Crop and turn");
+  await e.drag(page.locator('[data-corner="lt"]'), [0.5, 0.5], [3, 3]);
+  await e.fits();
+  await shot(page, "tablet-crop");
+  await e.tap("Done");
+  const cropped = await e.size();
+  assert(cropped[0] < full[0] * 0.95 && cropped[1] < full[1] * 0.95, `crop ${full} to ${cropped}`);
+  await e.tap("Crop and turn");
+  await e.tap("1:1");
+  await e.tap("Done");
+  const square = await e.size();
+  assert(Math.abs(square[0] - square[1]) < 3, `${square}`);
+
+  // Paint and lasso limit a layer, also after a turn and with a border.
+  await e.tap("Crop and turn");
+  await e.tap("Quarter turn");
+  await page.locator("#frame").fill("0.5");
+  await e.tap("Done");
+  await e.show("layers");
+  await e.tap("Add layer");
+  await page.locator("#pop").getByRole("button", { name: "Single colour" }).click();
+  assert.equal((await e.layers())[0], "Single colour");
+  const plain = [await e.at(0.35, 0.35), await e.at(0.7, 0.7)];
+  await page.locator("#effect-negative").check();
+  await e.tap("Paint the layer in");
+  await e.fits();
+  await e.drag(page.locator("#sheet"), [0.3, 0.35], [0.4, 0.35]);
+  const painted = [await e.at(0.35, 0.35), await e.at(0.7, 0.7)];
+  await shot(page, "tablet-paint");
+  assert(painted[0] > plain[0] + 60, `${plain} to ${painted}`);
+  await e.tap("Lasso");
+  await e.drag(page.locator("#sheet"), [0.6, 0.6], [0.8, 0.6], [0.8, 0.8], [0.6, 0.8]);
+  await e.tap("Done");
+  const inside = await e.at(0.7, 0.7);
+  assert(inside > plain[1] + 60, `${plain[1]} to ${inside}`);
+  await shot(page, "tablet-lasso");
+
+  // A saved look returns the layers without the paint.
+  await e.show("base");
+  await e.tap("Save this look");
+  await page.getByLabel("Name", { exact: true }).fill("Mine");
+  await page.locator("#pop").getByRole("button", { name: "Save" }).click();
+  await e.tap("Reset to automatic");
+  await e.tap("Mine");
+  assert.equal((await e.layers()).length, 0);
+  assert((await e.passes()).length === 9);
+
+  // Comparison with the picture as opened while the button is held.
+  await page.locator("#compare").focus();
+  await page.keyboard.down("Space");
+  assert(await page.locator("#before").isVisible());
+  await page.keyboard.up("Space");
+  assert(!(await page.locator("#before").isVisible()));
+
+  // The tablet turns.
+  await page.setViewportSize({ width: 854, height: 1280 });
+  for (const panel of ["levels", "curves", "hyperbolic", "layers", "actions", "base", "history", "info"]) {
+    if ((await page.locator(`[data-panel=${panel}]`).getAttribute("aria-expanded")) !== "true") await e.show(panel);
+    await e.idle();
+    await e.fits();
+    await shot(page, `upright-${panel}`);
+  }
+  await page.context().close();
+}
+
+/** Mouse and keyboard, with the fixed panels of a large screen. */
+async function computer(file) {
+  const page = await window({ viewport: { width: 1440, height: 900 } });
+  const e = editor(page);
+  await open(page, file);
+  await e.fits();
+  await page.getByRole("button", { name: "Stretch by hand" }).click();
+  await e.idle();
+  assert.equal(await page.locator("#dock section").count(), 3);
+  await page.getByRole("button", { name: "Arcsinh 10:" }).click();
+  await page.locator(".graph canvas").focus();
+  await page.keyboard.press("Shift+Enter");
+  assert.equal(await page.locator("section.levels").count(), 1);
+  await page.keyboard.press("u");
+  await e.idle();
+  await page.locator(".track .h0").focus();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await e.passes(), ["As recorded", "1. Curves", "2. Levels", "3. Levels"]);
+  await page.keyboard.press("Control+z");
+  await e.idle();
+  assert.equal((await e.passes()).length, 3);
+  await page.keyboard.press("Control+Shift+z");
+  await e.idle();
+  assert.equal((await e.passes()).length, 4);
+  // The colour under the mouse.
+  await page.locator("#stage").hover();
+  assert.match(await page.locator("#dock .val").first().textContent(), /R \d+G \d+B \d+\d+, \d+/);
+  await shot(page, "computer");
+  await e.fits();
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.locator("#side").getByRole("button", { name: "Make stars smaller" }).click();
+  await e.idle();
+  await page.locator("#effect-size").waitFor();
+  await e.fits();
+  await shot(page, "computer-wide");
+  // The edits come back after the page was closed.
+  const kept = await e.pixels();
+  await page.reload();
+  await page.getByText("Continue with last picture").click();
+  await e.idle();
+  assert.equal(await e.pixels(), kept);
+  await page.context().close();
+}
 
 /** Header values and pixels of a FITS file. */
 function fits(bytes) {
@@ -75,216 +415,36 @@ try {
   await visible(page, "not in the selection");
   await page.setInputFiles("#again", photos);
   await page.locator("#result").waitFor({ timeout: 120_000 });
-  await visible(page, `Made from ${raw.length - 1} of ${raw.length} photos`);
-  await page.waitForFunction(() => document.querySelector("#busy").textContent === "" && document.querySelector("#view").width > 300);
+  let e = editor(page);
+  await e.idle();
   console.log(`resumed at ${complete}% of stacking`);
   await shot(page, "result");
+  assert.match(await page.locator("#facts").textContent(), new RegExp(`Made from ${raw.length - 1} of ${raw.length} photos`));
   assert.match(await page.locator("#result-rejects").textContent(), /broken\.dng: Not a readable RAW photo/);
 
-  // A slider changes the picture, and reset restores it.
-  const pixels = () => page.evaluate(async () => {
-    const c = document.querySelector("#view");
-    const hash = await crypto.subtle.digest("SHA-256", c.getContext("2d").getImageData(0, 0, c.width, c.height).data);
-    return [...new Uint8Array(hash)].join();
-  });
-  const idle = () => page.waitForFunction(() => document.querySelector("#busy").textContent === "");
-  const automatic = await pixels();
-  await page.getByRole("tab", { name: "Light" }).click();
+  // A base slider changes the picture. Undo, redo and reset work.
+  await page.getByRole("button", { name: "Automatic The app" }).click();
+  const automatic = await e.pixels();
   await page.locator("#stretch").fill("0.9");
-  await idle();
-  const lifted = await pixels();
+  const lifted = await e.pixels();
   assert.notEqual(lifted, automatic);
-  await shot(page, "light");
-  await page.getByRole("button", { name: "Undo" }).click();
-  await idle();
-  assert.equal(await pixels(), automatic);
-  await page.getByRole("button", { name: "Redo" }).click();
-  await idle();
-  assert.equal(await pixels(), lifted);
-  await page.getByText("Reset to automatic").click();
-  await idle();
-  assert.equal(await pixels(), automatic);
-
-  // Histogram: a dragged black point darkens the picture, one colour changes alone, undo returns.
-  const average = () => page.evaluate(() => {
-    const c = document.querySelector("#view");
-    const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
-    const sum = [0, 0, 0];
-    d.forEach((v, i) => i % 4 < 3 && (sum[i % 4] += v));
-    return sum.map((v) => (v * 4) / d.length);
-  });
-  await page.getByText("Reset to automatic").click();
-  await idle();
-  const plain = await average();
-  await page.getByRole("tab", { name: "Histogram" }).click();
-  await page.getByRole("button", { name: "Zoom shadows" }).click();
-  await page.evaluate(() => scrollTo(0, 0));
-  const point = await page.locator(".point").first().boundingBox();
-  const [px, py] = [point.x + point.width / 2, point.y + 12];
-  await page.mouse.move(px, py);
-  await page.mouse.down();
-  await page.mouse.move(px + 80, py, { steps: 4 });
-  await page.mouse.up();
-  await idle();
-  await shot(page, "histogram");
-  assert(Number(await page.locator("#level-0").inputValue()) > 0.03);
-  const dark = await average();
-  assert(dark.every((v, c) => v < plain[c] - 3), `${plain} to ${dark}`);
-  await page.evaluate(() => scrollTo(0, 0));
-  await page.getByRole("button", { name: "Undo" }).click();
-  await page.getByRole("button", { name: "Red", exact: true }).click();
-  await idle();
-  await page.locator("#level-1").fill("0.3");
-  // A picture update that ends now must not remove the typed number.
-  const update = () => page.evaluate(() => document.querySelector("#clipping").click());
-  await update();
-  await idle();
-  assert.equal(await page.locator("#level-1").inputValue(), "0.3");
-  await update();
-  await page.locator("#level-1").blur();
-  await idle();
-  const red = await average();
-  assert(red[0] > plain[0] + 5 && Math.abs(red[1] - plain[1]) < 0.1 && Math.abs(red[2] - plain[2]) < 0.1, `${plain} to ${red}`);
-  await shot(page, "histogram-red");
-  await page.getByText("Reset to automatic").click();
-  await idle();
-
-  // Crop with a handle. The full picture returns while the crop tool is open.
-  const size = () => page.evaluate(() => [document.querySelector("#view").width, document.querySelector("#view").height]);
-  const full = await size();
-  await page.getByRole("tab", { name: "Crop" }).click();
-  const corner = await page.locator('[data-corner="lt"]').boundingBox();
-  await page.mouse.move(corner.x + corner.width / 2, corner.y + corner.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(corner.x + 90, corner.y + 90, { steps: 4 });
-  await page.mouse.up();
-  await shot(page, "crop");
-  await page.getByRole("tab", { name: "Sky" }).click();
-  await idle();
-  const cropped = await size();
-  assert(cropped[0] < full[0] * 0.95 && cropped[1] < full[1] * 0.95, `crop ${full} to ${cropped}`);
-  await shot(page, "sky");
-  await page.getByText("Reset to automatic").click();
-  await idle();
-  assert.deepEqual(await size(), full);
-  assert.equal(await pixels(), automatic);
-
-  // Layers: an action adds layers, and each one can be hidden, moved, changed and deleted.
-  const layerNames = () => page.locator(".layer-name").allTextContents();
-  await page.getByRole("tab", { name: "Layers" }).click();
-  await page.locator("#add-action").selectOption("Lighten nebulae, dim stars");
-  await idle();
-  assert.deepEqual(await layerNames(), ["Dimmer stars", "Lighter nebulae"]);
-  const acted = await pixels();
-  assert.notEqual(acted, automatic);
-  await page.getByRole("button", { name: "Hide Dimmer stars" }).click();
-  await page.getByRole("button", { name: "Hide Lighter nebulae" }).click();
-  await idle();
-  assert.equal(await pixels(), automatic);
-  await page.getByRole("button", { name: "Move up Lighter nebulae" }).click();
-  assert.deepEqual(await layerNames(), ["Lighter nebulae", "Dimmer stars"]);
-  // The history returns to any step.
-  await page.locator("#history summary").click();
-  await page.locator("#steps").getByRole("button", { name: "Lighten nebulae, dim stars" }).click();
-  await idle();
-  assert.equal(await pixels(), acted);
-  await shot(page, "layers");
-  await page.locator("#history summary").click();
-  await page.getByRole("button", { name: "Delete Dimmer stars" }).click();
-  await page.getByRole("button", { name: "Delete Lighter nebulae" }).click();
-  await idle();
-  assert.equal(await pixels(), automatic);
-
-  // Curves: a preset, a dragged point, and the picker makes a tinted sky neutral.
-  await page.locator("#add-layer").selectOption("curves");
-  await page.locator("#curve-preset").selectOption("Lighter");
-  await idle();
-  const lighter = await average();
-  assert(lighter.every((v, c) => v > plain[c] + 5), `${plain} to ${lighter}`);
-  await page.getByRole("button", { name: "Clear", exact: true }).click();
-  // Below the picture, which stays at the top.
-  await page.locator(".curve canvas").evaluate((c) => c.scrollIntoView({ block: "end" }));
-  const chart = await page.locator(".curve canvas").boundingBox();
-  await page.mouse.move(chart.x + chart.width / 4, chart.y + (chart.height * 3) / 4);
-  await page.mouse.down();
-  await page.mouse.move(chart.x + chart.width / 4, chart.y + chart.height / 2, { steps: 4 });
-  await page.mouse.up();
-  await idle();
-  assert(Math.abs(Number(await page.locator("#curve-1").inputValue()) - 0.5) < 0.03);
-  await shot(page, "curves");
-  await page.getByRole("button", { name: "Clear", exact: true }).click();
-  await page.locator(".layer-editor").getByRole("button", { name: "Red", exact: true }).click();
-  await page.locator("#curve-preset").selectOption("Lighter");
-  await idle();
-  const tinted = await average();
-  assert(tinted[0] > tinted[1] + 5);
-  await page.locator("#add-layer").selectOption("levels");
-  await page.getByRole("button", { name: "Pick sky" }).click();
-  await page.evaluate(() => scrollTo(0, 0));
-  const sheet = await page.locator("#sheet").boundingBox();
-  const spot = [sheet.x + sheet.width * 0.3, sheet.y + sheet.height * 0.3];
-  await page.mouse.click(...spot);
-  await page.waitForFunction(() => document.querySelector("#steps").textContent.includes("pick black"));
-  await idle();
-  const picked = await average();
-  assert(Math.abs(picked[0] - picked[1]) < 0.4 * (tinted[0] - tinted[1]), `${tinted} to ${picked}`);
-
-  // A painted mask limits a layer to the stroke, also after a turn and with a border.
-  await page.getByText("Reset to automatic").click();
-  await page.getByRole("tab", { name: "Crop" }).click();
-  await page.getByRole("button", { name: "Turn right" }).click();
-  await page.locator("#frame").fill("0.5");
-  await page.getByRole("tab", { name: "Layers" }).click();
-  await idle();
-  const at = (x, y) => page.evaluate(([x, y]) => {
-    const c = document.querySelector("#view");
-    const d = c.getContext("2d").getImageData(c.width * x - 5, c.height * y - 5, 10, 10).data;
-    return d.filter((_, i) => i % 4 < 3).reduce((a, b) => a + b, 0) / 300;
-  }, [x, y]);
-  const old = [await at(0.35, 0.35), await at(0.7, 0.7)];
-  await page.locator("#add-layer").selectOption("curves");
-  await page.locator("#curve-preset").selectOption("Negative");
-  await page.getByRole("button", { name: "Paint in" }).click();
-  await idle();
-  await page.evaluate(() => scrollTo(0, 0));
-  const turned = await page.locator("#sheet").boundingBox();
-  await page.mouse.move(turned.x + turned.width * 0.3, turned.y + turned.height * 0.35);
-  await page.mouse.down();
-  await page.mouse.move(turned.x + turned.width * 0.4, turned.y + turned.height * 0.35, { steps: 5 });
-  await page.mouse.up();
-  await idle();
-  await shot(page, "painted");
-  const fresh = [await at(0.35, 0.35), await at(0.7, 0.7)];
-  assert(fresh[0] > old[0] + 100 && Math.abs(fresh[1] - old[1]) < 1, `${old} to ${fresh}`);
-
-  // A saved look returns the layers without the paint.
-  await page.getByRole("tab", { name: "Looks" }).click();
-  await page.locator("#look-name").fill("Mine");
-  await page.getByRole("button", { name: "Save look" }).click();
-  await page.getByText("Reset to automatic").click();
-  await page.getByRole("button", { name: "Mine", exact: true }).click();
-  await idle();
-  assert((await average()).every((v) => v > 100));
-  await page.getByText("Reset to automatic").click();
-  await idle();
-  assert.equal(await pixels(), automatic);
-
-  // Comparison with one photo while the button is held.
-  await page.locator("#compare").focus();
-  await page.keyboard.down("Space");
-  assert(await page.locator("#before").isVisible());
-  await shot(page, "compare");
-  await page.keyboard.up("Space");
-  assert(!(await page.locator("#before").isVisible()));
+  await shot(page, "base");
+  await e.tap("Undo");
+  assert.equal(await e.pixels(), automatic);
+  await e.tap("Redo");
+  assert.equal(await e.pixels(), lifted);
+  await e.tap("Reset to automatic");
+  assert.equal(await e.pixels(), automatic);
+  await e.fits();
 
   // Files.
   const save = async (kind) => {
-    const [download] = await Promise.all([page.waitForEvent("download"), page.locator(`[data-kind=${kind}]`).click()]);
+    await page.locator("#save").click();
+    const [download] = await Promise.all([page.waitForEvent("download"), page.locator(`#pop [data-kind=${kind}]`).click()]);
     return readFileSync(await download.path());
   };
   const jpeg = await save("jpeg");
   assert.equal(jpeg.readUInt16BE(0), 0xffd8);
-  await page.getByText("Files for other editors").click();
   const tiff = await save("tiff");
   const web = fits(await save("fits")), cli = fits(readFileSync(reference));
   assert.deepEqual(web.header, cli.header);
@@ -298,32 +458,35 @@ try {
   console.log(`difference from the command line: median ${typical.toExponential(1)}, 99.9% ${high.toExponential(1)} of the noise`);
   assert(typical < 0.001 && high < 0.5);
 
+  await page.getByRole("button", { name: "File", exact: true }).click();
+  await page.getByRole("button", { name: "Picture information" }).click();
   await page.getByText("Technical report").click();
   assert.match(await page.locator("#report").textContent(), /"camera"/);
+  await page.getByRole("button", { name: "Close", exact: true }).click();
 
   // The files open again as pictures: a JPEG, a 16-bit TIFF, the FITS stack and one RAW photo.
   const outputs = mkdtempSync(join(tmpdir(), "astro-files-"));
   const fitsFile = await save("fits");
   for (const [name, bytes] of [["a.jpg", jpeg], ["b.tif", tiff], ["c.fits", fitsFile], ["d.dng", readFileSync(photos.find((p) => p.endsWith(".dng") && !p.endsWith("broken.dng")))]]) {
     writeFileSync(join(outputs, name), bytes);
-    // An open layer of the last picture must not stop the next one.
-    await page.getByRole("tab", { name: "Layers" }).click();
-    await page.locator("#add-layer").selectOption("curves");
-    await page.locator("#layer-opacity").waitFor();
-    await idle();
-    await page.getByText("Open another picture").click();
-    await page.setInputFiles("#picture", join(outputs, name));
-    await visible(page, `${name}, `);
-    await idle();
-    assert.equal(await page.locator(".layer-name").count(), 0);
+    // An open pass of the last picture must not stop the next one.
+    await page.locator("[data-panel=curves]").click();
+    await page.getByRole("button", { name: "Arcsinh 10:" }).click();
+    await open(page, join(outputs, name));
+    assert.equal(await page.locator("#passes li").count(), 1);
     await shot(page, `open-${name}`);
   }
-  await page.getByRole("button", { name: "Nebula" }).click();
-  await idle();
+  await page.getByRole("button", { name: "Automatic The app" }).click();
+  await page.getByRole("button", { name: "Nebula Small" }).click();
+  await editor(page).idle();
   assert.equal((await save("jpeg")).readUInt16BE(0), 0xffd8);
-  await page.getByText("Open another picture").click();
+  await page.getByRole("button", { name: "File", exact: true }).click();
+  await page.getByRole("button", { name: "Start page" }).click();
   await page.setInputFiles("#picture", photos.find((p) => p.endsWith("broken.dng")));
   await visible(page, "This file could not be opened");
+
+  await tablet(join(outputs, "c.fits"));
+  await computer(join(outputs, "b.tif"));
 
   // The installed app opens the last picture without a network.
   await page.evaluate(() => navigator.serviceWorker.ready);
@@ -332,10 +495,12 @@ try {
   await server.close();
   page = await visit();
   await page.getByText("Continue with last picture").click();
-  await visible(page, "d.dng, ");
+  await page.locator("#name").getByText("d.dng").waitFor();
+  await editor(page).idle();
   assert.deepEqual(errors, []);
   console.log("passed");
 } finally {
   await context.close();
+  await browser.close();
   await server.close().catch(() => {});
 }

@@ -63,7 +63,7 @@ async function save(dir: string, name: string, count: number, part: (i: number) 
       // In steps, because the browser copies each block before it writes.
       for (let from = 0; from < bytes.length; from += 2 * CHUNK) {
         const block = bytes.subarray(from, from + 2 * CHUNK);
-        if (file.write(block, { at: at + from }) !== block.length) throw new Error("The phone storage is full.");
+        if (file.write(block, { at: at + from }) !== block.length) throw new Error("The storage of this device is full.");
       }
       at += bytes.length;
     }
@@ -201,6 +201,7 @@ const api = {
     return facts;
   },
   render: (look: string, layer?: number): ArrayBuffer => easel!.render(look, layer).buffer as ArrayBuffer,
+  stages: (look: string): ArrayBuffer => easel!.stages(look).buffer as ArrayBuffer,
   mask: (look: string, layer: number): ArrayBuffer => easel!.mask(look, layer).buffer as ArrayBuffer,
   sample: (look: string, layer: number, x: number, y: number): number[] => [...easel!.sample(look, layer, x, y)],
   /** Full-size file. Needs a fresh worker, because the memory of a worker never shrinks. */

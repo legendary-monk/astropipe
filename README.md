@@ -9,8 +9,29 @@ Status: early version. Tests use synthetic photos.
 ## Use
 
 1. Open one picture: JPEG, PNG, TIFF, FITS or RAW (DNG). A stack in TIFF or FITS keeps the most detail.
-2. Start from a look, then change the tools: sky, light, colour, stars, crop. Undo and redo work for every step.
-3. Save as JPEG or 16-bit TIFF.
+2. Choose "Stretch by hand" for a dark stack, or start from an automatic look.
+3. Make passes until the picture is right. Then use layers, actions and crop.
+4. Save as JPEG or 16-bit TIFF.
+
+The editor is designed for a tablet and a desktop browser. It also works on a phone.
+
+### Stretch in passes
+
+A faint object needs many small stretches. Each pass works on the result of the pass before it.
+
+1. Open Levels, Curves or Hyperbolic. The histogram shows the input of this pass, with zoom into the shadows.
+2. Set the pass. The picture shows the result, and the panel shows how much is lost to black and white.
+3. Press "Apply and next pass". Repeat.
+
+All passes stay in a strip below the picture. Open an old pass to change it; the later passes are calculated again. You can save levels, curves and hyperbolic settings as presets, and a full set of passes and layers as a look for other pictures.
+
+| Pass | Controls |
+|---|---|
+| Levels | Black, midtone, white and output, for all colours or one; sky, grey and white picker; automatic |
+| Curves | Points with typed values, arcsinh presets, one curve per colour |
+| Hyperbolic | Generalised hyperbolic stretch: strength, centre, and protection for shadows and highlights |
+
+### Tools for astrophotography
 
 | Tool | Why a general photo editor does not have it |
 |---|---|
@@ -27,15 +48,15 @@ Nothing is invented: there is no generative AI. The one decoration is the star s
 
 ### Layers
 
-A layer changes the picture below it and stays open to change. It has a strength, a blend mode and a mask. The mask acts on everything, stars, bright stars, nebulae, empty sky or bright areas, and you can paint it by hand.
+Each pass is a layer. A layer changes the picture below it and stays open to change. It has a strength, a blend mode and a mask. The mask acts on everything, stars, bright stars, nebulae, empty sky or bright areas. You can also paint it with a brush or draw it with the lasso.
 
 | Group | Layers |
 |---|---|
-| Light and colour | Curves (points, arcsinh presets, sky, grey and white picker), levels, colour, channel mixer, single colour |
+| Light and colour | Levels, curves, hyperbolic, colour, channel mixer, single colour |
 | Clean | Gradient removal, noise and colour blotches, banding, blue halos |
 | Shape | Sharpen or soften, star size and light, star spikes |
 
-Actions add ready-made layers, such as "Enhance nebulae, reduce stars" or "Hydrogen (Ha) false colour". The look "By hand" starts with the dark picture as recorded, for a stretch with your own curves. You can save your tools and layers as a look for other pictures. The history returns to any step.
+Actions add ready-made layers, such as "Enhance nebulae, reduce stars" or "Hydrogen (Ha) false colour". The history returns to any step, and a snapshot keeps a state by name.
 
 Limits of this version: one picture at a time, so no exposure blending and no colour picture from separate filter files. Also, the zoom shows a reduced preview. Pictures above 26 megapixels are reduced.
 

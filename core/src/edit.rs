@@ -40,7 +40,8 @@ pub struct Look {
     pub green: f32,
     /// Black point, midtone and white point from 0 to 1: for all colours, then red, green, blue.
     pub levels: [[f32; 3]; 4],
-    /// Keeps the light as recorded: no brightness curve and none of the tools that need one.
+    /// Keeps the light as recorded, also the brightness of the sky: no brightness curve and none
+    /// of the tools that need one.
     pub linear: bool,
     /// Further changes on top, from bottom to top.
     pub layers: Vec<Layer>,
@@ -79,8 +80,10 @@ impl Default for Look {
 
 /// Levels that change nothing.
 pub const NO_LEVELS: [f32; 3] = [0.0, 0.5, 1.0];
-/// Number of brightness steps in [`Picture::histogram`].
-pub const BINS: usize = 512;
+/// Number of brightness steps in a histogram. Enough for the narrow peak of an unstretched stack.
+pub const BINS: usize = 1 << 14;
+/// Longer side of the pictures from [`Preview::stages`].
+const STAGE: usize = 180;
 
 /// Finished picture, sRGB, 16 bits per channel, interleaved.
 pub struct Picture {
@@ -89,8 +92,6 @@ pub struct Picture {
     pub rgb: Vec<u16>,
     /// Pixels of the border on each side. Part of the size.
     pub border: usize,
-    /// Pixels per brightness step before the levels, for red, green and blue in turn.
-    pub histogram: Vec<u32>,
 }
 
 pub(crate) type Planes = [Vec<f32>; 3];
@@ -247,10 +248,9 @@ impl Edit {
     pub fn develop(self, look: &Look) -> Picture {
         let (w, h, scale) = (self.width, self.height, self.scale);
         let mut rgb = self.base(look);
-        let histogram = histogram(&rgb, &View::new(w, h, look));
         set_levels(&mut rgb, &look.levels);
         layers::apply(&look.layers, &mut rgb, w, h, scale);
-        cut(&rgb, w, h, look, histogram)
+        cut(&rgb, w, h, look)
     }
 
     /// Everything before the levels and the layers.
@@ -280,10 +280,17 @@ impl Edit {
         neutral_sky(&mut rgb);
         limit_green(&mut rgb, look.green.clamp(0.0, 1.0));
         warm(&mut rgb, look.warmth);
-        stretch(&mut rgb, (!look.linear).then_some(look.stretch), self.tone);
         if look.linear {
+            // The gradient removal took the sky away. Without it, the first black point has
+            // nothing to cut. Many stacks come with their sky at zero, and then half of its noise
+            // would be black. A finished picture returns to its display values.
+            let level = sky[1].mean() as f32;
+            let level = if self.finished.is_some() { level } else { level.max(5.0 * self.tone.noise) };
+            let show = if self.finished.is_some() { display } else { |v| v };
+            each_pixel(&mut rgb, |p| p.map(|v| show((v + level).clamp(0.0, 1.0))));
             return rgb;
         }
+        stretch(&mut rgb, look.stretch, self.tone);
         let pixels = |full: usize| (full as f32 / self.scale as f32).round().max(1.0) as usize;
         dim_stars(&mut rgb, w, h, look.starlight, pixels(7));
         shape_stars(&mut rgb, w, h, 1.6 * (1.0 - look.stars.clamp(0.0, 1.0)));
@@ -304,12 +311,11 @@ impl Edit {
         let mut rgb = self.planes;
         for (p, k) in rgb.iter_mut().zip(gain) {
             for v in p.iter_mut() {
-                let x = *v / k;
-                *v = if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+                *v = display(*v / k);
             }
         }
         let (w, h, look) = (self.width, self.height, Look::default());
-        cut(&rgb, w, h, &look, histogram(&rgb, &View::new(w, h, &look)))
+        cut(&rgb, w, h, &look)
     }
 
     /// The lens loss is known, so the corner correction has an effect.
@@ -335,6 +341,11 @@ impl Picture {
         }
         out
     }
+}
+
+/// Linear light to display value.
+fn display(v: f32) -> f32 {
+    if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
 }
 
 /// Fixed pattern of values from 0 to 1 without visible structure.
@@ -629,11 +640,9 @@ const LIGHT_FLOOR: f32 = 0.1;
 /// Lifts the faint part with an arcsinh curve. All channels of a pixel get the same factor,
 /// so stars keep their colour.
 ///
-/// `None` only sets the black point and the white point.
-///
 /// The stack noise limits how far the curve may amplify. A cleaned sky looks perfectly
 /// even, but differences far below the noise mean nothing.
-fn stretch(rgb: &mut Planes, amount: Option<f32>, tone: Tone) {
+fn stretch(rgb: &mut Planes, amount: f32, tone: Tone) {
     let n = rgb[0].len();
     let light = |rgb: &Planes, i: usize| luminance([rgb[0][i], rgb[1][i], rgb[2][i]]);
     let mut sample: Vec<f32> = (0..n).step_by((n / 200_000).max(1)).map(|i| light(rgb, i)).collect();
@@ -648,9 +657,6 @@ fn stretch(rgb: &mut Planes, amount: Option<f32>, tone: Tone) {
     let black = sky - 4.0 * spread;
     let white = tone.white.min(1.0).max(sky + 40.0 * spread);
 
-    let Some(amount) = amount else {
-        return each_pixel(rgb, |p| p.map(|v| ((v - black) / (white - black)).clamp(0.0, 1.0)));
-    };
     let target = sky_target(amount);
     let level = (sky - black) / (white - black);
     // Curve strength that puts the sky at the target brightness.
@@ -808,6 +814,17 @@ impl View {
     }
 }
 
+/// Averages blocks of `k` x `k` pixels.
+fn average(plane: &[f32], w: usize, k: usize, sw: usize, sh: usize) -> Vec<f32> {
+    let mut out = vec![0f32; sw * sh];
+    for (y, row) in plane.chunks(w).take(sh * k).enumerate() {
+        for (o, block) in out[y / k * sw..][..sw].iter_mut().zip(row.chunks(k)) {
+            *o += block.iter().sum::<f32>() / (k * k) as f32;
+        }
+    }
+    out
+}
+
 fn histogram(rgb: &Planes, view: &View) -> Vec<u32> {
     let mut out = vec![0u32; 3 * BINS];
     for i in view.pixels() {
@@ -819,7 +836,7 @@ fn histogram(rgb: &Planes, view: &View) -> Vec<u32> {
 }
 
 /// Turns and crops the finished picture. Adds the border.
-fn cut(rgb: &Planes, w: usize, h: usize, look: &Look, histogram: Vec<u32>) -> Picture {
+fn cut(rgb: &Planes, w: usize, h: usize, look: &Look) -> Picture {
     let view = View::new(w, h, look);
     let (pw, ph) = view.size();
     let whole = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
@@ -827,7 +844,7 @@ fn cut(rgb: &Planes, w: usize, h: usize, look: &Look, histogram: Vec<u32>) -> Pi
     if border == 0 {
         let mut out = Vec::with_capacity(pw * ph * 3);
         view.pixels().for_each(|i| out.extend(rgb.iter().map(|p| whole(p[i]))));
-        return Picture { width: pw, height: ph, rgb: out, border, histogram };
+        return Picture { width: pw, height: ph, rgb: out, border };
     }
     let (width, height) = (pw + 2 * border, ph + 2 * border);
     let mut out = vec![whole(0.02); width * height * 3];
@@ -845,7 +862,7 @@ fn cut(rgb: &Planes, w: usize, h: usize, look: &Look, histogram: Vec<u32>) -> Pi
         let at = ((n / pw + border) * width + n % pw + border) * 3;
         (0..3).for_each(|c| out[at + c] = whole(rgb[c][i]));
     }
-    Picture { width, height, rgb: out, border, histogram }
+    Picture { width, height, rgb: out, border }
 }
 
 /// Fast repeated rendering of a small copy. Remembers the work below the layer in use, so a
@@ -856,9 +873,11 @@ pub struct Preview {
     below: Option<(Look, Planes)>,
 }
 
-/// A preview with the pixels per brightness step that the chosen layer receives.
+/// A preview with its histogram, and the histogram of what the chosen layer receives. A histogram
+/// holds the pixels per brightness step, for red, green and blue in turn.
 pub struct Shown {
     pub picture: Picture,
+    pub histogram: Vec<u32>,
     pub below: Vec<u32>,
 }
 
@@ -901,11 +920,27 @@ impl Preview {
         let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
         let view = View::new(w, h, look);
         let n = layer.unwrap_or(look.layers.len()).min(look.layers.len());
-        let first = histogram(self.base(look), &view);
         let mut rgb = self.below(look, n).clone();
         let below = histogram(&rgb, &view);
         layers::apply(&look.layers[n..], &mut rgb, w, h, scale);
-        Shown { picture: cut(&rgb, w, h, look, first), below }
+        let histogram = if n == look.layers.len() { below.clone() } else { histogram(&rgb, &view) };
+        Shown { picture: cut(&rgb, w, h, look), histogram, below }
+    }
+
+    /// Small pictures: before the layers, then after each layer. Without the border.
+    pub fn stages(&mut self, look: &Look) -> Vec<Picture> {
+        let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
+        let k = w.max(h).div_ceil(STAGE).max(1);
+        let (sw, sh) = (w / k, h / k);
+        let look = Look { frame: 0.0, ..look.clone() };
+        let mut rgb = self.base(&look).each_ref().map(|p| average(p, w, k, sw, sh));
+        set_levels(&mut rgb, &look.levels);
+        let mut out = vec![cut(&rgb, sw, sh, &look)];
+        for layer in &look.layers {
+            layers::apply(std::slice::from_ref(layer), &mut rgb, sw, sh, scale * k);
+            out.push(cut(&rgb, sw, sh, &look));
+        }
+        out
     }
 
     /// Share of a layer at each visible pixel, from 0 to 255, in reading order.
