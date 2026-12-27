@@ -31,6 +31,24 @@ With 60 photos, a limit of 2 sigma on one side keeps 98.0 to 98.4 % of the sampl
 
 `core/src/raster.rs` is the only place that converts between output pixels and sensor pixels.
 
+## Real photos
+
+Star signal against noise in green, and the time, against Sequator 1.6.2. The full table and its limits: [bench/README.md](../bench/README.md#real-photos-wide-lens-on-a-tripod).
+
+| Scene | astro-pipe | Sequator |
+|---|---|---|
+| Tree, 10 photos | **185**, **36 s** | 175, 42 s |
+| Farm machine, 9 photos | **148**, **35 s** | 144, 50 s |
+| Milky Way, 11 photos | **171**, 24 s | 158, **23 s** |
+| M13, 55 photos | **166**, **29 s** | 117, 42 s |
+
+Where we are not ahead:
+
+- Milky Way: our stars are 3.29 pixels wide in the centre, those of Sequator 3.14. The step "Sharpen" came later and is not measured on these photos.
+- M13: Siril is equal when it gets the same 37 photos. Our lead comes from the automatic choice of photos.
+- Finishing takes 10 to 15 seconds of the first three times. It is faster now with synthetic photos, and not measured again on these.
+- The settings for landscapes were tuned on the first two scenes. There is no real phone session.
+
 ## What we tested
 
 Depth is the total light of the faintest star that a perfect detector finds at 5 sigma. **Lower is better.** Scenes are synthetic with known truth: `cargo run --release -p astro-lab --example score`.
@@ -168,6 +186,6 @@ Overlap with the true mask (IoU) in the experiments: 0.96 to 0.99 for hills, for
 - Clouds: photos are left out or weighted, holes in the cloud are not used.
 - No mosaic.
 - Double size needs a lot of memory: a phone browser cannot hold it for a 12-megapixel photo.
-- The results of the steps "Star width", "Size" and "Horizon" are from synthetic photos only. They are not confirmed on real photos.
+- The results in "Star width", "Size" and "Horizon" are from synthetic photos only. They are not confirmed on real photos.
 - HEIC does not open.
 - JPEG photos work but have no true sensor noise model, so rejection is less exact. Hot pixels are removed from the sky, but stay in the landscape, where they look like lamps.

@@ -4,7 +4,7 @@ Stacking and editing for astrophotography in one app: from the photos of a night
 
 Web app: https://astro-pipe.vercel.app. Install it from the browser menu to use it without a network.
 
-Status: early version. Tests use synthetic photos and one real session.
+Status: early version. Tests use synthetic photos and four real sessions, none of them from a phone.
 
 ## Use
 
@@ -24,7 +24,9 @@ The editor is designed for a tablet and a desktop browser. It also works on a ph
 | Sky and landscape | Both sharp, without a hand-made mask. Paint a line to correct the border |
 | Star trails | Lines without gaps above a sharp landscape, with an optional comet effect |
 
-No settings are necessary. While the app works, the picture grows on the screen with the measured values of each photo, the fall of the noise and the path of the stars. After it, a table shows star width, roundness, sky, noise, stars and weight of each photo. There you leave photos out, choose the base photo, and stack again without a new measurement. Exact settings: outlier limits, size, star width, weights, and dark, flat and bias photos.
+No settings are necessary. While the app works, the picture grows on the screen with the measured values of each photo, the fall of the noise and the path of the stars. After it, a table shows star width, roundness, sky, noise, stars and weight of each photo. There you leave photos out, choose the base photo, and stack again without a new measurement. Exact settings: outlier limits, size (half, full, or double with drizzle), star width and weights.
+
+**Dark, flat and bias photos** have their own buttons below "Choose photos". Add them first, because the stack starts when you choose the photos. You can also add or change them later under "Stack again".
 
 Method and measurements: [docs/stacking.md](docs/stacking.md). Comparison with Siril, DeepSkyStacker, ASTAP and Sequator: [bench/README.md](bench/README.md).
 
@@ -58,7 +60,7 @@ All passes stay in a strip below the picture. Open an old pass to change it; the
 | Landscape brightness | Acts on the ground only |
 | Layers | Masks that find stars, nebulae or empty sky by themselves |
 
-Nothing is invented: there is no generative AI. The one decoration is the star spikes layer, which draws rays and says so.
+Nothing is invented: there is no generative AI. Two tools are decoration and say so: the star spikes layer draws rays, and star glow adds halos.
 
 ### Layers
 
@@ -73,7 +75,17 @@ Each pass is a layer. A layer changes the picture below it and stays open to cha
 
 Actions add ready-made layers, such as "Enhance nebulae, reduce stars" or "Hydrogen (Ha) false colour". The history returns to any step, and a snapshot keeps a state by name.
 
-Limits of this version: one picture at a time, so no exposure blending and no colour picture from separate filter files. Also, the zoom shows a reduced preview. Pictures above 26 megapixels are reduced.
+Limits of this version: one picture at a time, so no exposure blending and no colour picture from separate filter files. The editor works on a small copy and shows the real pixels of the picture when you zoom in. Pictures above 26 megapixels are reduced.
+
+More tools after the first stack:
+
+| Tool | What it does |
+|---|---|
+| Follow a comet | You mark the comet in two photos. The comet and the stars are both sharp |
+| Aligned photos | Saves each photo with the same position and brightness, for a time-lapse |
+| Star map | Finds the place of the picture in the sky without a network, and draws constellations, names, nebulae and a grid |
+| Deblur | Makes stars smaller and rounder, from their measured shape. No neural network |
+| Star glow | Decoration: a soft halo around bright stars |
 
 Stacking needs up to 2 GB of free storage for 12 MP photos.
 
