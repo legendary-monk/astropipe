@@ -12,6 +12,10 @@ use astro_core::landscape::Cues;
 use astro_core::linear::{Linear, Rect};
 use astro_core::session::{Job, Piece, Settings, Sums, Survey};
 use astro_core::stack::Pass;
+use astro_core::starmap::detect::{Ground, Plate};
+use astro_core::starmap::hints::Hints;
+use astro_core::starmap::solve::Spot;
+use astro_core::starmap::{self, Solution};
 use astro_core::{calibrate, export, import};
 use wasm_bindgen::prelude::*;
 
@@ -638,5 +642,83 @@ impl Easel {
     /// Average colour that a layer receives around a position in the uncut picture.
     pub fn sample(&mut self, look: &str, layer: usize, x: f32, y: f32) -> Outcome<Vec<f32>> {
         Ok(self.0.sample(&parse::<Look>(look)?, layer, x, y).to_vec())
+    }
+}
+
+// -------------------------------------------------------------------------------- star map
+
+/// What the start of a file tells about its direction and time, as JSON.
+#[wasm_bindgen]
+pub fn sky_hints(head: &[u8]) -> Outcome<String> {
+    json(&Hints::read(head))
+}
+
+/// Everything that the star map draws, from a solution of [`SkyFinder::find`].
+#[wasm_bindgen]
+pub fn sky_chart(solution: &str) -> Outcome<String> {
+    json(&parse::<Solution>(solution)?.chart())
+}
+
+/// Finds out where a picture points on the sky.
+#[wasm_bindgen]
+pub struct SkyFinder {
+    header: Linear,
+    plate: Option<Plate>,
+    plane: Vec<f32>,
+    stars: Vec<Spot>,
+    ground: Option<Ground>,
+}
+
+#[wasm_bindgen]
+impl SkyFinder {
+    /// Takes the header of a [`Master`].
+    #[wasm_bindgen(constructor)]
+    pub fn new(header: &str) -> Outcome<SkyFinder> {
+        let header = parse::<Stored<Linear>>(header)?.inner;
+        let plate = Some(Plate::new(header.width, header.height, &header.source));
+        Ok(SkyFinder { header, plate, plane: Vec::new(), stars: Vec::new(), ground: None })
+    }
+
+    /// Room for one plane of the picture. The same memory serves all planes.
+    pub fn plane(&mut self) -> Span {
+        self.plane.resize(self.header.width * self.header.height, 0.0);
+        span(&mut self.plane)
+    }
+
+    /// The room holds plane `i` now. Only the colours, 0 to 2, and the landscape, 6, matter.
+    pub fn add(&mut self, i: usize) {
+        if let Some(plate) = &mut self.plate {
+            plate.add(i, &self.plane);
+        }
+    }
+
+    /// Finds the stars. A picture of star trails has none, so a session can give the measurement of its
+    /// reference photo.
+    pub fn detect(&mut self, photo: Option<String>) -> Outcome<usize> {
+        self.plane = Vec::new();
+        if let Some(plate) = self.plate.take() {
+            (self.stars, self.ground) = plate.stars();
+        }
+        if let Some(photo) = photo {
+            let size = [self.header.width as f64, self.header.height as f64];
+            let ground = self.ground.as_ref();
+            let stars = parse::<Analysis>(&photo)?.stars.into_iter().map(|s| [s.x as f64, s.y as f64, s.flux as f64]);
+            self.stars = stars.filter(|s| ground.is_none_or(|g| !g.hides(s[0] / size[0], s[1] / size[1]))).collect();
+        }
+        Ok(self.stars.len())
+    }
+
+    /// `camera` is the one of the session, and `zoom` the size of the picture against the sensor. `deep`
+    /// holds the file with faint stars. Returns `{"solution": ...}` or `{"problem": ..., "text": ...}`.
+    pub fn find(&self, camera: Option<String>, zoom: f64, hints: &str, deep: Option<Vec<u8>>) -> Outcome<String> {
+        let camera = camera.map(|c| parse(&c)).transpose()?;
+        let camera = camera.map(|c| starmap::placed(&c, self.header.origin, zoom));
+        let mut hints: Hints = parse(hints)?;
+        hints.time = hints.time.or_else(|| self.header.source.meta.taken_at.clone());
+        let size = [self.header.width, self.header.height];
+        match starmap::find(&self.stars, size, camera, &hints, self.ground.clone(), deep.as_deref()) {
+            Ok(solution) => json(&serde_json::json!({ "solution": solution })),
+            Err(problem) => json(&serde_json::json!({ "problem": problem, "text": problem.to_string() })),
+        }
     }
 }
