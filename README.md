@@ -24,7 +24,7 @@ The editor is designed for a tablet and a desktop browser. It also works on a ph
 | Sky and landscape | Both sharp, without a hand-made mask. Paint a line to correct the border |
 | Star trails | Lines without gaps above a sharp landscape, with an optional comet effect |
 
-No settings are necessary. Expert options: outlier rejection, star width, weights, dark, flat and bias photos, a list with the measured values of each photo, and another stack without a new measurement.
+No settings are necessary. While the app works, the picture grows on the screen with the measured values of each photo, the fall of the noise and the path of the stars. After it, a table shows star width, roundness, sky, noise, stars and weight of each photo. There you leave photos out, choose the base photo, and stack again without a new measurement. Exact settings: outlier limits, size, star width, weights, and dark, flat and bias photos.
 
 Method and measurements: [docs/stacking.md](docs/stacking.md). Comparison with Siril, DeepSkyStacker, ASTAP and Sequator: [bench/README.md](bench/README.md).
 
@@ -68,7 +68,8 @@ Each pass is a layer. A layer changes the picture below it and stays open to cha
 |---|---|
 | Light and colour | Levels, curves, hyperbolic, colour, channel mixer, single colour |
 | Clean | Gradient removal, noise and colour blotches, banding, blue halos |
-| Shape | Sharpen or soften, star size and light, star spikes |
+| Nebula | Nebula (lifts, sharpens and colours it without the stars), bright core |
+| Shape | Sharpen or soften, stars (size, light, colour), star spikes |
 
 Actions add ready-made layers, such as "Enhance nebulae, reduce stars" or "Hydrogen (Ha) false colour". The history returns to any step, and a snapshot keeps a state by name.
 

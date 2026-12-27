@@ -18,10 +18,10 @@ use crate::landscape::trails::{Finish, Light};
 use crate::landscape::{Cues, Problem, SkyMask, Stroke, Tripod, demosaic, mask, relevel};
 use crate::linear::{Linear, Rect, covered_area};
 use crate::raster::Raster;
-use crate::register::{Kind, Plan, Reject, plan};
+use crate::register::{Kind, Placement, Plan, Reject, plan};
 use crate::sharpen::sharpen;
 use crate::skymap::cell_size;
-use crate::stack::{CLIP, Cell, Pass, Strip};
+use crate::stack::{CLIP, Cell, Glance, Pass, Strip};
 use crate::streaks::{self, Streak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -536,6 +536,23 @@ impl Piece {
         self.sky.as_ref().map(Strip::cover).unwrap_or_default()
     }
 
+    /// Small picture of this piece while the stack grows. `visits` is the number of photos in the
+    /// current visit, and `share` the part of the second visit that is done, zero in the first.
+    pub fn glance(&self, job: &Job, step: usize, visits: usize, share: f32) -> Glance {
+        let sky = self.sky.as_ref().map(|s| s.glance(step, share));
+        let ground = self.ground.as_ref().zip(job.level.as_ref());
+        let ground = ground.map(|(g, level)| g.glance(&job.plan, step, visits, share, level));
+        match (sky, ground) {
+            (Some(mut sky), Some(ground)) => {
+                let empty = sky.blocks.iter_mut().zip(ground.blocks).filter(|(b, _)| b.count.contains(&0.0));
+                empty.for_each(|(b, g)| (b.sum, b.count) = (g.sum, g.count));
+                sky
+            }
+            (Some(one), None) | (None, Some(one)) => one,
+            (None, None) => Glance::new(job.plan.width, self.y0, self.y1, step),
+        }
+    }
+
     /// First row inside `area` and the planes there, see [`Job::finish`].
     pub fn planes(&self, job: &Job, area: &Rect) -> (usize, Vec<Vec<f32>>) {
         let mut out = Vec::new();
@@ -584,6 +601,14 @@ fn bytes<T: Plain>(v: &mut [T]) -> &mut [u8] {
 }
 
 impl Job {
+    /// Path of the sky: the distance from the place `at` in the picture to the place where each photo
+    /// sees it. Nothing for a photo that is not in the stack.
+    pub fn path(&self, at: [f64; 2]) -> Vec<Option<[f64; 2]>> {
+        let plan = &self.plan;
+        let place = |p: &Placement| p.pose.map(&plan.camera, at).map(|p| [p[0] - at[0], p[1] - at[1]]);
+        plan.frames.iter().map(|f| f.as_ref().ok().and_then(place)).collect()
+    }
+
     /// The photo without its ground, for the sky stack.
     pub fn hide_ground(&self, frame: &mut Frame, i: usize) {
         if let (Some(land), true) = (&self.land, self.mode == Mode::Landscape) {

@@ -41,7 +41,7 @@ async function open(page, file) {
     await page.getByRole("button", { name: "File", exact: true }).click();
     await page.getByRole("button", { name: "Start page" }).click();
   }
-  await page.setInputFiles("#picture", file);
+  await page.setInputFiles("#files", file);
   await page.locator("#name").getByText(basename(file)).waitFor({ timeout: 90_000 });
   await editor(page).idle();
 }
@@ -136,14 +136,15 @@ async function landscape(folder, darks) {
     assert.equal(await page.locator("#note").getAttribute("hidden"), "", "the dark photos fit");
   };
   if (darks) {
-    await page.locator("#stacking").getByText("Expert options").click();
+    await page.locator("#stacking > summary").click();
+    await page.locator("#stacking").getByText("Exact settings").click();
     await page.setInputFiles("#first-dark", list(darks));
     await visible(page, `Dark photos: ${list(darks).length}`);
   }
   await shot(page, "stacking");
   await page.setInputFiles("#files", list(folder));
   // A second tab waits, because it would delete the files of the first one.
-  await visible(page, "Finding stars");
+  await visible(page, "Finding the stars");
   const second = await page.context().newPage();
   await second.goto(address);
   await visible(second, "open in another tab");
@@ -164,9 +165,10 @@ async function landscape(folder, darks) {
   await e.drag(page.locator("#border"), [0.3, 0.2], [0.5, 0.2]);
   await shot(page, "horizon");
   await e.tap("Done");
-  await page.getByRole("region", { name: "Stacking" }).getByText("Expert options").focus();
+  await page.getByRole("region", { name: "Stacking" }).getByText("Exact settings").focus();
   await page.keyboard.press("Enter");
-  assert(await page.locator("#again-rejection").isVisible());
+  await page.locator("#again-rejection").selectOption("exact");
+  await page.locator("#again-high").fill("4");
   // A stop in the second pass. The stack starts again from the measurement, and the edits stay.
   await page.locator("#restack").click();
   await visible(page, "Removing satellites");
@@ -178,7 +180,67 @@ async function landscape(folder, darks) {
   assert.equal(await page.locator("#land").inputValue(), "1");
   assert.notEqual(await e.at(0.4, 0.2), sky);
   await shot(page, "horizon-after");
+  await e.show("stack");
+  assert.equal(await page.locator("#again-high").inputValue(), "4");
+
+  // The user marks a comet in the first and the last photo, with a loupe for the exact place.
+  await page.locator("#comet").click();
+  const comet = page.getByRole("dialog", { name: "Mark the comet" }), follow = comet.getByRole("button", { name: "Follow the comet" });
+  await comet.getByText(/^frame0023\.dng, /).waitFor({ timeout: 60_000 });
+  assert(await follow.isDisabled());
+  for (const side of await comet.locator(".glass > canvas:first-child").all()) await e.drag(side, [0.4, 0.3], [0.5, 0.3]);
+  assert.equal(await comet.locator(".loupe:visible").count(), 2);
+  await shot(page, "comet");
+  await follow.click();
+  await visible(page, "The comet stays sharp");
   await page.context().close();
+}
+
+/** The screen while the app stacks: the picture grows, and the instruments show measured values. */
+async function live(page) {
+  await page.waitForFunction(() => /times lower/.test(document.querySelector("#noise-now").textContent) && document.querySelector("#drift-now").textContent);
+  const seen = await page.evaluate(() => {
+    const drawn = (id) => {
+      const c = document.querySelector(id), d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+      return d.filter((v, i) => i % 4 === 1 && v > 60).length / (d.length / 4);
+    };
+    return { picture: drawn("#live"), callouts: drawn("#callouts"), noise: parseFloat(document.querySelector("#noise-now").textContent), needle: !document.querySelector("#needle").hidden, wide: document.documentElement.scrollWidth <= innerWidth };
+  });
+  assert(seen.picture > 0.001 && seen.callouts > 0.0005 && seen.noise > 1.2 && seen.needle && seen.wide, JSON.stringify(seen));
+  // The keyboard reads the values of one photo.
+  await page.locator("#scale").focus();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("ArrowRight");
+  await page.waitForFunction(() => /star width \d\.\d+ px, sky/.test(document.querySelector("#scale").getAttribute("aria-valuetext")));
+  await page.locator("#scale").blur();
+}
+
+/** The table of all photos. Leaves three photos out and chooses the base photo. */
+async function table(page) {
+  await page.locator("#open-photos").click();
+  const box = page.getByRole("dialog", { name: "Photos" }), rows = box.locator(".list .line"), title = box.locator(".hd p");
+  const total = raw.length;
+  assert.equal(await rows.count(), total);
+  await title.getByText(`${total - 1} of ${total} in the stack`).waitFor();
+  // The widest stars come first, and an unreadable file comes last.
+  await box.getByRole("button", { name: "Star width" }).click();
+  const widths = (await box.locator('.v[data-key="width"]').allTextContents()).map(parseFloat);
+  assert(Number.isNaN(widths.pop()) && widths.every((v, i) => !i || v <= widths[i - 1]), `${widths}`);
+  // The worst ones by the chosen value go out, and come back.
+  for (const name of ["One photo more", "One photo more", "One photo more", "One photo less"]) await box.getByRole("button", { name }).click();
+  await title.getByText(`${total - 3} of ${total} in the stack`).waitFor();
+  assert.deepEqual(await rows.locator(".why").evaluateAll((all) => all.slice(0, 3).map((w) => w.textContent)), ["Left out by you", "Left out by you", ""]);
+  await rows.nth(5).getByRole("checkbox").click();
+  assert(!(await rows.nth(5).getByRole("checkbox").isChecked()));
+  await title.getByText(`${total - 4} of ${total} in the stack`).waitFor();
+  const base = rows.nth(8).getByRole("radio");
+  await base.click();
+  assert(await base.isChecked());
+  assert(await page.evaluate(() => document.querySelector(".photos").scrollWidth <= innerWidth));
+  await shot(page, "photos");
+  const name = await rows.nth(8).locator(".name b").textContent();
+  await box.getByRole("button", { name: "Close table" }).click();
+  return name;
 }
 
 /** A stretch by hand in many passes, and every tool, on a tablet. */
@@ -189,6 +251,16 @@ async function tablet(file) {
   await e.fits();
   await page.getByRole("button", { name: "Stretch by hand" }).click();
   const dark = await e.average();
+
+  // Sliders that need the automatic curve are not there. A button adds the layer that does the same.
+  await e.show("base");
+  assert(!(await page.locator("#stretch").isVisible()));
+  await page.getByRole("region", { name: "Base settings" }).getByRole("button", { name: "Bright cores" }).click();
+  await e.idle();
+  await e.show("layers");
+  assert.deepEqual(await e.layers(), ["Bright core", "Base"]);
+  await e.tap("Undo");
+  await e.show("curves");
 
   // Pass after pass: each one works on the result of the last one, and lifts the picture further.
   await page.getByRole("button", { name: "Arcsinh 100:" }).click();
@@ -302,19 +374,19 @@ async function tablet(file) {
 
   // An action adds layers. Each one can be hidden, moved, changed and deleted.
   await e.show("actions");
-  await e.tap("Lighten nebulae, dim stars");
+  await e.tap("Enhance nebulae, reduce stars");
   await e.idle();
   await e.show("layers");
-  const names = ["Dimmer stars", "Lighter nebulae", "Levels", "Levels", "Curves", "Levels", "Curves", "Base"];
+  const names = ["Smaller stars", "Nebula detail and colour", "Levels", "Levels", "Curves", "Levels", "Curves", "Base"];
   assert.deepEqual(await e.layers(), names);
   await e.fits();
   await shot(page, "tablet-layers");
   assert.notDeepEqual(await e.average(), before);
-  await e.tap("Hide Dimmer stars");
-  await e.tap("Hide Lighter nebulae");
+  await e.tap("Hide Smaller stars");
+  await e.tap("Hide Nebula detail and colour");
   assert.deepEqual(await e.average(), before);
   await e.tap("Move layer down");
-  assert.deepEqual((await e.layers()).slice(0, 2), ["Lighter nebulae", "Dimmer stars"]);
+  assert.deepEqual((await e.layers()).slice(0, 2), ["Nebula detail and colour", "Smaller stars"]);
   await page.locator(".ly .grab").first().scrollIntoViewIfNeeded();
   await e.drag(page.locator(".ls"), [0.95, 0.05], [0.95, 0.24]);
   assert.deepEqual((await e.layers()).slice(0, 2), names.slice(0, 2));
@@ -437,6 +509,7 @@ async function computer(file) {
   // The edits come back after the page was closed.
   const kept = await e.pixels();
   await page.reload();
+  await page.waitForFunction(() => document.querySelector("#shown").naturalWidth > 300);
   await page.getByText("Continue with last picture").click();
   await e.idle();
   assert.equal(await e.pixels(), kept);
@@ -462,9 +535,30 @@ try {
   let page = await visit();
   await shot(page, "home");
 
-  // One photo is not a session.
-  await page.setInputFiles("#files", photos.filter((p) => p.endsWith(".jpg")));
-  await visible(page, "Select at least 3 photos");
+  // The drawn example gets less noise with more photos.
+  const grain = () => page.evaluate(() => {
+    const c = document.querySelector("#example"), d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+    let sum = 0;
+    for (let i = 5; i < d.length; i += 4) sum += Math.abs(d[i] - d[i - 4]);
+    return sum;
+  });
+  await page.locator("#photos-in-example").fill("0");
+  const loud = await grain();
+  await page.locator("#photos-in-example").fill("8");
+  assert((await grain()) < 0.5 * loud);
+
+  // Two photos are not a session. The settings that differ stay readable while they are closed.
+  await page.setInputFiles("#files", photos.filter((p) => p.endsWith(".dng")).slice(1, 3));
+  await visible(page, "Two photos are too few");
+  await page.locator("#stacking > summary").click();
+  await page.locator("#stacking").getByText("Exact settings").click();
+  await page.locator("#first-rejection").selectOption("exact");
+  await page.locator("#first-size").selectOption({ index: 1 });
+  await page.getByText(/limits 5 and 5 sigma, half size/).waitFor();
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await shot(page, "settings");
+  await page.locator("#first-rejection").selectOption("standard");
+  await page.locator("#first-size").selectOption({ index: 0 });
 
   // Stop returns to the start without an error message.
   await page.setInputFiles("#files", photos);
@@ -474,19 +568,24 @@ try {
 
   // The browser ends the page in the middle of stacking.
   await page.setInputFiles("#files", photos);
-  await visible(page, "Stacking");
+  await visible(page, "Adding the photos");
   await page.waitForFunction(() => parseInt(document.querySelector("#count").textContent) > 50);
+  await live(page);
+  assert.match(await page.locator("#rejects").textContent(), /broken\.dng: Not a readable photo/);
   await shot(page, "work");
   await page.close({ runBeforeUnload: false });
 
   page = await visit();
-  await visible(page, "Unfinished session");
+  await visible(page, "Unfinished stack");
   await shot(page, "unfinished");
   const complete = Number((await page.locator("#unfinished-text").textContent()).match(/(\d+)%/)[1]);
   assert(complete > 0, "the checkpoint must hold part of the work");
   await page.setInputFiles("#again", photos.slice(0, 20));
   await visible(page, "not in the selection");
   await page.setInputFiles("#again", photos);
+  // The live view also works in the middle of a stack.
+  await page.waitForFunction(() => document.querySelector("#live").width > 400 && document.querySelector("#drift-now").textContent);
+  await shot(page, "resumed");
   await page.locator("#result").waitFor({ timeout: 120_000 });
   let e = editor(page);
   await e.idle();
@@ -543,6 +642,7 @@ try {
   await page.locator("#stretch").fill("0.3");
   await e.show("stack");
   await e.fits();
+  const base = await table(page);
   const again = page.getByRole("region", { name: "Stacking" });
   await again.getByText("Star trails", { exact: true }).click();
   await shot(page, "again");
@@ -551,7 +651,11 @@ try {
   await page.locator("#result").waitFor({ timeout: 120_000 });
   await e.idle();
   await shot(page, "trails");
-  assert.match(await page.locator("#facts").textContent(), /^Star trails\. /);
+  assert.match(await page.locator("#facts").textContent(), new RegExp(`^Star trails\\. Made from ${raw.length - 4} of ${raw.length} photos`));
+  await e.show("stack");
+  await page.locator("#open-photos").click();
+  assert(await page.getByRole("radio", { name: `Base photo ${base}` }).isChecked());
+  await page.getByRole("button", { name: "Close table" }).click();
   await e.show("base");
   assert.equal(await page.locator("#stretch").inputValue(), "0.3");
   assert(!(await page.locator("#stars").isVisible()), "trails have no star size");
@@ -573,7 +677,7 @@ try {
   assert.equal((await save("jpeg")).readUInt16BE(0), 0xffd8);
   await page.getByRole("button", { name: "File", exact: true }).click();
   await page.getByRole("button", { name: "Start page" }).click();
-  await page.setInputFiles("#picture", photos.find((p) => p.endsWith("broken.dng")));
+  await page.setInputFiles("#files", photos.find((p) => p.endsWith("broken.dng")));
   await visible(page, "This file could not be opened");
 
   if (process.env.LANDSCAPE) await landscape(process.env.LANDSCAPE, process.env.DARKS);

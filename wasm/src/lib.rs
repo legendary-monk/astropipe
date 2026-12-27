@@ -91,6 +91,25 @@ impl Raw {
         out.extend(picture.rgba);
         Ok(out)
     }
+
+    /// Small picture of the photo as it is: width, height and the size of a block, then red, green and
+    /// blue. Each value is one sensor pixel, the first of its colour in the block. `side` is the
+    /// longest side of the picture.
+    pub fn glance(&self, side: usize) -> Vec<f32> {
+        let f = &self.0;
+        // An even step meets the same colours in all blocks.
+        let step = f.width.max(f.height).div_ceil(side.max(1)).next_multiple_of(2);
+        let (w, h) = (f.width / step, f.height / step);
+        let place = [0, 1, 2].map(|c| (0..4).find(|p| f.channel_at(p & 1, p >> 1) == c).unwrap_or(0));
+        let mut out = vec![w as f32, h as f32, step as f32];
+        out.reserve(3 * w * h);
+        for y in 0..h {
+            for x in 0..w {
+                out.extend(place.map(|p| f.data[(y * step + (p >> 1)) * f.width + x * step + (p & 1)]));
+            }
+        }
+        out
+    }
 }
 
 /// The common look for small pictures of all photos. `analyses` is the list for [`Engine::plan`].
@@ -105,6 +124,12 @@ pub fn photo_tone(analyses: &str, side: usize) -> Outcome<String> {
 #[wasm_bindgen]
 pub fn covered_area(job: &str, cover: &[f32]) -> Outcome<String> {
     json(&parse::<Job>(job)?.area(cover))
+}
+
+/// Path of the sky at a place in the picture: two numbers for each photo, see [`Job::path`]. NaN without a place in the stack.
+#[wasm_bindgen]
+pub fn sky_path(job: &str, x: f64, y: f64) -> Outcome<Vec<f64>> {
+    Ok(parse::<Job>(job)?.path([x, y]).into_iter().flat_map(|p| p.unwrap_or([f64::NAN; 2])).collect())
 }
 
 /// Joins calibration photos of all kinds.
@@ -344,6 +369,16 @@ impl Engine {
     /// Frees the current frame. The decoder needs the room.
     pub fn drop_frame(&mut self) {
         self.frame = None;
+    }
+
+    /// Small picture of a piece while the stack grows: first row and width in blocks of `step` pixels,
+    /// then red, green, blue and noise of each block. `share` is the part of the second pass that is
+    /// done, and nothing in the first.
+    pub fn glance(&self, piece: usize, step: usize, visits: usize, share: Option<f32>) -> Outcome<Vec<f32>> {
+        let small = self.piece(piece)?.glance(self.job()?, step, visits, share.unwrap_or(0.0));
+        let mut out = vec![small.first as f32, small.width as f32];
+        out.extend(small.values());
+        Ok(out)
     }
 
     pub fn cover(&mut self, piece: usize) -> Outcome<Vec<f32>> {
