@@ -1,23 +1,38 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use astro_core::calibrate::Kind;
 use astro_core::edit::{Edit, Look};
 use astro_core::export;
-use astro_pipe::{Options, run};
+use astro_core::session::{Mode, Rejection};
+use astro_pipe::{Options, calibration, run};
 
 const USAGE: &str = "\
-Usage: astro-pipe INPUT... [-o NAME]
+Usage: astro-pipe INPUT... [OPTIONS]
 
-INPUT is a RAW file or a folder with RAW files, in shooting order by name.
-Writes NAME.jpg and NAME.tif (finished) and NAME.fits (linear stack).
+INPUT is a photo or a folder with photos of one session: RAW, FITS, TIFF, JPEG or PNG.
+Writes NAME.jpg and NAME.tif (finished), NAME.fits and NAME-linear.tif (linear, 32 bits).
 
   -o NAME            output name without extension (default: stack)
+
+Stacking:
+  --mode M           auto (default), sky, landscape or trails
+  --reject R         off, standard (default) or strong: satellites and other outliers
+  --soft             lower noise, stars a little wider
+  --equal            the same weight for every photo
+  --comet            star trails become brighter from start to end
+  --dark PATH        dark photo or folder: same exposure and ISO, lens covered
+  --bias PATH        bias photo or folder: shortest exposure, lens covered
+  --flat PATH        flat photo or folder: evenly lit surface
+
+Editing:
   --stretch V        0 to 1, default 0.5
   --background V     0 to 1, default 1
   --colour V         0 to 1, default 0.5
   --noise V          0 to 1, default 0.5
-  --stars V          0 to 1, default 0.5";
+  --stars V          0 to 1, default 0.5
+  --land V           brightness of the landscape, 0 to 1, default 0.5";
 
 fn main() {
     if let Err(e) = start() {
@@ -30,6 +45,8 @@ fn start() -> Result<(), String> {
     let mut inputs = Vec::new();
     let mut name = PathBuf::from("stack");
     let mut look = Look::default();
+    let mut options = Options::default();
+    let mut calibrators = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -42,11 +59,52 @@ fn start() -> Result<(), String> {
                 name = value()?.into();
                 continue;
             }
+            "--mode" => {
+                options.settings.mode = match value()?.as_str() {
+                    "auto" => Mode::Auto,
+                    "sky" => Mode::Sky,
+                    "landscape" => Mode::Landscape,
+                    "trails" => Mode::Trails,
+                    m => return Err(format!("Unknown mode {m}")),
+                };
+                continue;
+            }
+            "--reject" => {
+                options.settings.rejection = match value()?.as_str() {
+                    "off" => Rejection::Off,
+                    "standard" => Rejection::Standard,
+                    "strong" => Rejection::Strong,
+                    m => return Err(format!("Unknown rejection {m}")),
+                };
+                continue;
+            }
+            "--soft" => {
+                options.settings.soft = true;
+                continue;
+            }
+            "--equal" => {
+                options.settings.equal = true;
+                continue;
+            }
+            "--comet" => {
+                options.settings.comet = true;
+                continue;
+            }
+            "--dark" | "--bias" | "--flat" => {
+                let kind = match arg.as_str() {
+                    "--dark" => Kind::Dark,
+                    "--bias" => Kind::Bias,
+                    _ => Kind::Flat,
+                };
+                calibrators.extend(files(value()?.into())?.into_iter().map(|f| (kind, f)));
+                continue;
+            }
             "--stretch" => &mut look.stretch,
             "--background" => &mut look.background,
             "--colour" => &mut look.colour,
             "--noise" => &mut look.noise,
             "--stars" => &mut look.stars,
+            "--land" => &mut look.land,
             a if a.starts_with('-') => return Err(format!("Unknown option {a}\n\n{USAGE}")),
             _ => {
                 inputs.push(PathBuf::from(arg));
@@ -56,33 +114,30 @@ fn start() -> Result<(), String> {
         *slot = value()?.parse().ok().filter(|v| (0.0..=1.0).contains(v)).ok_or("Sliders take a value from 0 to 1")?;
     }
 
-    let mut files = Vec::new();
+    let mut photos = Vec::new();
     for input in inputs {
-        if input.is_dir() {
-            let entries = std::fs::read_dir(&input).map_err(|e| format!("{}: {e}", input.display()))?;
-            let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-            found.sort();
-            files.extend(found);
-        } else {
-            files.push(input);
-        }
+        photos.extend(files(input)?);
     }
+    let files = photos;
     if files.is_empty() {
         return Err(USAGE.into());
     }
 
     let began = Instant::now();
-    let load = |i: usize| std::fs::read(&files[i]).map_err(|e| format!("{}: {e}", files[i].display()));
+    let read = |f: &Path| std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()));
+    options.calibration = calibration(calibrators.iter().map(|(kind, f)| Ok((*kind, read(f)?))))?;
+    let load = |i: usize| read(&files[i]);
     let progress = |step: &str, n: usize| {
         eprint!("\r{step} {n} of {}   ", files.len());
         let _ = std::io::stderr().flush();
     };
-    let session = run(files.len(), &load, &Options::default(), &progress)?;
+    let session = run(files.len(), &load, &options, &progress)?;
     eprintln!(
-        "\nStacked {} of {} frames in {:.1} s",
+        "\nStacked {} of {} photos in {:.1} s ({:?})",
         session.plan.accepted(),
         files.len(),
-        began.elapsed().as_secs_f32()
+        began.elapsed().as_secs_f32(),
+        session.mode
     );
     for (file, frame) in files.iter().zip(&session.plan.frames) {
         if let Err(reason) = frame {
@@ -92,6 +147,7 @@ fn start() -> Result<(), String> {
 
     let began = Instant::now();
     let fits = export::fits(&session.linear);
+    let linear = export::tiff32(&session.linear);
     let picture = Edit::new(session.linear).develop(&look);
     let save = |extension: &str, bytes: Vec<u8>| {
         let path = name.with_extension(extension);
@@ -100,6 +156,20 @@ fn start() -> Result<(), String> {
     save("jpg", export::jpeg(&picture)?)?;
     save("tif", export::tiff(&picture))?;
     save("fits", fits)?;
-    eprintln!("Edited in {:.1} s: {}.jpg, .tif, .fits", began.elapsed().as_secs_f32(), name.display());
+    let mut path = name.clone().into_os_string();
+    path.push("-linear.tif");
+    std::fs::write(&path, linear).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!("Edited in {:.1} s: {}.jpg, .tif, .fits, -linear.tif", began.elapsed().as_secs_f32(), name.display());
     Ok(())
+}
+
+/// The file itself, or all files of a folder in the order of their names.
+fn files(input: PathBuf) -> Result<Vec<PathBuf>, String> {
+    if !input.is_dir() {
+        return Ok(vec![input]);
+    }
+    let entries = std::fs::read_dir(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    found.sort();
+    Ok(found)
 }

@@ -168,7 +168,7 @@ impl Job {
 
     /// Errors of the sensor. The offsets below a landscape would hold its texture.
     pub fn defects(&self, sensor: SensorStats) -> Defects {
-        let mut defects = sensor.finish(self.plan.moving(), self.plan.certainty());
+        let mut defects = sensor.finish(self.plan.moving(), self.plan.certainty(), self.plan.rounded());
         if let Some(land) = &self.land {
             land.mask.free_offsets(&mut defects.offset, self.plan.width, cell_size(self.plan.width));
         }
@@ -237,10 +237,11 @@ impl Job {
         let (w, h) = (plan.width, plan.height);
         let grain = plan.frames[plan.reference].as_ref().map(|p| p.grain).unwrap_or_default();
         let frames = plan.accepted().max(1) as f32;
-        let noise = |_: usize, v: f32| (grain.variance(v, 0.9) / frames).sqrt();
+        let noise = |c: usize, v: f32| (grain[c].variance(v, 0.9) / frames).sqrt();
         let rgb = demosaic::careful(&mosaic, w, h, plan.source.pattern, plan.source.wb, noise);
         drop(mosaic);
-        let variance = [0, 1, 2].map(|c| rgb[c].iter().zip(&weight).map(|(v, n)| grain.variance(*v, 0.9) / n).collect());
+        let variance =
+            [0, 1, 2].map(|c| rgb[c].iter().zip(&weight).map(|(v, n)| grain[c].variance(*v, 0.9) / n).collect());
         let alpha = compose::matte(&land.mask, &rgb, w, h);
         (rgb, alpha, compose::mean_level(plan), variance)
     }
@@ -268,6 +269,7 @@ impl Job {
             }
         }
         out.rgb = joined;
+        out.level = mean.map(|m| m.mean());
         out.land = alpha.into_iter().map(|a| 1.0 - a).collect();
     }
 
@@ -284,6 +286,7 @@ impl Job {
         }
         compose::to_sky_zero(&mut out.rgb, plan, &mean, [0.0; 2]);
         out.variance = variance;
+        out.level = mean.map(|m| m.mean());
         out.trails = true;
         if land.mask.has_ground() {
             out.land = alpha.into_iter().map(|a| 1.0 - a).collect();
@@ -350,6 +353,17 @@ impl Piece {
 
     /// Adds photo `i` after [`Job::prepare`]. `sky` is the same photo after [`Job::hide_ground`].
     pub fn visit(&mut self, job: &Job, frame: &Frame, sky: &Frame, i: usize, pass: Pass) {
+        self.visit_ground(job, frame, i, pass);
+        self.visit_sky(job, sky, i, pass);
+    }
+
+    pub fn visit_sky(&mut self, job: &Job, sky: &Frame, i: usize, pass: Pass) {
+        if let (Some(strip), Ok(place)) = (&mut self.sky, &job.plan.frames[i]) {
+            strip.visit(sky, &job.plan, place, pass);
+        }
+    }
+
+    pub fn visit_ground(&mut self, job: &Job, frame: &Frame, i: usize, pass: Pass) {
         let plan = &job.plan;
         let Ok(place) = &plan.frames[i] else { return };
         if let (Some(ground), Some(land), Some(mean)) = (&mut self.ground, &job.land, &self.mean)
@@ -359,9 +373,6 @@ impl Piece {
             let fade = if job.settings.comet { ((rank + 1) as f32 / plan.frames.len() as f32).powf(1.5) } else { 1.0 };
             let view = View { place, rank, shift: land.tripod.shift[i], extra, fade };
             ground.visit(frame, plan, &view, pass);
-        }
-        if let Some(strip) = &mut self.sky {
-            strip.visit(sky, plan, place, pass);
         }
     }
 

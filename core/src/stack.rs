@@ -229,8 +229,7 @@ impl Strip {
                     let t = (y - by) as f32 / BLOCK as f32;
                     let mix = |p: f32, q: f32| p + (q - p) * t;
                     let left: [f32; 7] = std::array::from_fn(|i| mix(a.slow[i], c.slow[i]));
-                    let step: [f32; 7] =
-                        std::array::from_fn(|i| (mix(b.slow[i], d.slow[i]) - left[i]) / BLOCK as f32);
+                    let step: [f32; 7] = std::array::from_fn(|i| (mix(b.slow[i], d.slow[i]) - left[i]) / BLOCK as f32);
                     let start = (y - self.rows.0) * self.width + x0;
                     for i in 0..columns {
                         let at = |k: usize| left[k] + step[k] * i as f32;
@@ -257,7 +256,8 @@ impl Strip {
                         let (scale, weight) = (at(5), at(6));
                         for (c, [v, k, k2]) in sum.into_iter().enumerate() {
                             if k > 1e-4 {
-                                let s = Sample { v: v / k * scale - at(2 + c), w: count * weight * k, calm: k2 / (k * k) };
+                                let s =
+                                    Sample { v: v / k * scale - at(2 + c), w: count * weight * k, calm: k2 / (k * k) };
                                 op(&mut self.cells, start + i, c, s, a);
                             }
                         }
@@ -334,7 +334,10 @@ impl Plan {
                     let level = place.gradient[c].at(2.0 * p[0] / w - 1.0, 2.0 * p[1] / h - 1.0)
                         + self.camera_sky.at(c, p[0], p[1]);
                     let pass = self.source.transmission(c, p[0], p[1]) as f32;
-                    [place.grain.variance(level as f32, pass) * place.scale.powi(2), place.grain.gain * place.scale / pass]
+                    [
+                        place.grain[c].variance(level as f32, pass) * place.scale.powi(2),
+                        place.grain[c].gain * place.scale / pass,
+                    ]
                 })
             })
             .collect()
@@ -371,8 +374,8 @@ impl Corner {
         let pass = [0, 1, 2].map(|c| plan.source.transmission(c, p[0], p[1]) as f32);
         Some(Corner {
             slow: [p[0] as f32, p[1] as f32, sky(0), sky(1), sky(2), scale, place.weight / (veil * veil)],
-            dark: [0, 1, 2].map(|c| place.grain.variance(level[c] as f32, pass[c]) * scale * scale),
-            gain: pass.map(|pass| place.grain.gain * scale / pass),
+            dark: [0, 1, 2].map(|c| place.grain[c].variance(level[c] as f32, pass[c]) * scale * scale),
+            gain: [0, 1, 2].map(|c| place.grain[c].gain * scale / pass[c]),
             half: pass.map(|pass| 0.5 * frame.step() / pass * scale),
         })
     }

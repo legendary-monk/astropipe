@@ -1,6 +1,6 @@
 //! Finds satellite and aircraft trails in one frame, without any other frame.
 //!
-//! 1. Add each 2x2 Bayer block (white light, no colour pattern), subtract the local sky, divide by
+//! 1. Add blocks of whole Bayer periods (white light, no colour pattern), subtract the local sky, divide by
 //!    the noise, and limit to +-3 so that stars have little effect.
 //! 2. Fast Radon transform (Brady 1998; Nir, Zackay & Ofek 2018): sums along all straight lines of
 //!    32, 64, ... blocks. A trail far below the noise of one pixel stands out in the sum.
@@ -12,11 +12,15 @@ use crate::analyse::median;
 use crate::frame::Frame;
 use crate::register::Plan;
 
-/// Shortest line that counts, in blocks of 2x2 pixels.
+/// Shortest line that counts, in blocks.
 const SHORT: usize = 32;
 /// Line sums above this many deviations are candidates.
 const LIMIT: f32 = 8.0;
-const MOST: usize = 12;
+/// Lines that one search returns, and the number of searches.
+const MOST: usize = 6;
+const ROUNDS: usize = 2;
+/// Most blocks along the long side. Larger photos get larger blocks.
+const SIDE: usize = 800;
 
 /// Light of a satellite or an aircraft, in pixel coordinates of its frame.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -31,6 +35,8 @@ pub struct Streak {
 
 /// Plane of blocks with noise about 1.
 struct Plane {
+    /// Side of a block in pixels.
+    block: usize,
     w: usize,
     h: usize,
     v: Vec<f32>,
@@ -38,13 +44,12 @@ struct Plane {
 
 impl Plane {
     fn new(frame: &Frame) -> Plane {
-        let (w, h) = (frame.width / 2, frame.height / 2);
+        let block = 2 * (frame.width.max(frame.height) / 2).div_ceil(SIDE).max(1);
+        let (w, h) = (frame.width / block, frame.height / block);
         let mut v = vec![0f32; w * h];
         for (y, row) in v.chunks_mut(w).enumerate() {
-            let line = |k: usize| &frame.data[(2 * y + k) * frame.width..][..2 * w];
-            for (o, (a, b)) in row.iter_mut().zip(line(0).chunks(2).zip(line(1).chunks(2))) {
-                let sum = a[0] + a[1] + b[0] + b[1];
-                *o = if sum.is_finite() { sum } else { f32::NAN };
+            for line in frame.data[y * block * frame.width..].chunks(frame.width).take(block) {
+                row.iter_mut().zip(line.chunks(block)).for_each(|(o, b)| *o += b.iter().sum::<f32>());
             }
         }
         // Local level and noise in cells of 16 blocks. The median ignores stars.
@@ -62,7 +67,7 @@ impl Plane {
             let m = median(&mut buffer);
             // The mean around the median is exact also for whole numbers.
             buffer.iter_mut().for_each(|v| *v = (*v - m).abs());
-            let spread = (1.4826 * median(&mut buffer)).max(1.5 * frame.step());
+            let spread = (1.4826 * median(&mut buffer)).max(1.5 * frame.step() * (block / 2) as f32);
             let (mut sum, mut n) = (0f32, 0f32);
             for y in y0..(y0 + CELL).min(h) {
                 for v in v[y * w + x0..y * w + (x0 + CELL).min(w)].iter().filter(|v| (**v - m).abs() < 2.5 * spread) {
@@ -93,7 +98,7 @@ impl Plane {
                 *o = if z.is_finite() { z.clamp(-3.0, 3.0) } else { 0.0 };
             }
         }
-        Plane { w, h, v }
+        Plane { block, w, h, v }
     }
 
     fn turned(&self) -> Plane {
@@ -101,7 +106,7 @@ impl Plane {
         for (y, row) in self.v.chunks(self.w).enumerate() {
             row.iter().enumerate().for_each(|(x, s)| v[x * self.h + y] = *s);
         }
-        Plane { w: self.h, h: self.w, v }
+        Plane { block: self.block, w: self.h, h: self.w, v }
     }
 
     /// Bilinear value along x, nearest along y. Lines are steeper than 45 degrees.
@@ -142,15 +147,19 @@ impl Line {
     }
 }
 
-/// Fast Radon transform for lines within 45 degrees of the columns.
-fn search(p: &Plane) -> Option<Line> {
+/// Fast Radon transform for lines within 45 degrees of the columns. Returns the best line of each
+/// part of the picture, best first.
+fn search(p: &Plane) -> Vec<Line> {
+    /// Size of these parts in blocks.
+    const PART: usize = 64;
+    let across = p.w / PART + 1;
     let rows = p.h.next_power_of_two();
     let w = p.w;
     // Layout: block, shift, x. A block of `len` rows has the shifts -(len - 1)..=len - 1.
     let mut now = vec![0f32; rows * w];
     now[..p.h * w].copy_from_slice(&p.v);
     let mut len = 1;
-    let mut best: Option<Line> = None;
+    let mut best: Vec<Option<Line>> = vec![None; across * (p.h / PART + 1)];
     while len < rows {
         let (old, new) = (2 * len - 1, 4 * len - 1);
         let blocks = rows / (2 * len);
@@ -220,17 +229,21 @@ fn search(p: &Plane) -> Option<Line> {
                             continue;
                         }
                         let score = (v / n.sqrt() - middle) / spread;
-                        if score > LIMIT && best.is_none_or(|l| score > l.score) {
-                            let y0 = b * len;
+                        let y0 = b * len;
+                        let middle = (x as i64 + d / 2).clamp(0, w as i64 - 1) as usize;
+                        let part = &mut best[(y0 + len / 2).min(p.h - 1) / PART * across + middle / PART];
+                        if score > LIMIT && part.is_none_or(|l| score > l.score) {
                             let (x0, x1) = (x as f32, (x as i64 + d) as f32);
-                            best = Some(Line { y0, y1: y0 + len - 1, x0, x1, bow: 0.0, score });
+                            *part = Some(Line { y0, y1: y0 + len - 1, x0, x1, bow: 0.0, score });
                         }
                     }
                 }
             }
         }
     }
-    best
+    let mut found: Vec<Line> = best.into_iter().flatten().collect();
+    found.sort_by(|a, b| b.score.total_cmp(&a.score));
+    found
 }
 
 /// Better position, then the real ends and width. `None` when it is a chain of stars.
@@ -331,43 +344,65 @@ fn refine(p: &Plane, mut line: Line) -> Option<(Line, f32)> {
 pub fn find(frame: &Frame) -> Vec<Streak> {
     let mut plane = Plane::new(frame);
     let mut out = Vec::new();
-    for _ in 0..MOST {
-        let turned = plane.turned();
-        let (a, b) = (search(&plane), search(&turned));
-        let score = |l: &Option<Line>| l.map_or(0.0, |l| l.score);
-        let flip = score(&b) > score(&a);
-        let Some(line) = (if flip { b } else { a }) else { break };
-        let source = if flip { &turned } else { &plane };
-        let found = refine(source, line);
-        let (line, reach) = found.unwrap_or_else(|| {
+    for _ in 0..ROUNDS {
+        let mut turned = plane.turned();
+        let mut lines: Vec<(bool, Line)> = search(&plane).into_iter().map(|l| (false, l)).collect();
+        lines.extend(search(&turned).into_iter().map(|l| (true, l)));
+        lines.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+        let mut fresh = 0;
+        // Parts that share a line find the same line, so more candidates are read than wanted.
+        for (flip, line) in lines.into_iter().take(4 * MOST) {
+            let source = if flip { &turned } else { &plane };
+            // A better line has already taken the light of this one.
             let last = line.y1.min(source.h - 1);
-            (Line { x1: line.x(last as f32), y1: last, ..line }, 1.5)
-        });
-        // Block (0, 0) is centred at pixel position 0.5.
-        let pixel = |x: f32, y: f32| if flip { [2.0 * y + 0.5, 2.0 * x + 0.5] } else { [2.0 * x + 0.5, 2.0 * y + 0.5] };
-        // Width across the trail, not along the row.
-        let slope = (line.x1 - line.x0) / (line.y1 - line.y0) as f32;
-        let across = 1.0 / (1.0 + slope * slope).sqrt();
-        if found.is_some() {
-            out.push(Streak {
-                from: pixel(line.x0, line.y0 as f32 - 1.0),
-                to: pixel(line.x1, line.y1 as f32 + 1.0),
-                bow: 2.0 * line.bow,
-                reach: 2.0 * reach * across,
-            });
-        }
-        // The next search must not find it again.
-        let columns = source.w - 1;
-        for y in line.y0..=line.y1 {
-            let x = line.x(y as f32);
-            for x in (x - reach).ceil().max(0.0) as usize..=((x + reach).max(0.0) as usize).min(columns) {
-                let i = if flip { x * plane.w + y } else { y * plane.w + x };
-                plane.v[i] = 0.0;
+            let light: f32 = [-1.0, 0.0, 1.0].iter().map(|o| line.mean(source, line.y0..last + 1, *o).0).sum();
+            if light * ((last + 1 - line.y0) as f32 / 3.0).sqrt() < 0.5 * LIMIT {
+                continue;
             }
+            let found = refine(source, line);
+            let (line, reach) = found.unwrap_or((Line { x1: line.x(last as f32), y1: last, ..line }, 1.5));
+            // Block (0, 0) is centred at this pixel position.
+            let (size, first) = (plane.block as f32, 0.5 * (plane.block - 1) as f32);
+            let pixel = |x: f32, y: f32| {
+                let (x, y) = if flip { (y, x) } else { (x, y) };
+                [size * x + first, size * y + first]
+            };
+            // Width across the trail, not along the row.
+            let slope = (line.x1 - line.x0) / (line.y1 - line.y0) as f32;
+            let across = 1.0 / (1.0 + slope * slope).sqrt();
+            if found.is_some() {
+                out.push(Streak {
+                    from: pixel(line.x0, line.y0 as f32 - 1.0),
+                    to: pixel(line.x1, line.y1 as f32 + 1.0),
+                    bow: size * line.bow,
+                    reach: size * reach * across,
+                });
+                fresh += 1;
+            }
+            // The next search must not find it again.
+            let columns = source.w - 1;
+            for y in line.y0..=line.y1 {
+                let x = line.x(y as f32);
+                for x in (x - reach).ceil().max(0.0) as usize..=((x + reach).max(0.0) as usize).min(columns) {
+                    let (x, y) = if flip { (y, x) } else { (x, y) };
+                    plane.v[y * plane.w + x] = 0.0;
+                    turned.v[x * turned.w + y] = 0.0;
+                }
+            }
+            if fresh == MOST {
+                break;
+            }
+        }
+        // Another search helps only when a bright trail can have hidden a faint one.
+        if fresh == 0 {
+            break;
         }
     }
     out
 }
+
+/// Middle, direction and half of the length.
+type Shape = ([f32; 2], [f32; 2], f32);
 
 /// Removes lines that repeat. The horizon stays at one place of the sensor, a chain of stars at one
 /// place of the sky. A satellite never comes back to the same place at the same angle.
@@ -383,7 +418,6 @@ pub fn vet(found: &[Vec<Streak>], plan: &Plan) -> Vec<Vec<Streak>> {
     };
     let frames = found.len();
     let least = (frames / 20).max(2);
-    // Middle, direction and half length.
     let shape = |i: usize, t: &Streak, sky: bool| {
         let (a, b) = (place(i, t.from, sky)?, place(i, t.to, sky)?);
         let d = [(b[0] - a[0]) / 2.0, (b[1] - a[1]) / 2.0];
@@ -396,14 +430,25 @@ pub fn vet(found: &[Vec<Streak>], plan: &Plan) -> Vec<Vec<Streak>> {
     let repeats = |i: usize, k: usize| {
         maps.iter().any(|map| {
             let Some((middle, dir, half)) = map[i][k] else { return false };
-            let same = |other: &Option<([f32; 2], [f32; 2], f32)>| {
+            let same = |other: &Option<Shape>| {
                 let Some((m, d, h)) = other else { return false };
                 let (dx, dy) = (middle[0] - m[0], middle[1] - m[1]);
                 let (along, across) = (dx * d[0] + dy * d[1], dx * d[1] - dy * d[0]);
                 let turn = (dir[0] * d[1] - dir[1] * d[0]).abs();
                 across.abs() < 8.0 && along.abs() < h + 0.5 * half && turn < 0.15
             };
-            (0..frames).filter(|&j| j != i && map[j].iter().any(same)).count() >= least
+            // A star cluster or a galaxy gives short lines at one place, in any direction.
+            let short = 0.25 * (plan.width as f32).hypot(plan.height as f32);
+            let here = |other: &Option<Shape>| {
+                other.is_some_and(|(m, _, h)| {
+                    let near = 20.0 + 0.5 * half.min(h);
+                    half < short && h < short && (middle[0] - m[0]).hypot(middle[1] - m[1]) < near
+                })
+            };
+            let count = |test: &dyn Fn(&Option<Shape>) -> bool| {
+                (0..frames).filter(|&j| j != i && map[j].iter().any(test)).count()
+            };
+            count(&same) >= least || count(&here) > least
         })
     };
     let keep = |(i, list): (usize, &Vec<Streak>)| {

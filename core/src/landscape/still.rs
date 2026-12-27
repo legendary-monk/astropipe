@@ -1,7 +1,12 @@
 //! Lights of the landscape in the star lists. Lamps and gaps between trees look like stars but do
 //! not move. When there are many, the alignment follows them and rejects nearly all frames.
 
+use std::collections::HashMap;
+
 use crate::analyse::{Analysis, median};
+
+/// Star positions in each square of the frame.
+type Squares = HashMap<(i32, i32), Vec<(f32, f32)>>;
 
 /// Marks detections that stay at their place in frames taken much earlier or later.
 /// `frames` must have the order of the capture time.
@@ -12,10 +17,10 @@ fn still(frames: &[Analysis]) -> Vec<Vec<bool>> {
     const SQUARE: f32 = 8.0;
     let n = frames.len();
     let key = |x: f32, y: f32| ((x / SQUARE).floor() as i32, (y / SQUARE).floor() as i32);
-    let maps: Vec<std::collections::HashMap<(i32, i32), Vec<(f32, f32)>>> = frames
+    let maps: Vec<Squares> = frames
         .iter()
         .map(|f| {
-            let mut m = std::collections::HashMap::<_, Vec<_>>::new();
+            let mut m = Squares::new();
             f.stars.iter().for_each(|s| m.entry(key(s.x, s.y)).or_default().push((s.x, s.y)));
             m
         })

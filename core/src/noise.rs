@@ -18,24 +18,27 @@ pub struct Noise {
 const CELL: usize = 32;
 
 impl Noise {
-    /// Measures one frame.
-    pub fn of(frame: &Frame) -> Noise {
+    /// Measures one frame, per channel. `sky` and `noise` are the typical sky level and the noise
+    /// there. They decide the size of the noise, and the neighbours only its growth with the light:
+    /// finished photos have soft noise that neighbours share, and some cameras scale their channels.
+    pub fn of(frame: &Frame, sky: [f32; 3], noise: [f32; 3]) -> [Noise; 3] {
         let mut points = Vec::new();
         Self::measure(frame, &mut points);
-        Self::fit(&mut points, frame.step())
+        let all = Self::fit(&mut points, frame.step());
+        [0, 1, 2].map(|c| {
+            let at = |k: usize, n: usize| (k as f64 + 0.5) / 5.0 * n as f64;
+            let mut pass: Vec<f32> = (0..25)
+                .map(|k| frame.source.transmission(c, at(k % 5, frame.width), at(k / 5, frame.height)) as f32)
+                .collect();
+            let k = noise[c] * noise[c] / all.variance(sky[c], median(&mut pass)).max(1e-12);
+            Noise { dark: all.dark * k, gain: all.gain * k }
+        })
     }
 
     /// Variance of a pixel with corrected value `level`, where the lens passes `pass`.
     #[inline]
     pub fn variance(&self, level: f32, pass: f32) -> f32 {
         (self.dark + self.gain * (level * pass).max(0.0)) / (pass * pass)
-    }
-
-    /// The same sensor with more noise. Finished photos have soft noise that neighbours share, so
-    /// the difference of neighbours is too small.
-    pub fn at_least(&self, noise: f32, level: f32) -> Noise {
-        let k = (noise * noise / self.variance(level, 1.0).max(1e-12)).max(1.0);
-        Noise { dark: self.dark * k, gain: self.gain * k }
     }
 
     /// Points (level, variance) of one frame, in sensor values from 0 to 1.

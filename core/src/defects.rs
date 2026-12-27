@@ -44,7 +44,8 @@ impl SensorStats {
 
     /// `moving`: the sky drifted by many pixels, so small constant offsets are sensor
     /// offsets and not faint stars. `sure`: see [`crate::skymap::certainty`].
-    pub fn finish(self, moving: bool, sure: f32) -> Defects {
+    /// `rounded`: see [`crate::register::Plan::rounded`].
+    pub fn finish(self, moving: bool, sure: f32, rounded: bool) -> Defects {
         if self.frames < MIN_FRAMES {
             return Defects::default();
         }
@@ -71,11 +72,14 @@ impl SensorStats {
         if moving {
             let smooth = split_local_mean::<8>(&mut map, w);
             let fine = split_local_mean::<2>(&mut map, w);
+            // Only rounding makes wide structures on a sensor. Without it they come from a bright
+            // cluster or nebula, and removing them would leave a dark hole next to it.
+            let wide = if rounded { sure } else { 0.0 };
             // Keep only offsets well above their own uncertainty. Pure noise becomes zero.
             let keep = |v: f32, floor: f32| v * (1.0 - floor / (v * v).max(1e-12)).max(0.0);
             for ((v, s), f) in map.iter_mut().zip(smooth).zip(fine) {
                 // About 6 pixels of one colour share the `fine` value.
-                *v = keep(*v, 6.0 / n) + sure * (s + keep(f, 10.0 / (6.0 * n)));
+                *v = keep(*v, 6.0 / n) + wide * s + sure * keep(f, 10.0 / (6.0 * n));
             }
         } else {
             map = Vec::new();

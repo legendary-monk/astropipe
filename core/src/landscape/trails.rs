@@ -94,6 +94,19 @@ impl Light {
         if how.clean {
             holes = self.strangers(&way);
             self.whole(&mut holes);
+            // Pieces much shorter than the way of a star are stars at the limit of the noise.
+            let frames = self.from.iter().copied().max().unwrap_or(0) as f32;
+            for part in self.parts(|_, _| true) {
+                let range = |f: &dyn Fn(usize) -> usize| {
+                    let (low, high) = part.iter().fold((usize::MAX, 0), |a, &i| (a.0.min(f(i)), a.1.max(f(i))));
+                    (high - low) as f32
+                };
+                let d = way(part[0] % w, part[0] / w);
+                let least = (0.3 * frames * d[0].hypot(d[1])).min(30.0);
+                if range(&|i| i % w).hypot(range(&|i| i / w)) < least {
+                    part.iter().for_each(|&i| self.peak[i] = 0.0);
+                }
+            }
             for (i, _) in holes.iter().enumerate().filter(|h| *h.1) {
                 self.peak[i] = 0.0;
             }
@@ -101,7 +114,7 @@ impl Light {
         let mut out = demosaic::directional(&self.peak, w, h, pattern, balance);
         out.iter_mut().for_each(|p| p.iter_mut().for_each(|v| *v = v.max(0.0)));
         if how.fill {
-            out = out.map(|p| close(&p, w, h, &way, &holes));
+            out = out.map(|p| along(&close(&p, w, h, &way, &holes), w, h, &way));
         }
         out
     }
@@ -147,9 +160,19 @@ impl Light {
     /// Extends the marks to whole pieces. A satellite that crosses star trails keeps short stubs,
     /// but they touch the rest of its line and come from the same frame.
     fn whole(&self, marks: &mut [bool]) {
+        for part in self.parts(|a, b| self.from[a] == self.from[b]) {
+            let strange = part.iter().filter(|&&i| marks[i]).count();
+            let all = 2 * strange > part.len();
+            part.iter().for_each(|&i| marks[i] = all);
+        }
+    }
+
+    /// Groups of pixels with star light that touch and fit together.
+    fn parts(&self, fits: impl Fn(usize, usize) -> bool) -> Vec<Vec<usize>> {
         let (w, h) = (self.width, self.height);
-        let mut seen = vec![false; marks.len()];
-        for start in 0..marks.len() {
+        let mut seen = vec![false; self.from.len()];
+        let mut out = Vec::new();
+        for start in 0..seen.len() {
             if seen[start] || self.from[start] == 0 {
                 continue;
             }
@@ -162,30 +185,52 @@ impl Light {
                 // Two pixels of reach, because other light can lie between.
                 for j in y.saturating_sub(2)..(y + 3).min(h) {
                     for i in j * w + x.saturating_sub(2)..j * w + (x + 3).min(w) {
-                        if !seen[i] && self.from[i] == self.from[start] {
+                        if !seen[i] && self.from[i] > 0 && fits(i, start) {
                             seen[i] = true;
                             part.push(i);
                         }
                     }
                 }
             }
-            let strange = part.iter().filter(|&&i| marks[i]).count();
-            let all = 2 * strange > part.len();
-            part.iter().for_each(|&i| marks[i] = all);
+            out.push(part);
         }
+        out
     }
+}
+
+/// Mean over a few pixels along the way of the stars. The lines get smooth and no wider.
+fn along(v: &[f32], w: usize, h: usize, way: &dyn Fn(usize, usize) -> [f32; 2]) -> Vec<f32> {
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let d = way(x, y);
+            let speed = d[0].hypot(d[1]);
+            if speed < 0.2 {
+                return v[i];
+            }
+            let (mut sum, mut n) = (0.0, 0.0);
+            for t in -4i32..=4 {
+                let k = 5.0 - t.abs() as f32;
+                sum += k * read(v, w, h, x as f32 + d[0] / speed * t as f32, y as f32 + d[1] / speed * t as f32);
+                n += k;
+            }
+            sum / n
+        })
+        .collect()
+}
+
+/// Bilinear value.
+fn read(v: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
+    let (i, j) = ((x as usize).min(w - 2), (y as usize).min(h - 2));
+    let (u, t) = (x - i as f32, y - j as f32);
+    let at = |i: usize, j: usize| v[j * w + i];
+    (at(i, j) * (1.0 - u) + at(i + 1, j) * u) * (1.0 - t) + (at(i, j + 1) * (1.0 - u) + at(i + 1, j + 1) * u) * t
 }
 
 /// Closing along the way of the stars: a dark place between two bright ones takes the smaller of
 /// both. Nothing gets wider, and the ends stay where they are.
 fn close(v: &[f32], w: usize, h: usize, way: &dyn Fn(usize, usize) -> [f32; 2], holes: &[bool]) -> Vec<f32> {
-    let read = |x: f32, y: f32| {
-        let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
-        let (i, j) = ((x as usize).min(w - 2), (y as usize).min(h - 2));
-        let (u, t) = (x - i as f32, y - j as f32);
-        let at = |i: usize, j: usize| v[j * w + i];
-        (at(i, j) * (1.0 - u) + at(i + 1, j) * u) * (1.0 - t) + (at(i, j + 1) * (1.0 - u) + at(i + 1, j + 1) * u) * t
-    };
     (0..w * h)
         .map(|i| {
             let (x, y) = (i % w, i / w);
@@ -203,7 +248,7 @@ fn close(v: &[f32], w: usize, h: usize, way: &dyn Fn(usize, usize) -> [f32; 2], 
             let unit = [d[0] / speed, d[1] / speed];
             let at = |k: usize, sign: f32| {
                 let t = k as f32 * 0.5 * sign;
-                read(x as f32 + unit[0] * t, y as f32 + unit[1] * t)
+                read(v, w, h, x as f32 + unit[0] * t, y as f32 + unit[1] * t)
             };
             // best[k]: brightest value within k steps ahead.
             let (mut ahead, mut best) = (Vec::with_capacity(n + 1), v[i]);

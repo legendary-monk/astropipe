@@ -58,7 +58,15 @@ impl Ground {
     fn each(&self, frame: &Frame, shift: [i64; 2], mut f: impl FnMut(usize, usize, usize, f32)) {
         let (w, h) = (self.width as i64, frame.height as i64);
         // A border pixel without partner takes the closest one of the same colour.
-        let hold = |p: i64, n: i64| if p < 0 { p & 1 } else if p >= n { n - 2 + (p & 1) } else { p };
+        let hold = |p: i64, n: i64| {
+            if p < 0 {
+                p & 1
+            } else if p >= n {
+                n - 2 + (p & 1)
+            } else {
+                p
+            }
+        };
         for y in self.rows.0 as i64..self.rows.1 as i64 {
             let row = hold(y + shift[1], h) * w;
             for x in 0..w {
@@ -102,18 +110,23 @@ impl Ground {
             let mid = cells[i][0];
             let d = v * gain - mid;
             let pass = passes[(y - self.rows.0) / BLOCK * across + x / BLOCK][c];
-            let sd = grain.variance(mid / gain, pass).sqrt() * gain;
+            let sd = grain[c].variance(mid / gain, pass).sqrt() * gain;
             let extra = view.extra[c].at(x, y);
+            let steep = || {
+                let near = [i.wrapping_sub(2), i + 2, i.wrapping_sub(2 * w), i + 2 * w];
+                near.into_iter().filter(|&j| j < n).map(|j| (cells[j][0] - mid).abs()).fold(0.0, f32::max)
+            };
             if let Some(light) = &mut light {
-                light[i] = (d - extra, (d - extra) / sd);
+                // An edge that moves is no star.
+                let star = d - extra;
+                let edge = if star > 2.0 * sd { (0.5 * rest + 0.2) * steep() } else { 0.0 };
+                light[i] = (star, (star - edge) / sd);
             }
             // The sky above the ground changes its brightness.
             let mut most = clip * sd + half / pass + extra.abs();
             if d.abs() > most {
                 // Edges and lamps change when the camera moves a little.
-                let near = [i.wrapping_sub(2), i + 2, i.wrapping_sub(2 * w), i + 2 * w];
-                let slope = near.into_iter().filter(|&j| j < n).map(|j| (cells[j][0] - mid).abs()).fold(0.0, f32::max);
-                most += (0.5 * rest + 0.1) * slope;
+                most += (0.5 * rest + 0.1) * steep();
             }
             if d.abs() <= most {
                 let weight = view.place.exposure.recip().min(4.0);

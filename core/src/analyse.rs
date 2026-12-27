@@ -49,9 +49,9 @@ pub struct Analysis {
     pub fwhm: f32,
     pub elongation: f32,
     pub source: Source,
-    /// Noise of the sensor against the brightness.
+    /// Noise of the sensor against the brightness, per channel.
     #[serde(default)]
-    pub grain: Noise,
+    pub grain: [Noise; 3],
     /// Possible satellites and aircraft.
     #[serde(default)]
     pub streaks: Vec<Streak>,
@@ -199,7 +199,7 @@ pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
     out.fwhm = median(&mut brightest.iter().map(|s| s.fwhm).collect::<Vec<_>>());
     out.elongation = median(&mut brightest.iter().map(|s| s.elongation).collect::<Vec<_>>());
     out.source = frame.source.clone();
-    out.grain = Noise::of(frame);
+    out.grain = Noise::of(frame, out.sky, out.noise);
     out.streaks = streaks::find(frame);
     (out, residual)
 }

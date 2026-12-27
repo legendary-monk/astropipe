@@ -18,11 +18,20 @@ impl Surface {
 
     /// Fits the sky of a finished stack.
     pub fn fit(plane: &[f32], w: usize, h: usize) -> Self {
-        Self::fit_tiles(&Self::tiles(plane, w, h), 0.0)
+        Self::fit_sky(plane, &[], w, h)
+    }
+
+    /// The same without the pixels that contain landscape. `land` can be empty.
+    pub fn fit_sky(plane: &[f32], land: &[f32], w: usize, h: usize) -> Self {
+        Self::fit_tiles(&Self::open_tiles(plane, land, w, h), 0.0)
     }
 
     /// Sky level in 32 x 24 parts of a picture, with positions from -1 to 1.
     pub fn tiles(plane: &[f32], w: usize, h: usize) -> Vec<(f64, f64, f64)> {
+        Self::open_tiles(plane, &[], w, h)
+    }
+
+    fn open_tiles(plane: &[f32], land: &[f32], w: usize, h: usize) -> Vec<(f64, f64, f64)> {
         const COLS: usize = 32;
         const ROWS: usize = 24;
         let mut tiles = Vec::with_capacity(COLS * ROWS);
@@ -33,8 +42,17 @@ impl Surface {
                 let (y0, y1) = (r * h / ROWS, (r + 1) * h / ROWS);
                 let step = (((x1 - x0) * (y1 - y0)) / 2000).max(1);
                 buffer.clear();
-                buffer.extend((y0..y1).flat_map(|y| &plane[y * w + x0..y * w + x1]).step_by(step));
-                if buffer.len() < 8 {
+                let ids = (y0..y1).flat_map(|y| y * w + x0..y * w + x1).step_by(step);
+                let mut hidden = 0;
+                buffer.extend(
+                    ids.filter(|&i| {
+                        let open = land.is_empty() || land[i] < 0.02;
+                        hidden += usize::from(!open);
+                        open
+                    })
+                    .map(|i| plane[i]),
+                );
+                if buffer.len() < 8.max(3 * hidden) {
                     continue;
                 }
                 // Below the median, stars have almost no effect.

@@ -75,6 +75,9 @@ impl SkyMap {
 /// symmetric around the lens axis, the rounding error that follows from the level, and narrow
 /// structures that the sky has drifted across. Everything else stays in the picture.
 ///
+/// Narrow structures only count when the photos are `rounded`. Otherwise they come from a bright
+/// cluster or nebula in the sky.
+///
 /// The returned map does not contain the rounding error, because that changes with the sky
 /// brightness of each frame.
 pub fn camera_background(
@@ -83,6 +86,7 @@ pub fn camera_background(
     h: usize,
     noise: [f32; 3],
     drift: f32,
+    rounded: bool,
     source: &Source,
 ) -> (SkyMap, Rounding) {
     // More frames make the result no better, only slower.
@@ -94,7 +98,7 @@ pub fn camera_background(
     let places: Vec<_> = (0..cells).map(|i| first.centre(i, w, h)).collect();
     let mut out = SkyMap { cell: first.cell, cols, rows, layers: Default::default() };
     let mut rounding = Rounding::default();
-    let sure = certainty(drift, w);
+    let sure = if rounded { certainty(drift, w) } else { 0.0 };
     for c in 0..3 {
         // One sensor step at each cell.
         let step: Vec<f64> = places.iter().map(|&(x, y)| rounding::local_step(source, c, x, y, w, h)).collect();

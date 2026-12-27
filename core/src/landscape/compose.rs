@@ -25,6 +25,10 @@ pub struct Field {
 }
 
 impl Field {
+    pub fn mean(&self) -> f32 {
+        self.v.iter().sum::<f32>() / self.v.len().max(1) as f32
+    }
+
     pub fn at(&self, x: usize, y: usize) -> f32 {
         let rows = self.v.len() / self.cols;
         let place = |p: usize, n: usize| {
@@ -139,7 +143,9 @@ pub fn matte(mask: &SkyMask, ground: &Rgb, w: usize, h: usize) -> Vec<f32> {
     });
     // Typical colours of both sides, from cells just outside the band.
     let away: Vec<f32> = (0..cols * rows)
-        .map(|i| mask.distance(((i % cols) * cell + cell / 2) as f64 - 0.5, ((i / cols) * cell + cell / 2) as f64 - 0.5))
+        .map(|i| {
+            mask.distance(((i % cols) * cell + cell / 2) as f64 - 0.5, ((i / cols) * cell + cell / 2) as f64 - 0.5)
+        })
         .collect();
     let side = |x: usize, y: usize, sky: bool| {
         for r in [5usize, 9, 16, 30] {
@@ -221,7 +227,8 @@ pub fn compose(
                 0.0
             } else {
                 // One sample in four is red or blue.
-                let z = |c: usize| (sky[c][i] - ground[c][i]) / settings.noise[c] * (shown * [0.25, 0.5, 0.25][c]).sqrt();
+                let z =
+                    |c: usize| (sky[c][i] - ground[c][i]) / settings.noise[c] * (shown * [0.25, 0.5, 0.25][c]).sqrt();
                 smooth(((0..3).map(z).fold(0.0, f32::max) - 3.0) / 2.0)
             };
             (near * smooth((part - 0.05) / 0.25)).max(clear * alpha[i] * alpha[i])

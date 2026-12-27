@@ -30,7 +30,7 @@ pub const TRUST: f32 = 0.35;
 /// Mean brightness of the session on a coarse grid, in camera coordinates and three parts of the
 /// time. Filled while the frames are measured. The median of the three parts has no stars and no
 /// satellites. 36 bytes per cell: at most 11 MB for any sensor.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default)]
 pub struct Cues {
     pub cell: usize,
     pub cols: usize,
@@ -77,6 +77,23 @@ impl Cues {
         }
     }
 
+    /// Plain numbers for storage and for other workers.
+    pub fn to_values(&self) -> Vec<f32> {
+        let head = [self.cell as f32, self.cols as f32, self.rows as f32];
+        head.iter().chain(&self.frames).chain(self.sum.iter().flatten().flatten()).copied().collect()
+    }
+
+    pub fn from_values(v: &[f32]) -> Option<Self> {
+        let (head, rest) = v.split_at_checked(6)?;
+        let [cell, cols, rows] = [0, 1, 2].map(|i| head[i] as usize);
+        let n = cols * rows;
+        if rest.len() != 9 * n {
+            return None;
+        }
+        let sum = [0, 1, 2].map(|k| [0, 1, 2].map(|c| rest[(3 * k + c) * n..][..n].to_vec()));
+        Some(Cues { cell, cols, rows, sum, frames: [head[3], head[4], head[5]] })
+    }
+
     /// Median of the three parts, without hot pixels. A plain 3x3 median would remove branches.
     pub fn picture(&self) -> [Vec<f32>; 3] {
         [0, 1, 2].map(|c| {
@@ -106,7 +123,13 @@ fn without_specks(v: &[f32], cols: usize, rows: usize) -> Vec<f32> {
                     }
                 }
             }
-            if v[i] > high + limit { high } else if v[i] < low - limit { low } else { v[i] }
+            if v[i] > high + limit {
+                high
+            } else if v[i] < low - limit {
+                low
+            } else {
+                v[i]
+            }
         })
         .collect()
 }
@@ -269,9 +292,9 @@ pub fn evidence(cues: &Cues, analyses: &[Analysis], plan: &Plan, tripod: &Tripod
         .collect();
     let seen = |k: usize, q: [f64; 2]| {
         let (x, y) = ((q[0] / SQUARE).floor() as i64, (q[1] / SQUARE).floor() as i64);
-        (-1..=1).flat_map(|j| (-1..=1).map(move |i| (y + j) * wide + x + i)).any(|key| {
-            lists[k].get(&key).is_some_and(|l| l.iter().any(|p| (p[0] - q[0]).hypot(p[1] - q[1]) < 1.3))
-        })
+        (-1..=1)
+            .flat_map(|j| (-1..=1).map(move |i| (y + j) * wide + x + i))
+            .any(|key| lists[k].get(&key).is_some_and(|l| l.iter().any(|p| (p[0] - q[0]).hypot(p[1] - q[1]) < 1.3)))
     };
     let mark = |list: &mut Vec<u16>, p: [f64; 2]| {
         let (x, y) = ((p[0] / cell) as usize, (p[1] / cell) as usize);
@@ -424,7 +447,15 @@ impl Problem {
         let picture = cues.picture();
         let noise = [0, 1, 2].map(|c| cell_noise(&picture[c], cues.cols));
         let evidence = evidence(cues, analyses, plan, tripod);
-        Problem { cell: cues.cell, cols: cues.cols, rows: cues.rows, picture, evidence, noise, moving: plan.drift > 3.5 }
+        Problem {
+            cell: cues.cell,
+            cols: cues.cols,
+            rows: cues.rows,
+            picture,
+            evidence,
+            noise,
+            moving: plan.drift > 3.5,
+        }
     }
 
     fn difference(&self, i: usize, j: usize) -> f32 {

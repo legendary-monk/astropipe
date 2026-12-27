@@ -45,7 +45,9 @@ pub fn directional(data: &[f32], w: usize, h: usize, pattern: [u8; 4], balance: 
                 let d = if colour(x, y) == c {
                     difference(i, j)
                 } else if colour(x, y) != 1 {
-                    (difference(i - 1, j - 1) + difference(i + 1, j - 1) + difference(i - 1, j + 1)
+                    (difference(i - 1, j - 1)
+                        + difference(i + 1, j - 1)
+                        + difference(i - 1, j + 1)
                         + difference(i + 1, j + 1))
                         / 4.0
                 } else if colour(x ^ 1, y) == c {
@@ -76,9 +78,8 @@ pub fn careful(
     let detail = directional(data, w, h, pattern, balance);
     let mut out = bilinear(data, w, h, pattern);
     // The directional method mixes the channels, so the noisiest one after balancing counts.
-    let worst: Vec<f32> = (0..w * h)
-        .map(|i| (0..3).map(|c| balance[c] * noise(c, out[c][i])).fold(0.0, f32::max))
-        .collect();
+    let worst: Vec<f32> =
+        (0..w * h).map(|i| (0..3).map(|c| balance[c] * noise(c, out[c][i])).fold(0.0, f32::max)).collect();
     for c in 0..3 {
         let square: Vec<f32> = out[c].iter().zip(&detail[c]).map(|(a, b)| (a - b).powi(2)).collect();
         for y in 0..h {

@@ -44,8 +44,8 @@ pub struct Placement {
     pub gradient: [Surface; 3],
     /// Logarithm of an additional brightness factor over the frame, where thin cloud covers a part.
     pub veil: Surface,
-    /// Noise of the sensor against the brightness.
-    pub grain: Noise,
+    /// Noise of the sensor against the brightness, per channel.
+    pub grain: [Noise; 3],
     /// Brightness factor that follows from exposure time and ISO alone.
     pub exposure: f32,
 }
@@ -87,6 +87,12 @@ impl Plan {
         self.drift > 20.0
     }
 
+    /// The photos have little noise between their whole numbers, as smoothed photos of a phone do.
+    pub fn rounded(&self) -> bool {
+        let step = self.source.meta.step();
+        self.frames[self.reference].as_ref().is_ok_and(|p| p.noise.iter().any(|n| *n < 1.5 * step))
+    }
+
     pub fn accepted(&self) -> usize {
         self.frames.iter().filter(|f| f.is_ok()).count()
     }
@@ -100,9 +106,11 @@ pub fn plan(frames: &[Analysis]) -> Result<Plan, String> {
     // numbering for each series.
     let order = shooting_order(frames);
     let sorted: Vec<Analysis> = order.iter().map(|&i| frames[i].clone()).collect();
-    // Lamps in a landscape look like stars, but they do not move.
-    let moving = still::without_lamps(&sorted);
-    let first = moving.and_then(|f| plan_in_order(&f).ok()).filter(|p| 2 * p.accepted() > frames.len());
+    // Lamps in a landscape look like stars, but they do not move. In a short session the stars also
+    // move little, and then nothing may be left out.
+    const FAR: f32 = 8.0;
+    let moving = still::without_lamps(&sorted).and_then(|f| plan_in_order(&f).ok());
+    let first = moving.filter(|p| p.drift > FAR && 2 * p.accepted() > frames.len());
     let mut plan = match first {
         Some(p) => p,
         None => plan_in_order(&sorted)?,
@@ -204,7 +212,7 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
     let typical_fwhm = median(&mut widths);
     for &i in &good {
         if reject[i].is_none() {
-            if scales[i] / exposure(i) > 2.0 {
+            if scales[i] / exposure(i) > 3.0 {
                 reject[i] = Some(Reject::Clouds);
             } else if frames[i].fwhm > 2.5 * typical_fwhm {
                 reject[i] = Some(Reject::Blurred);
@@ -248,7 +256,7 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
                     noise: frames[i].noise,
                     gradient: Default::default(),
                     veil: veils[i],
-                    grain: frames[i].grain.at_least(frames[i].noise[1], frames[i].sky[1]),
+                    grain: frames[i].grain,
                     exposure: exposure(i),
                 })
             }
@@ -282,15 +290,18 @@ impl Plan {
         /// Weaker differences than this part of the level are more likely a part of the sky.
         const STRONG: f32 = 0.2;
         let (w, h) = (self.width, self.height);
-        let used: Vec<&SkyMap> = maps.iter().zip(&self.frames).filter(|(_, p)| p.is_ok()).filter_map(|(m, _)| *m).collect();
+        let used: Vec<&SkyMap> =
+            maps.iter().zip(&self.frames).filter(|(_, p)| p.is_ok()).filter_map(|(m, _)| *m).collect();
         let noise = self.frames[self.reference].as_ref().map_or([1e-3; 3], |p| p.noise);
-        let (mut camera_sky, rounding) = camera_background(&used, w, h, noise, self.drift, &self.source);
+        let (mut camera_sky, rounding) =
+            camera_background(&used, w, h, noise, self.drift, self.rounded(), &self.source);
         let strength = |c: usize| {
             let (low, high) = camera_sky.layers[c].iter().fold((f32::MAX, f32::MIN), |a, v| (a.0.min(*v), a.1.max(*v)));
             let mut levels: Vec<f32> = used.iter().map(|m| median(&mut m.layers[c].clone())).collect();
             (high - low) / median(&mut levels).max(1e-6)
         };
-        if (0..3).map(strength).fold(0.0, f32::max) < STRONG {
+        // Rounding makes weak rings, and those do belong to the camera.
+        if !self.rounded() && (0..3).map(strength).fold(0.0, f32::max) < STRONG {
             camera_sky.layers.iter_mut().for_each(|l| l.fill(0.0));
         }
         for (p, map) in self.frames.iter_mut().zip(maps) {

@@ -31,8 +31,7 @@ fn vector(r: &M3) -> V3 {
 
 impl Tripod {
     pub fn new(plan: &Plan) -> Self {
-        let turns: Vec<Option<V3>> =
-            plan.frames.iter().map(|f| f.as_ref().ok().map(|p| vector(&p.pose.r))).collect();
+        let turns: Vec<Option<V3>> = plan.frames.iter().map(|f| f.as_ref().ok().map(|p| vector(&p.pose.r))).collect();
         // Least-squares line through all turns against the place in time. The line does not have to
         // pass through zero, because the reference frame can be shifted too.
         let n = turns.iter().flatten().count().max(1) as f64;
