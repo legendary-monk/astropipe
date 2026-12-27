@@ -396,7 +396,8 @@ export class Runner {
       this.looks = { count: this.looks.count + 1, ms: this.looks.ms + ms };
       this.due = performance.now() + Math.max(900, ms / SCREEN);
       const { small, grain } = joined(all.flatMap((a) => a.parts), noise, colour);
-      this.watch.grown(small, grain, done, prune);
+      // The workers can be some photos ahead of the counter.
+      this.watch.grown(small, grain, all.reduce((s, a) => s + a.visits, 0) / all.length, prune);
     } catch {
       // The workers can end at any time. The stack itself reports what went wrong.
     } finally {

@@ -22,12 +22,16 @@ const bytes = (start: number, length: number) => new Uint8Array(wasm.memory.buff
 
 const CHUNK = 4 * 1024 * 1024;
 let chunk = new ArrayBuffer(CHUNK);
+/** Streams that are being read. Without a name for them, Chromium can collect a stream as garbage
+ *  while its next block is on the way, and the read never ends. */
+const streams = new Set<ReadableStream>();
 
 /** Reads and decodes a photo. One small buffer serves all files, because hundreds of file-size
  *  buffers would fill the phone memory before the browser frees them. */
 async function read(file: Blob): Promise<Raw> {
   const inbox = new Inbox(file.size);
-  const reader = file.stream().getReader({ mode: "byob" });
+  const stream = file.stream(), reader = stream.getReader({ mode: "byob" });
+  streams.add(stream);
   let mine = chunk;
   chunk = new ArrayBuffer(0);
   if (!mine.byteLength) mine = new ArrayBuffer(CHUNK);
@@ -46,6 +50,7 @@ async function read(file: Blob): Promise<Raw> {
     inbox.free();
     throw e;
   } finally {
+    streams.delete(stream);
     chunk = mine;
   }
   return new Raw(inbox);
@@ -182,11 +187,11 @@ const api = {
     [visits, pruning] = [0, false];
   },
   skyPath: (job: string): Float64Array => sky_path(job),
-  /** Small picture of this worker's pieces, and the time that it took. */
-  glance(pieces: number[], step: number, share: number): { parts: Float32Array[]; ms: number } {
+  /** Small picture of this worker's pieces, the photos in it, and the time that it took. */
+  glance(pieces: number[], step: number, share: number): { parts: Float32Array[]; visits: number; ms: number } {
     const began = performance.now();
     const parts = pieces.map((p) => engine.glance(p, step, visits, pruning ? share : undefined));
-    return { parts, ms: performance.now() - began };
+    return { parts, visits, ms: performance.now() - began };
   },
   /** Reads a photo, stacks it into this worker's pieces, and returns its pixels for the other workers. */
   async stack(i: number, file: Blob, prune: boolean, spare: ArrayBuffer | null, compareDir: string | null) {
