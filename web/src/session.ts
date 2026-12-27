@@ -1,17 +1,23 @@
 // Runs one session: measure all photos, align, stack in two passes, finish.
 import { Remote, WorkerError } from "./rpc";
 import { VERSION, readFile, removeFiles, saveState, tidy, writeFile } from "./store";
-import type { Rejected, Session, State } from "./store";
+import type { FileId, Measured, Mode, Photo, Rejected, Session, Settings, State } from "./store";
 
-export type Step = "measure" | "align" | "stack" | "clean" | "finish";
+export type Step = "calibrate" | "measure" | "align" | "stack" | "clean" | "finish";
 export type Progress = { step: Step; done: number; total: number; minutesLeft: number | null; rejected: Rejected[] };
 
+export type Calibrator = { kind: "dark" | "bias" | "flat"; file: File };
 type Analysis = {
+  fwhm: number;
+  stars: unknown[];
   sky: number[];
   noise: number[];
   source: { meta: { exposure_s: number | null; black: number; white: number; shading: boolean } };
 };
-type Plan = { width: number; height: number; reference: number; drift: number; frames: ({ Ok: unknown } | { Err: string })[] };
+type Job = {
+  mode: Mode;
+  plan: { width: number; height: number; reference: number; drift: number; frames: ({ Ok: { weight: number } } | { Err: string })[] };
+};
 
 const REASONS: Record<string, string> = {
   wrong_size: "Different size or camera",
@@ -20,7 +26,10 @@ const REASONS: Record<string, string> = {
   poor_alignment: "Alignment not exact enough",
   clouds: "Clouds",
   blurred: "Blurred",
+  left_out: "Left out by you",
 };
+/** Memory of the unfinished stack in bytes per pixel. */
+const CELLS: Record<Mode, number> = { auto: 48, sky: 36, landscape: 48, trails: 18 };
 
 /** The image is cut into pieces, so the number of workers can change when a session resumes. */
 const PIECES = 6;
@@ -49,13 +58,27 @@ export class Runner {
     }
   }
 
-  async start(files: File[]) {
+  async start(files: File[], settings: Settings, calibrators: Calibrator[]) {
     try {
       this.hire(false);
       // By name first. The core sorts by capture time when the photos contain it.
       files = [...files].sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
-      const session = await this.measure(files);
-      await this.run(session, new Map(session.files.map((f) => [f.index, files[f.index]!])));
+      const measured = await this.measure(files, calibrators);
+      const session = await this.plan(measured, settings);
+      await this.run(session, new Map(files.map((f, i) => [i, f])));
+    } finally {
+      this.crew.forEach((w) => w.close());
+    }
+  }
+
+  /** Stacks measured photos again with other settings. */
+  async again(measured: Measured, files: Map<number, File>, settings: Settings) {
+    try {
+      this.hire(false);
+      this.units = { done: 0, total: 2 * measured.files.length, start: performance.now() };
+      await this.crew[0]!.call("loadStats", measured.dir);
+      if (measured.calibrated) await Promise.all(this.crew.map((w) => w.call("useCalibration", measured.dir)));
+      await this.run(await this.plan(measured, settings), files);
     } finally {
       this.crew.forEach((w) => w.close());
     }
@@ -66,6 +89,7 @@ export class Runner {
     try {
       // The browser may have stopped the page because memory ran out.
       this.hire(session.running);
+      if (session.measured.calibrated) await Promise.all(this.crew.map((w) => w.call("useCalibration", session.measured.dir)));
       await this.run(session, files);
     } finally {
       this.crew.forEach((w) => w.close());
@@ -90,8 +114,14 @@ export class Runner {
     this.facts[name] = +((performance.now() - since) / 1000).toFixed(1);
   }
 
-  private async measure(files: File[]): Promise<Session> {
+  private async measure(files: File[], calibrators: Calibrator[]): Promise<Measured> {
     const began = performance.now();
+    const dir = `measured-${Date.now()}`;
+    if (calibrators.length) {
+      this.report("calibrate", 0, 1, []);
+      await this.crew[0]!.call("calibrate", dir, calibrators.map(({ kind, file }) => ({ kind, file, name: file.name })));
+      await Promise.all(this.crew.map((w) => w.call("useCalibration", dir)));
+    }
     const analyses = new Array<string>(files.length).fill("null");
     const rejected: Rejected[] = [];
     let next = 0, done = 0, crashes = 0;
@@ -101,56 +131,76 @@ export class Runner {
       while (next < files.length) {
         const i = next++;
         try {
-          analyses[i] = await worker.call("measure", files[i]!);
+          analyses[i] = await worker.call("measure", files[i]!, i, files.length);
         } catch (e) {
           if (this.stopped) throw e;
           // Each crash costs memory in the worker.
           if (e instanceof WorkerError && e.crash && ++crashes > 4) {
-            throw new Error(`The decoder crashed on several files, for example ${files[i]!.name}. This RAW format is not supported yet.`);
+            throw new Error(`The decoder crashed on several files, for example ${files[i]!.name}. This photo format is not supported yet.`);
           }
-          rejected.push({ name: files[i]!.name, reason: "Not a readable RAW photo" });
+          rejected.push({ name: files[i]!.name, reason: "Not a readable photo" });
         }
         this.units.done++;
         this.report("measure", ++done, files.length, rejected);
       }
     }));
     this.clock("measureSeconds", began);
-    if (rejected.length === files.length) throw new Error("None of these files is a RAW photo that this app can read. DNG works best.");
+    if (rejected.length === files.length) throw new Error("None of these files is a photo that this app can read. DNG works best.");
 
-    const aligning = performance.now();
-    this.report("align", 0, 1, rejected);
-    const text = await this.crew[0]!.call("plan", `[${analyses.join()}]`);
-    const plan = JSON.parse(text) as Plan;
-    const used: Session["files"] = [];
-    let exposure = 0;
-    plan.frames.forEach((f, index) => {
-      const { name, size } = files[index]!;
-      if ("Ok" in f) {
-        used.push({ index, name, size });
-        exposure += (JSON.parse(analyses[index]!) as Analysis).source.meta.exposure_s ?? 0;
-      } else if (analyses[index] !== "null") {
-        rejected.push({ name, reason: REASONS[f.Err] ?? f.Err });
-      }
-    });
-    // Levels in sensor steps show how well the exposure and the RAW files suit stacking.
-    const { sky, noise, source: { meta } } = JSON.parse(analyses[plan.reference]!) as Analysis;
-    const steps = (v: number[]) => v.map((x) => +(x * (meta.white - meta.black)).toFixed(2));
-    Object.assign(this.facts, { skySteps: steps(sky), noiseSteps: steps(noise), shadingMap: meta.shading, drift: Math.round(plan.drift) });
     const [chief, ...others] = this.crew;
     for (const w of others) {
       const s = await w.call("takeStats");
-      if (s.frames) await chief!.call("mergeStats", s.width, s.frames, s.sum);
+      if (s.frames) await chief!.call("mergeStats", s.width, s.frames, s.sum, s.cues);
     }
-    const defects = await chief!.call("findDefects", text);
+    await writeFile(dir, "analyses.json", `[${analyses.join()}]`);
+    await chief!.call("saveStats", dir);
+    return { dir, files: files.map(({ name, size }) => ({ name, size })), rejected, calibrated: calibrators.length > 0 };
+  }
+
+  /** Aligns the photos and decides how to stack them. The first worker must hold the sums. */
+  private async plan(measured: Measured, settings: Settings): Promise<Session> {
+    const aligning = performance.now();
+    const rejected = [...measured.rejected];
+    this.report("align", 0, 1, rejected);
+    const chief = this.crew[0]!;
+    const list = await (await readFile(measured.dir, "analyses.json")).text();
+    const analyses = JSON.parse(list) as (Analysis | null)[];
+    const text = await chief.call("plan", list, JSON.stringify(settings));
+    const { plan, mode } = JSON.parse(text) as Job;
+    const used: Session["files"] = [];
+    let exposure = 0;
+    const photos: Photo[] = plan.frames.map((f, index) => {
+      const { name, size } = measured.files[index]!;
+      const a = analyses[index];
+      const photo: Photo = {
+        name, stars: a?.stars.length ?? 0, width: a?.fwhm ?? 0, sky: a?.sky[1] ?? 0, weight: "Ok" in f ? f.Ok.weight : 0,
+      };
+      if ("Ok" in f) {
+        used.push({ index, name, size });
+        exposure += a?.source.meta.exposure_s ?? 0;
+      } else {
+        photo.out = a ? REASONS[f.Err] ?? f.Err : "Not a readable photo";
+        if (a) rejected.push({ name, reason: photo.out });
+      }
+      return photo;
+    });
+    // Levels in sensor steps show how well the exposure and the files suit stacking.
+    const { sky, noise, source: { meta } } = analyses[plan.reference]!;
+    const steps = (v: number[]) => v.map((x) => +(x * (meta.white - meta.black)).toFixed(2));
+    Object.assign(this.facts, { mode, settings, skySteps: steps(sky), noiseSteps: steps(noise), shadingMap: meta.shading, drift: Math.round(plan.drift) });
+    const defects = await chief.call("findDefects", text);
     this.clock("alignSeconds", aligning);
 
     // Keep the previous result until the new one is complete.
     const dir = `run-${Date.now()}`;
     await writeFile(dir, "plan.json", text);
     await writeFile(dir, "defects.bin", defects);
-    const summary = { selected: files.length, used: used.length, exposure, rejected, seconds: 0 };
+    const notes = (await Promise.all(this.crew.map((w) => w.call("mismatch")))).filter((v) => v);
+    const summary: Session["summary"] = { selected: measured.files.length, used: used.length, exposure, rejected, seconds: 0, mode };
+    if (notes[0]) summary.note = `Calibration not used: ${notes[0]}`;
+    else if (settings.mode === "landscape" && mode === "sky") summary.note = "No landscape found. The sky was stacked alone.";
     const session: Session = {
-      version: VERSION, dir, files: used, reference: plan.reference, prune: false, done: 0, slot: null, running: true, summary,
+      version: VERSION, dir, files: used, reference: plan.reference, prune: false, done: 0, slot: null, running: true, summary, settings, measured, photos,
     };
     summary.seconds = this.lap();
     this.state.session = session;
@@ -169,17 +219,17 @@ export class Runner {
 
   private async run(session: Session, files: Map<number, File>) {
     const text = await (await readFile(session.dir, "plan.json")).text();
-    const plan = JSON.parse(text) as Plan;
+    const { plan, mode } = JSON.parse(text) as Job;
     const defects = new Uint8Array(await (await readFile(session.dir, "defects.bin")).arrayBuffer());
     const share = this.crew.map((_, k) => Array.from({ length: PIECES }, (_, p) => p).filter((p) => p % this.crew.length === k));
     await Promise.all(this.crew.map((w, k) => w.call("begin", text, defects, share[k]!, PIECES)));
     if (session.slot) {
-      await Promise.all(this.crew.map((w, k) => w.call("loadCells", session.dir, session.slot!, share[k]!)));
+      await Promise.all(this.crew.map((w, k) => w.call("loadCells", session.dir, session.slot!, share[k]!, session.prune)));
     }
     session.running = true;
     await saveState(this.state);
 
-    const cells = plan.width * plan.height * 36;
+    const cells = plan.width * plan.height * CELLS[mode];
     const { quota = 0, usage = 0 } = await navigator.storage.estimate();
     const checkpoints = quota - usage > 3.5 * cells;
     this.facts.checkpoints = checkpoints;
@@ -201,7 +251,7 @@ export class Runner {
     for (let p = 0; p < PIECES; p++) covers.push(await this.crew[p % this.crew.length]!.call("cover", p));
     const cover = new Float32Array(covers.reduce((s, c) => s + c.length, 0));
     covers.reduce((at, c) => (cover.set(c, at), at + c.length), 0);
-    const area = await this.crew[0]!.call("coveredArea", cover, plan.width);
+    const area = await this.crew[0]!.call("coveredArea", cover);
     const parts = await Promise.all(Array.from({ length: PIECES }, async (_, piece) => ({
       piece, start: await this.crew[piece % this.crew.length]!.call("savePart", session.dir, piece, area),
     })));
@@ -216,7 +266,7 @@ export class Runner {
 
     session.summary.seconds += this.lap();
     const { x, y } = JSON.parse(area) as { x: number; y: number };
-    this.state.result = { ...done, dir: session.dir, area: { x, y }, summary: session.summary };
+    this.state.result = { ...done, dir: session.dir, area: { x, y }, summary: session.summary, settings: session.settings, measured: session.measured, photos: session.photos };
     delete this.state.session;
     await saveState(this.state);
     await removeFiles(session.dir, (name) => /^(cells|part|defects|plan)/.test(name));
@@ -268,7 +318,7 @@ export class Runner {
 
   private async checkpoint(session: Session, share: number[][]) {
     const slot = session.slot === "a" ? "b" : "a";
-    await Promise.all(this.crew.map((w, k) => w.call("saveCells", session.dir, slot, share[k]!)));
+    await Promise.all(this.crew.map((w, k) => w.call("saveCells", session.dir, slot, share[k]!, session.prune)));
     const old = session.slot;
     session.slot = slot;
     session.summary.seconds += this.lap();
@@ -277,8 +327,9 @@ export class Runner {
   }
 }
 
-/** Finds the photos of an unfinished session. Returns the number of missing photos when some are absent. */
-export function matchFiles(session: Session, files: File[]): Map<number, File> | number {
+/** Finds the photos of an earlier session by name and size. Returns the number of missing photos when
+ *  some are absent. */
+export function matchFiles(wanted: (FileId & { index: number })[], files: File[]): Map<number, File> | number {
   const known = new Map<string, File[]>();
   for (const f of files) {
     const key = `${f.size} ${f.name}`;
@@ -286,7 +337,7 @@ export function matchFiles(session: Session, files: File[]): Map<number, File> |
   }
   const out = new Map<number, File>();
   let missing = 0;
-  for (const f of session.files) {
+  for (const f of wanted) {
     const file = known.get(`${f.size} ${f.name}`)?.shift();
     if (file) out.set(f.index, file);
     else missing++;

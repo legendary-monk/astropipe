@@ -2,7 +2,9 @@ import { Remote, WorkerError } from "./rpc";
 import { PREVIEW, Runner, matchFiles, settings } from "./session";
 import type { Progress, Step } from "./session";
 import { loadState, readFile, saveState, tidy } from "./store";
-import type { Rejected, Result, State } from "./store";
+import type { Rejected, Result, Settings, State } from "./store";
+import { Border } from "./border";
+import { Options, PhotoList } from "./stacking";
 import { AUTO, GROUPS, LOOKS } from "./tools";
 import type { Levels, Look, Slider } from "./tools";
 import { drawTrails } from "./trails";
@@ -11,6 +13,7 @@ import { Viewer } from "./viewer";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const STEPS: Record<Step, string> = {
+  calibrate: "Joining calibration photos",
   measure: "Finding stars",
   align: "Aligning",
   stack: "Stacking",
@@ -66,8 +69,15 @@ function goHome(problem = "") {
   drawTrails($<HTMLCanvasElement>("home-trails"), 0.05);
 }
 
-/** Phones often save a JPEG copy of each RAW photo. */
-const isRaw = (f: File) => !/\.(jpe?g|heic|heif|png|webp|gif|mp4|mov|txt|xmp|tiff?|fits?)$/i.test(f.name);
+const FINISHED = /\.(jpe?g|png|tiff?)$/i;
+const USELESS = /\.(heic|heif|webp|gif|mp4|mov|txt|xmp|json|html?|zip)$/i;
+
+/** The photos to stack. Phones often save a JPEG copy of each RAW photo, and the copies do not count. */
+function choose(all: File[]): File[] {
+  const photos = all.filter((f) => !USELESS.test(f.name));
+  const raw = photos.filter((f) => !FINISHED.test(f.name));
+  return raw.length ? raw : photos;
+}
 
 const picture = $<HTMLInputElement>("picture");
 picture.onchange = () => {
@@ -106,25 +116,42 @@ async function openFile(file: File) {
   await openResult(state.result!);
 }
 
+const options = new Options($("options"), "first", true);
+/** Photos of the last stack by their number. They allow a new stack without another selection. */
+let known: { dir: string; files: Map<number, File> } | undefined;
+
 const files = $<HTMLInputElement>("files");
 files.onchange = () => {
-  const raw = [...(files.files ?? [])].filter(isRaw);
-  const picked = files.files?.length ?? 0;
+  const all = [...(files.files ?? [])];
   files.value = "";
-  if (!picked) return;
-  if (!raw.length) return goHome("These are finished pictures (JPEG or similar). Select the RAW photos, usually DNG files.");
-  if (raw.length < 3) return goHome("Select at least 3 RAW photos. 100 or more give a clean picture.");
-  void work((r) => r.start(raw));
+  if (!all.length) return;
+  const photos = choose(all);
+  if (!photos.length) return goHome("The app cannot read these files. Set the camera to RAW or JPEG. HEIC does not work.");
+  if (photos.length < 3) return goHome("Select at least 3 photos of one session. 30 or more give a clean picture.");
+  void work(async (r) => {
+    await r.start(photos, options.value, options.calibrators);
+    remember(photos);
+  });
 };
+
+function remember(photos: File[]) {
+  const measured = state.result?.measured;
+  const found = measured && matchFiles(measured.files.map((f, index) => ({ ...f, index })), photos);
+  known = found instanceof Map ? { dir: measured!.dir, files: found } : undefined;
+}
 
 const again = $<HTMLInputElement>("again");
 again.onchange = () => {
-  const found = matchFiles(state.session!, [...(again.files ?? [])]);
+  const photos = [...(again.files ?? [])];
+  const found = matchFiles(state.session!.files, photos);
   again.value = "";
   if (typeof found === "number") {
     return goHome(`${plural(found, "photo")} of this session ${found === 1 ? "is" : "are"} not in the selection. Select all photos of the session.`);
   }
-  void work((r) => r.resume(found));
+  void work(async (r) => {
+    await r.resume(found);
+    remember(photos);
+  });
 };
 
 $("discard").onclick = async () => {
@@ -146,8 +173,8 @@ document.addEventListener("visibilitychange", stayAwake);
 addEventListener("beforeunload", (e) => runner && e.preventDefault());
 
 function progress(p: Progress) {
-  const before: Record<Step, number> = { measure: 0, align: 1, stack: 1, clean: 2, finish: 3 };
-  const share = (before[p.step] + (p.step === "align" || p.step === "finish" ? 0 : p.done / p.total)) / 3;
+  const before: Record<Step, number> = { calibrate: 0, measure: 0, align: 1, stack: 1, clean: 2, finish: 3 };
+  const share = (before[p.step] + (p.total === 1 ? 0 : p.done / p.total)) / 3;
   if ($("step").textContent !== STEPS[p.step]) $("step").textContent = STEPS[p.step];
   $("count").textContent = p.total > 1 ? `${p.done} of ${p.total} photos` : "Please wait";
   $<HTMLProgressElement>("bar").value = share;
@@ -201,9 +228,11 @@ const viewer = new Viewer($("stage"), $("sheet"), $("crop"), (crop, done) => {
   look = { ...look, crop };
   if (done) commit();
 });
-const cropping = () => tab === "frame";
-/** The crop frame needs the complete picture under it. */
+/** The crop frame and the border brush need the complete picture under them. */
+const cropping = () => tab === "frame" || tab === "land";
 const shown = (): Look => (cropping() ? { ...look, crop: [0, 0, 1, 1] } : look);
+
+const NAMES = { auto: "", sky: "", landscape: "Sky and landscape. ", trails: "Star trails. " };
 
 async function openResult(r: Result) {
   show("result");
@@ -211,7 +240,7 @@ async function openResult(r: Result) {
   darkroom?.close();
   darkroom = new Remote();
   try {
-    const { corners } = await darkroom.call("openPreview", r.dir, r.preview);
+    const { corners, land, trails } = await darkroom.call("openPreview", r.dir, r.preview);
     auto = { ...AUTO, corners: corners && r.imported ? 1 : 0 };
     // A finished picture already has contrast and colour. The full strength would double them.
     if ((JSON.parse(r.master) as { finished?: boolean }).finished) auto = { ...auto, stretch: 0.4, colour: 0.4 };
@@ -219,7 +248,12 @@ async function openResult(r: Result) {
     kept = look;
     [past, future] = [[], []];
     tab = "looks";
-    for (const tool of ["corners"]) $(tool).closest<HTMLElement>(".tool")!.hidden = !corners;
+    const tools: [Slider, boolean][] = [["corners", corners], ["land", land], ["stars", !trails], ["starlight", !trails]];
+    for (const [tool, on] of tools) $(tool).closest<HTMLElement>(".tool")!.hidden = !on;
+    $("tab-stars").hidden = trails;
+    // Without a landscape the user can still paint one.
+    $("tab-land").hidden = !r.measured;
+    openRestack(r);
     await prepareCompare(r);
     refresh();
     viewer.reset();
@@ -229,7 +263,9 @@ async function openResult(r: Result) {
   }
   const s = r.summary;
   const exposure = s.exposure >= 60 ? `, ${plural(Math.round(s.exposure / 60), "minute")} of light` : "";
-  $("facts").textContent = r.imported ? `${r.imported}, ${r.width} x ${r.height} pixels.` : `Made from ${s.used} of ${plural(s.selected, "photo")}${exposure}.`;
+  $("facts").textContent = r.imported ? `${r.imported}, ${r.width} x ${r.height} pixels.` : `${NAMES[s.mode ?? "sky"]}Made from ${s.used} of ${plural(s.selected, "photo")}${exposure}.`;
+  $("note").hidden = !s.note;
+  $("note").textContent = s.note ?? "";
   listRejected("result-rejects", s.rejected);
   const facts = localStorage.getItem("report");
   $("tech").hidden = !facts || !!r.imported;
@@ -266,6 +302,48 @@ function drawBefore() {
   c.rotate((turn * Math.PI) / 2);
   c.drawImage(beforePhoto, -w / 2, -h / 2);
 }
+
+// ------------------------------------------------------------------------------ stack again
+
+const choices = new Options($("options-again"), "again", false);
+const list = new PhotoList($("photos"));
+const border = new Border($<HTMLCanvasElement>("border"), () => refresh());
+
+function openRestack(r: Result) {
+  const open = !!(r.measured && r.settings);
+  $("restack").hidden = !open;
+  if (!open) return;
+  choices.value = r.settings!;
+  list.show(r.photos ?? []);
+  border.strokes = structuredClone(r.settings!.strokes);
+}
+
+/** The settings on the screen for another stack. */
+function newSettings(): Settings {
+  const s = { ...choices.value, left_out: list.leftOut, strokes: border.strokes };
+  // Painted ground is a landscape, also when the app did not find one.
+  if (s.strokes.some((p) => !p.sky) && (s.mode === "sky" || s.mode === "auto")) s.mode = "landscape";
+  return s;
+}
+
+function restack() {
+  const measured = state.result!.measured!;
+  // The browser forgets the photos when the page closes.
+  if (known?.dir !== measured.dir) return $("same").click();
+  const { files } = known;
+  const settings = newSettings();
+  void work((r) => r.again(measured, files, settings));
+}
+$("restack-now").onclick = restack;
+const same = $<HTMLInputElement>("same");
+same.onchange = () => {
+  const photos = [...(same.files ?? [])];
+  same.value = "";
+  if (!photos.length) return;
+  remember(photos);
+  if (known) return restack();
+  $("busy").textContent = "Select the same photos as before";
+};
 
 let rendering = false, stale = false;
 /** Draws the newest slider position. Skips positions that are already outdated. */
@@ -341,6 +419,26 @@ $("group-looks").append(...LOOKS.map((l) => {
   return button;
 }));
 
+const brush = (label: string, kind: "sky" | "land") => {
+  const b = element("button", { type: "button", textContent: label });
+  b.setAttribute("aria-pressed", "false");
+  b.onclick = () => {
+    const on = b.getAttribute("aria-pressed") !== "true";
+    b.parentElement!.querySelectorAll("button").forEach((o) => o.setAttribute("aria-pressed", String(o === b && on)));
+    border.use(on ? kind : undefined);
+  };
+  return b;
+};
+$("group-land").append(
+  element("p", { textContent: "Is a part of the landscape blurred or missing? Select a brush, paint a line on that part of the picture, and stack again. One short line is often enough." }),
+  element("div", { className: "choices", id: "brushes" }, brush("Paint sky", "sky"), brush("Paint landscape", "land")),
+  element("button", { type: "button", id: "unpaint", className: "quiet", textContent: "Remove last line", onclick: () => {
+    border.strokes.pop();
+    refresh();
+  } }),
+  element("button", { type: "button", id: "repaint", textContent: "Stack again with these lines", onclick: restack }),
+);
+
 $("group-frame").append(
   element("p", { textContent: "Drag the corners. The crop is shown when you open another tool." }),
   element("button", { type: "button", textContent: "Turn right", onclick: () => change({ ...look, turn: (look.turn + 1) % 4, crop: [0, 0, 1, 1] }) }),
@@ -384,7 +482,13 @@ function refresh() {
   }
   $<HTMLButtonElement>("undo").disabled = !past.length;
   $<HTMLButtonElement>("redo").disabled = !future.length;
-  viewer.showCrop(cropping() ? look.crop : undefined);
+  viewer.showCrop(tab === "frame" ? look.crop : undefined);
+  const r = state.result;
+  const painting = tab === "land" && r?.measured;
+  border.show(painting ? { ...r.area, width: r.width, height: r.height, turn: look.turn } : undefined);
+  if (!painting) $("brushes").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", "false"));
+  $<HTMLButtonElement>("unpaint").disabled = !border.strokes.length;
+  $<HTMLButtonElement>("repaint").disabled = JSON.stringify(border.strokes) === JSON.stringify(r?.settings?.strokes ?? []);
   histogram.draw(look.levels);
 }
 
@@ -443,7 +547,7 @@ button.onkeydown = (e) => (e.key === " " || e.key === "Enter") && compare(true);
 button.onkeyup = () => compare(false);
 button.oncontextmenu = (e) => e.preventDefault();
 
-const TYPES = { jpeg: ["jpg", "image/jpeg"], tiff: ["tif", "image/tiff"], fits: ["fits", "application/fits"] } as const;
+const TYPES = { jpeg: ["jpg", "image/jpeg"], tiff: ["tif", "image/tiff"], tiff32: ["tif", "image/tiff"], fits: ["fits", "application/fits"] } as const;
 type Kind = keyof typeof TYPES;
 
 async function develop(kind: Kind): Promise<File> {
@@ -455,7 +559,7 @@ async function develop(kind: Kind): Promise<File> {
   try {
     const bytes = await worker.call("develop", r.dir, r.master, kind, JSON.stringify(look));
     const [extension, type] = TYPES[kind];
-    return new File([bytes], `astro-pipe-${new Date().toISOString().slice(0, 10)}.${extension}`, { type });
+    return new File([bytes], `astro-pipe-${kind === "tiff32" ? "linear-" : ""}${new Date().toISOString().slice(0, 10)}.${extension}`, { type });
   } finally {
     worker.close();
     buttons.forEach((b) => (b.disabled = false));

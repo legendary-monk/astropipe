@@ -1,6 +1,7 @@
 // End-to-end test of the built app on an emulated phone.
 // Usage: node e2e/run.mjs PHOTO_FOLDER REFERENCE.fits [SCREENSHOT_FOLDER]
 // REFERENCE.fits is the stack that the command-line tool makes from the same photos.
+// The environment variable LANDSCAPE can name a folder with photos that show a landscape.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,9 +50,9 @@ try {
   let page = await visit();
   await shot(page, "home");
 
-  // Finished pictures are refused with an explanation.
+  // One photo is not a session.
   await page.setInputFiles("#files", photos.filter((p) => p.endsWith(".jpg")));
-  await visible(page, "These are finished pictures");
+  await visible(page, "Select at least 3 photos");
 
   // Stop returns to the start without an error message.
   await page.setInputFiles("#files", photos);
@@ -79,7 +80,7 @@ try {
   await page.waitForFunction(() => document.querySelector("#busy").textContent === "" && document.querySelector("#view").width > 300);
   console.log(`resumed at ${complete}% of stacking`);
   await shot(page, "result");
-  assert.match(await page.locator("#result-rejects").textContent(), /broken\.dng: Not a readable RAW photo/);
+  assert.match(await page.locator("#result-rejects").textContent(), /broken\.dng: Not a readable photo/);
 
   // A slider changes the picture, and reset restores it.
   const pixels = () => page.evaluate(async () => {
@@ -194,6 +195,16 @@ try {
   await page.getByText("Technical report").click();
   assert.match(await page.locator("#report").textContent(), /"camera"/);
 
+  // The same photos become star trails without another measurement.
+  await page.getByText("Stack again in another way").click();
+  await page.locator("#restack").getByText("Star trails", { exact: true }).first().click();
+  await page.locator("#restack").getByText("Expert options").click();
+  await shot(page, "again");
+  await page.locator("#restack-now").click();
+  await visible(page, "Star trails. Made from");
+  await idle();
+  await shot(page, "trails");
+
   // The files open again as pictures: a JPEG, a 16-bit TIFF, the FITS stack and one RAW photo.
   const outputs = mkdtempSync(join(tmpdir(), "astro-files-"));
   const fitsFile = await save("fits");
@@ -211,6 +222,36 @@ try {
   await page.getByText("Open another picture").click();
   await page.setInputFiles("#picture", photos.find((p) => p.endsWith("broken.dng")));
   await visible(page, "This file could not be opened");
+
+  // A landscape is found without a question. The user can then correct its border.
+  if (process.env.LANDSCAPE) {
+    const list = readdirSync(process.env.LANDSCAPE).sort().map((n) => join(process.env.LANDSCAPE, n));
+    await page.setInputFiles("#files", list);
+    await visible(page, `Sky and landscape. Made from ${list.length} of ${list.length}`);
+    await idle();
+    await shot(page, "landscape");
+    const found = await pixels();
+    await page.getByRole("tab", { name: "Landscape" }).click();
+    await page.locator("#land").fill("1");
+    await idle();
+    assert.notEqual(await pixels(), found);
+    await page.getByRole("button", { name: "Paint landscape" }).click();
+    await page.evaluate(() => scrollTo(0, 0));
+    const box = await page.locator("#border").boundingBox();
+    await page.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.2, { steps: 5 });
+    await page.mouse.up();
+    await shot(page, "border");
+    await page.locator("#repaint").click();
+    await page.locator("#work").waitFor();
+    await visible(page, "Sky and landscape. Made from");
+    await idle();
+    await shot(page, "border-after");
+    await page.getByText("Open another picture").click();
+    await page.setInputFiles("#picture", join(outputs, "d.dng"));
+    await visible(page, "d.dng, ");
+  }
 
   // The installed app opens the last picture without a network.
   await page.evaluate(() => navigator.serviceWorker.ready);

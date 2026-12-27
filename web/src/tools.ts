@@ -2,7 +2,7 @@
 export type Levels = [number, number, number];
 export type Look = {
   stretch: number; background: number; colour: number; noise: number; stars: number; starlight: number;
-  corners: number; sky: number; cores: number; detail: number; warmth: number; green: number;
+  corners: number; sky: number; land: number; cores: number; detail: number; warmth: number; green: number;
   /** Black point, midtone, white point: for all colours, then red, green, blue. */
   levels: Levels[];
   turn: number;
@@ -12,7 +12,7 @@ export type Look = {
 export type Slider = Exclude<keyof Look, "turn" | "crop" | "levels">;
 
 export const AUTO: Look = {
-  stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1, corners: 0, sky: 0.5,
+  stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1, corners: 0, sky: 0.5, land: 0.5,
   cores: 0, detail: 0, warmth: 0.5, green: 0.8, levels: [[0, 0.5, 1], [0, 0.5, 1], [0, 0.5, 1], [0, 0.5, 1]], turn: 0, crop: [0, 0, 1, 1],
 };
 
@@ -41,6 +41,9 @@ export const GROUPS: { id: string; label: string; tools: Tool[] }[] = [
   { id: "stars", label: "Stars", tools: [
     { key: "stars", label: "Star size", help: "Smaller stars let a nebula stand out." },
     { key: "starlight", label: "Star brightness", help: "Zero removes the stars." },
+  ] },
+  { id: "land", label: "Landscape", tools: [
+    { key: "land", label: "Landscape brightness", help: "Zero is a dark outline. The sky does not change." },
   ] },
   { id: "frame", label: "Crop", tools: [] },
 ];
