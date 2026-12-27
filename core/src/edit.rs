@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyse::median;
 use crate::flat::Flat;
+use crate::layers::{self, Layer};
 use crate::linear::Linear;
 use crate::surface::Surface;
 
 /// Slider positions from 0 to 1. The default is the automatic result.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Look {
     /// How far faint detail is lifted.
@@ -39,10 +40,17 @@ pub struct Look {
     pub green: f32,
     /// Black point, midtone and white point from 0 to 1: for all colours, then red, green, blue.
     pub levels: [[f32; 3]; 4],
+    /// Keeps the light as recorded, also the brightness of the sky: no brightness curve and none
+    /// of the tools that need one.
+    pub linear: bool,
+    /// Further changes on top, from bottom to top.
+    pub layers: Vec<Layer>,
     /// Quarter turns to the right.
     pub turn: u8,
     /// Left, top, right and bottom edge from 0 to 1, after the turn.
     pub crop: [f32; 4],
+    /// Width of a black border with a thin line. 0 has no border.
+    pub frame: f32,
 }
 
 impl Default for Look {
@@ -61,27 +69,32 @@ impl Default for Look {
             warmth: 0.5,
             green: 0.8,
             levels: [NO_LEVELS; 4],
+            linear: false,
+            layers: Vec::new(),
             turn: 0,
             crop: [0.0, 0.0, 1.0, 1.0],
+            frame: 0.0,
         }
     }
 }
 
 /// Levels that change nothing.
 pub const NO_LEVELS: [f32; 3] = [0.0, 0.5, 1.0];
-/// Number of brightness steps in [`Picture::histogram`].
-pub const BINS: usize = 512;
+/// Number of brightness steps in a histogram. Enough for the narrow peak of an unstretched stack.
+pub const BINS: usize = 1 << 14;
+/// Longer side of the pictures from [`Preview::stages`].
+const STAGE: usize = 180;
 
 /// Finished picture, sRGB, 16 bits per channel, interleaved.
 pub struct Picture {
     pub width: usize,
     pub height: usize,
     pub rgb: Vec<u16>,
-    /// Pixels per brightness step before the levels, for red, green and blue in turn.
-    pub histogram: Vec<u32>,
+    /// Pixels of the border on each side. Part of the size.
+    pub border: usize,
 }
 
-type Planes = [Vec<f32>; 3];
+pub(crate) type Planes = [Vec<f32>; 3];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Edit {
@@ -233,6 +246,15 @@ impl Edit {
 
     /// For the full picture. Frees the stack early to limit memory use.
     pub fn develop(self, look: &Look) -> Picture {
+        let (w, h, scale) = (self.width, self.height, self.scale);
+        let mut rgb = self.base(look);
+        set_levels(&mut rgb, &look.levels);
+        layers::apply(&look.layers, &mut rgb, w, h, scale);
+        cut(&rgb, w, h, look)
+    }
+
+    /// Everything before the levels and the layers.
+    fn base(self, look: &Look) -> Planes {
         let (w, h) = (self.width, self.height);
         let (mut rgb, [mut noise, green, blue]) = (self.planes, self.sigma);
         for ((r, g), b) in noise.iter_mut().zip(green).zip(blue) {
@@ -258,6 +280,16 @@ impl Edit {
         neutral_sky(&mut rgb);
         limit_green(&mut rgb, look.green.clamp(0.0, 1.0));
         warm(&mut rgb, look.warmth);
+        if look.linear {
+            // The gradient removal took the sky away. Without it, the first black point has
+            // nothing to cut. Many stacks come with their sky at zero, and then half of its noise
+            // would be black. A finished picture returns to its display values.
+            let level = sky[1].mean() as f32;
+            let level = if self.finished.is_some() { level } else { level.max(5.0 * self.tone.noise) };
+            let show = if self.finished.is_some() { display } else { |v| v };
+            each_pixel(&mut rgb, |p| p.map(|v| show((v + level).clamp(0.0, 1.0))));
+            return rgb;
+        }
         stretch(&mut rgb, look.stretch, self.tone);
         let pixels = |full: usize| (full as f32 / self.scale as f32).round().max(1.0) as usize;
         dim_stars(&mut rgb, w, h, look.starlight, pixels(7));
@@ -266,7 +298,7 @@ impl Edit {
         darken_sky(&mut rgb, look);
         saturate(&mut rgb, look.colour);
         natural_stars(&mut rgb, w, h);
-        cut(&rgb, w, h, look)
+        rgb
     }
 
     /// The picture before editing. Light values get a plain brightness curve, because they
@@ -279,16 +311,21 @@ impl Edit {
         let mut rgb = self.planes;
         for (p, k) in rgb.iter_mut().zip(gain) {
             for v in p.iter_mut() {
-                let x = *v / k;
-                *v = if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+                *v = display(*v / k);
             }
         }
-        cut(&rgb, self.width, self.height, &Look::default())
+        let (w, h, look) = (self.width, self.height, Look::default());
+        cut(&rgb, w, h, &look)
     }
 
     /// The lens loss is known, so the corner correction has an effect.
     pub fn has_flat(&self) -> bool {
         self.flat.is_some()
+    }
+
+    /// The corner correction is safe without a look at the picture.
+    pub fn trusts_flat(&self) -> bool {
+        self.flat.as_ref().is_some_and(|f| f.0.is_lens())
     }
 }
 
@@ -306,19 +343,24 @@ impl Picture {
     }
 }
 
+/// Linear light to display value.
+fn display(v: f32) -> f32 {
+    if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
 /// Fixed pattern of values from 0 to 1 without visible structure.
 fn dither(x: usize, y: usize) -> f32 {
     (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract()
 }
 
-fn each_pixel(rgb: &mut Planes, f: impl Fn([f32; 3]) -> [f32; 3]) {
+pub(crate) fn each_pixel(rgb: &mut Planes, mut f: impl FnMut([f32; 3]) -> [f32; 3]) {
     let [r, g, b] = rgb;
     for ((r, g), b) in r.iter_mut().zip(g).zip(b) {
         [*r, *g, *b] = f([*r, *g, *b]);
     }
 }
 
-fn luminance(p: [f32; 3]) -> f32 {
+pub(crate) fn luminance(p: [f32; 3]) -> f32 {
     0.3 * p[0] + 0.5 * p[1] + 0.2 * p[2]
 }
 
@@ -454,7 +496,7 @@ fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32, ste
     // Each plane is cleaned without them, on a patch of the surrounding sky.
     let level = local_level(&rgb[0], w, h);
     let bright = |i: usize| f32::from(rgb[0][i] - level[i] > 3.5 * noise[i]);
-    let mut star = extreme(&(0..w * h).map(bright).collect::<Vec<_>>(), w, h, 1, f32::max);
+    let mut star = highest(&(0..w * h).map(bright).collect::<Vec<_>>(), w, h, 1);
     // Stars only add light. A darker pixel at the rim is noise.
     star.iter_mut().enumerate().filter(|(i, _)| rgb[0][*i] <= level[*i]).for_each(|(_, s)| *s = 0.0);
     for (c, plane) in rgb.iter_mut().enumerate() {
@@ -464,7 +506,7 @@ fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32, ste
             kept[i] = plane[i] - level[i];
             plane[i] = level[i];
         }
-        shrink(plane, noise, w, h, amount * if c == 0 { 4.5 } else { 7.0 });
+        shrink(plane, |i| noise[i], w, h, amount * if c == 0 { 4.5 } else { 7.0 });
         if c > 0 {
             // Wide colour differences far below one sensor step come from rounding.
             let sky = median(&mut plane.iter().step_by(17).copied().collect::<Vec<_>>());
@@ -485,7 +527,7 @@ fn denoise(rgb: &mut Planes, noise: &[f32], w: usize, h: usize, amount: f32, ste
 }
 
 /// Brightness between the stars: median of small blocks, interpolated.
-fn local_level(plane: &[f32], w: usize, h: usize) -> Vec<f32> {
+pub(crate) fn local_level(plane: &[f32], w: usize, h: usize) -> Vec<f32> {
     const BLOCK: usize = 10;
     let (cols, rows) = (w / BLOCK, h / BLOCK);
     let mut buffer = Vec::with_capacity(BLOCK * BLOCK);
@@ -527,12 +569,12 @@ fn local_level(plane: &[f32], w: usize, h: usize) -> Vec<f32> {
     out
 }
 
-fn shrink(plane: &mut [f32], noise: &[f32], w: usize, h: usize, strength: f32) {
+pub(crate) fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32, w: usize, h: usize, strength: f32) {
     let mut smooth = plane.to_vec();
     let mut next = vec![0f32; w * h];
     let mut line = Vec::new();
     plane.fill(0.0);
-    let mut typical: Vec<f32> = noise.iter().step_by(17).copied().collect();
+    let mut typical: Vec<f32> = (0..w * h).step_by(17).map(&noise).collect();
     let typical = median(&mut typical).max(1e-12);
     for scale in 0..SCALES {
         blur(&smooth, &mut next, &mut line, w, h, 1 << scale);
@@ -543,7 +585,7 @@ fn shrink(plane: &mut [f32], noise: &[f32], w: usize, h: usize, strength: f32) {
             let d = smooth[i] - next[i];
             // The sky has no small dark spots, so those are always noise.
             let dark = if d < 0.0 && scale < 2 { 2.0 } else { 1.0 };
-            let t = strength * level * noise[i] * dark;
+            let t = strength * level * noise(i) * dark;
             // Keeps strong detail unchanged and fades weak detail smoothly.
             plane[i] += d * (1.0 - t * t / (d * d).max(1e-20)).max(0.0);
         }
@@ -553,7 +595,7 @@ fn shrink(plane: &mut [f32], noise: &[f32], w: usize, h: usize, strength: f32) {
 }
 
 /// B3 spline blur with holes between the taps. Edges are mirrored.
-fn blur(src: &[f32], dst: &mut [f32], line: &mut Vec<f32>, w: usize, h: usize, gap: usize) {
+pub(crate) fn blur(src: &[f32], dst: &mut [f32], line: &mut Vec<f32>, w: usize, h: usize, gap: usize) {
     const K: [f32; 3] = [0.375, 0.25, 0.0625];
     let mirror = |i: isize, n: usize| {
         let n = n as isize;
@@ -563,9 +605,18 @@ fn blur(src: &[f32], dst: &mut [f32], line: &mut Vec<f32>, w: usize, h: usize, g
     // Rows.
     for y in 0..h {
         let s = &src[y * w..][..w];
-        for (x, d) in dst[y * w..][..w].iter_mut().enumerate() {
+        let d = &mut dst[y * w..][..w];
+        let edge = (2 * gap).min(w);
+        for x in (0..edge).chain((w - edge).max(edge)..w) {
             let at = |o: isize| s[mirror(x as isize + o * gap as isize, w)];
-            *d = K[0] * s[x] + K[1] * (at(-1) + at(1)) + K[2] * (at(-2) + at(2));
+            d[x] = K[0] * s[x] + K[1] * (at(-1) + at(1)) + K[2] * (at(-2) + at(2));
+        }
+        if w > 4 * gap {
+            let n = w - 4 * gap;
+            let [a, b, c, e, f] = [0, 1, 2, 3, 4].map(|i| &s[i * gap..][..n]);
+            for (i, d) in d[2 * gap..][..n].iter_mut().enumerate() {
+                *d = K[0] * c[i] + K[1] * (b[i] + e[i]) + K[2] * (a[i] + f[i]);
+            }
         }
     }
     // Columns, computed row by row to use the cache well. Rows needed later are kept in `line`.
@@ -573,8 +624,9 @@ fn blur(src: &[f32], dst: &mut [f32], line: &mut Vec<f32>, w: usize, h: usize, g
     line.extend_from_slice(dst);
     for y in 0..h {
         let rows = [-2isize, -1, 1, 2].map(|o| &line[mirror(y as isize + o * gap as isize, h) * w..][..w]);
+        let own = &line[y * w..][..w];
         for (x, d) in dst[y * w..][..w].iter_mut().enumerate() {
-            *d = K[0] * line[y * w + x] + K[1] * (rows[1][x] + rows[2][x]) + K[2] * (rows[0][x] + rows[3][x]);
+            *d = K[0] * own[x] + K[1] * (rows[1][x] + rows[2][x]) + K[2] * (rows[0][x] + rows[3][x]);
         }
     }
 }
@@ -648,8 +700,8 @@ fn dim_stars(rgb: &mut Planes, w: usize, h: usize, light: f32, r: usize) {
         return;
     }
     let behind = |p: &[f32]| {
-        let low = extreme(p, w, h, r, f32::min);
-        let open = extreme(&low, w, h, r, f32::max);
+        let low = lowest(p, w, h, r);
+        let open = highest(&low, w, h, r);
         drop(low);
         // The window is square. The blur hides its edges.
         let (mut soft, mut line) = (vec![0f32; w * h], Vec::new());
@@ -661,7 +713,7 @@ fn dim_stars(rgb: &mut Planes, w: usize, h: usize, light: f32, r: usize) {
     star.iter_mut().zip(&sky).for_each(|(s, b)| *s = ((*s - b - 0.03) / 0.05).clamp(0.0, 1.0));
     drop(sky);
     // Includes the faint rim of each star.
-    let star = extreme(&star, w, h, (r / 4).max(1), f32::max);
+    let star = highest(&star, w, h, (r / 4).max(1));
     for p in rgb.iter_mut() {
         let sky = behind(p);
         for i in 0..w * h {
@@ -704,45 +756,220 @@ fn structure(rgb: &mut Planes, w: usize, h: usize, look: &Look, scale: usize) {
 
 /// The histogram transformation of astronomy programs: cuts at the black and white points, then
 /// moves the midtone to half brightness.
-fn level(v: f32, [black, middle, white]: [f32; 3]) -> f32 {
+pub(crate) fn level(v: f32, [black, middle, white]: [f32; 3]) -> f32 {
     let x = ((v - black) / (white - black).max(0.001)).clamp(0.0, 1.0);
     let m = middle.clamp(0.001, 0.999);
     (m - 1.0) * x / ((2.0 * m - 1.0) * x - m)
 }
 
-/// Turns and crops the finished picture. Applies the levels.
-fn cut(rgb: &Planes, w: usize, h: usize, look: &Look) -> Picture {
-    let turn = look.turn % 4;
-    let (tw, th) = if turn % 2 == 1 { (h, w) } else { (w, h) };
-    let edge = |from: f32, to: f32, n: usize| {
-        let a = ((from.clamp(0.0, 1.0) * n as f32).round() as usize).min(n.saturating_sub(1));
-        let b = ((to.clamp(0.0, 1.0) * n as f32).round() as usize).clamp((a + 1).min(n), n);
-        (a, b)
-    };
-    let ((x0, x1), (y0, y1)) = (edge(look.crop[0], look.crop[2], tw), edge(look.crop[1], look.crop[3], th));
-    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
-    let mut histogram = vec![0u32; 3 * BINS];
-    let [all, each @ ..] = look.levels;
-    let neutral = look.levels == [NO_LEVELS; 4];
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let i = match turn {
+fn set_levels(rgb: &mut Planes, levels: &[[f32; 3]; 4]) {
+    let [all, each @ ..] = levels;
+    for (p, own) in rgb.iter_mut().zip(each) {
+        let neutral = *all == NO_LEVELS && *own == NO_LEVELS;
+        p.iter_mut().for_each(|v| {
+            *v = v.clamp(0.0, 1.0);
+            if !neutral {
+                *v = level(level(*v, *own), *all);
+            }
+        });
+    }
+}
+
+/// The visible part of the picture after turn and crop.
+struct View {
+    turn: u8,
+    w: usize,
+    h: usize,
+    x: (usize, usize),
+    y: (usize, usize),
+}
+
+impl View {
+    fn new(w: usize, h: usize, look: &Look) -> Self {
+        let turn = look.turn % 4;
+        let (tw, th) = if turn % 2 == 1 { (h, w) } else { (w, h) };
+        let edge = |from: f32, to: f32, n: usize| {
+            let a = ((from.clamp(0.0, 1.0) * n as f32).round() as usize).min(n.saturating_sub(1));
+            let b = ((to.clamp(0.0, 1.0) * n as f32).round() as usize).clamp((a + 1).min(n), n);
+            (a, b)
+        };
+        View { turn, w, h, x: edge(look.crop[0], look.crop[2], tw), y: edge(look.crop[1], look.crop[3], th) }
+    }
+
+    fn size(&self) -> (usize, usize) {
+        (self.x.1 - self.x.0, self.y.1 - self.y.0)
+    }
+
+    /// Positions of the visible pixels in the planes, in reading order.
+    fn pixels(&self) -> impl Iterator<Item = usize> {
+        let (w, h) = (self.w, self.h);
+        (self.y.0..self.y.1).flat_map(move |y| {
+            (self.x.0..self.x.1).map(move |x| match self.turn {
                 0 => y * w + x,
                 1 => (h - 1 - x) * w + y,
                 2 => (h - 1 - y) * w + w - 1 - x,
                 _ => x * w + w - 1 - y,
-            };
-            for (c, p) in rgb.iter().enumerate() {
-                let mut v = p[i].clamp(0.0, 1.0);
-                histogram[c * BINS + ((v * BINS as f32) as usize).min(BINS - 1)] += 1;
-                if !neutral {
-                    v = level(level(v, each[c]), all);
-                }
-                out.push((v * 65535.0 + 0.5) as u16);
+            })
+        })
+    }
+}
+
+/// Averages blocks of `k` x `k` pixels.
+fn average(plane: &[f32], w: usize, k: usize, sw: usize, sh: usize) -> Vec<f32> {
+    let mut out = vec![0f32; sw * sh];
+    for (y, row) in plane.chunks(w).take(sh * k).enumerate() {
+        for (o, block) in out[y / k * sw..][..sw].iter_mut().zip(row.chunks(k)) {
+            *o += block.iter().sum::<f32>() / (k * k) as f32;
+        }
+    }
+    out
+}
+
+fn histogram(rgb: &Planes, view: &View) -> Vec<u32> {
+    let mut out = vec![0u32; 3 * BINS];
+    for i in view.pixels() {
+        for (c, p) in rgb.iter().enumerate() {
+            out[c * BINS + ((p[i].clamp(0.0, 1.0) * BINS as f32) as usize).min(BINS - 1)] += 1;
+        }
+    }
+    out
+}
+
+/// Turns and crops the finished picture. Adds the border.
+fn cut(rgb: &Planes, w: usize, h: usize, look: &Look) -> Picture {
+    let view = View::new(w, h, look);
+    let (pw, ph) = view.size();
+    let whole = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+    let border = (0.12 * look.frame.clamp(0.0, 1.0) * pw.min(ph) as f32).round() as usize;
+    if border == 0 {
+        let mut out = Vec::with_capacity(pw * ph * 3);
+        view.pixels().for_each(|i| out.extend(rgb.iter().map(|p| whole(p[i]))));
+        return Picture { width: pw, height: ph, rgb: out, border };
+    }
+    let (width, height) = (pw + 2 * border, ph + 2 * border);
+    let mut out = vec![whole(0.02); width * height * 3];
+    // A thin line around the picture.
+    let (gap, line) = (border / 4, (border / 24).max(1));
+    for y in 0..height {
+        for x in 0..width {
+            let depth = x.min(y).min(width - 1 - x).min(height - 1 - y);
+            if (border.saturating_sub(gap + line)..border - gap).contains(&depth) {
+                out[(y * width + x) * 3..][..3].fill(whole(0.7));
             }
         }
     }
-    Picture { width: x1 - x0, height: y1 - y0, rgb: out, histogram }
+    for (n, i) in view.pixels().enumerate() {
+        let at = ((n / pw + border) * width + n % pw + border) * 3;
+        (0..3).for_each(|c| out[at + c] = whole(rgb[c][i]));
+    }
+    Picture { width, height, rgb: out, border }
+}
+
+/// Fast repeated rendering of a small copy. Remembers the work below the layer in use, so a
+/// slider of that layer does not repeat it.
+pub struct Preview {
+    edit: Edit,
+    base: Option<(Look, Planes)>,
+    below: Option<(Look, Planes)>,
+}
+
+/// A preview with its histogram, and the histogram of what the chosen layer receives. A histogram
+/// holds the pixels per brightness step, for red, green and blue in turn.
+pub struct Shown {
+    pub picture: Picture,
+    pub histogram: Vec<u32>,
+    pub below: Vec<u32>,
+}
+
+impl Preview {
+    pub fn new(edit: Edit) -> Self {
+        Preview { edit, base: None, below: None }
+    }
+
+    /// The parts of a look that decide the picture below layer `n`.
+    fn key(look: &Look, n: usize) -> Look {
+        let Look { turn, crop, frame, .. } = Look::default();
+        Look { layers: look.layers[..n].to_vec(), turn, crop, frame, ..look.clone() }
+    }
+
+    fn base(&mut self, look: &Look) -> &Planes {
+        let key = Look { levels: [NO_LEVELS; 4], ..Self::key(look, 0) };
+        let old = self.base.take().filter(|b| b.0 == key);
+        let new = old.unwrap_or_else(|| {
+            let planes = self.edit.clone().base(&key);
+            (key, planes)
+        });
+        &self.base.insert(new).1
+    }
+
+    /// The picture that layer `n` receives.
+    fn below(&mut self, look: &Look, n: usize) -> &Planes {
+        let key = Self::key(look, n);
+        let old = self.below.take().filter(|b| b.0 == key);
+        let new = old.unwrap_or_else(|| {
+            let mut planes = self.base(look).clone();
+            set_levels(&mut planes, &look.levels);
+            layers::apply(&key.layers, &mut planes, self.edit.width, self.edit.height, self.edit.scale);
+            (key, planes)
+        });
+        &self.below.insert(new).1
+    }
+
+    /// `layer` is the position of the layer in use.
+    pub fn render(&mut self, look: &Look, layer: Option<usize>) -> Shown {
+        let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
+        let view = View::new(w, h, look);
+        let n = layer.unwrap_or(look.layers.len()).min(look.layers.len());
+        let mut rgb = self.below(look, n).clone();
+        let below = histogram(&rgb, &view);
+        layers::apply(&look.layers[n..], &mut rgb, w, h, scale);
+        let histogram = if n == look.layers.len() { below.clone() } else { histogram(&rgb, &view) };
+        Shown { picture: cut(&rgb, w, h, look), histogram, below }
+    }
+
+    /// Small pictures: before the layers, then after each layer. Without the border.
+    pub fn stages(&mut self, look: &Look) -> Vec<Picture> {
+        let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
+        let k = w.max(h).div_ceil(STAGE).max(1);
+        let (sw, sh) = (w / k, h / k);
+        let look = Look { frame: 0.0, ..look.clone() };
+        let mut rgb = self.base(&look).each_ref().map(|p| average(p, w, k, sw, sh));
+        set_levels(&mut rgb, &look.levels);
+        let mut out = vec![cut(&rgb, sw, sh, &look)];
+        for layer in &look.layers {
+            layers::apply(std::slice::from_ref(layer), &mut rgb, sw, sh, scale * k);
+            out.push(cut(&rgb, sw, sh, &look));
+        }
+        out
+    }
+
+    /// Share of a layer at each visible pixel, from 0 to 255, in reading order.
+    pub fn mask(&mut self, look: &Look, layer: usize) -> Vec<u8> {
+        let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
+        let Some(l) = look.layers.get(layer) else { return Vec::new() };
+        let mask = layers::mask_of(l, self.below(look, layer), w, h, scale);
+        let share = |i: usize| mask.as_ref().map_or(255, |m| (m[i] * 255.0).round() as u8);
+        View::new(w, h, look).pixels().map(share).collect()
+    }
+
+    /// Average colour that a layer receives around a position. The position goes from 0 to 1 over
+    /// the picture before turn and crop.
+    pub fn sample(&mut self, look: &Look, layer: usize, x: f32, y: f32) -> [f32; 3] {
+        let (w, h) = (self.edit.width, self.edit.height);
+        if w == 0 || h == 0 {
+            return [0.0; 3];
+        }
+        let r = (w.max(h) / 280).max(1);
+        let range = |v: f32, n: usize| {
+            let at = ((v.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
+            at.saturating_sub(r)..(at + r + 1).min(n)
+        };
+        let rgb = self.below(look, layer.min(look.layers.len()));
+        // The median ignores a small star beside the sky.
+        [0, 1, 2].map(|c| {
+            median(&mut range(y, h).flat_map(|j| range(x, w).map(move |i| rgb[c][j * w + i])).collect::<Vec<_>>())
+        })
+    }
 }
 
 /// Makes stars smaller without making them darker. `power` 0 changes nothing.
@@ -753,7 +980,7 @@ fn shape_stars(rgb: &mut Planes, w: usize, h: usize, power: f32) {
     const R: usize = 3;
     let light: Vec<f32> = (0..w * h).map(|i| luminance([rgb[0][i], rgb[1][i], rgb[2][i]])).collect();
     let base = local_level(&light, w, h);
-    let peak = extreme(&light, w, h, R, f32::max);
+    let peak = highest(&light, w, h, R);
     for i in 0..w * h {
         let (star, top) = (light[i] - base[i], peak[i] - base[i]);
         // Faint grain is not a star.
@@ -793,15 +1020,25 @@ fn natural_stars(rgb: &mut Planes, w: usize, h: usize) {
     }
 }
 
-/// Minimum or maximum over a square window. Joins windows of growing size, so a large window
-/// costs little more than a small one.
-fn extreme(src: &[f32], w: usize, h: usize, r: usize, f: fn(f32, f32) -> f32) -> Vec<f32> {
+/// Largest value in a square window around each pixel.
+pub(crate) fn highest(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    extreme(src, w, h, r, f32::NEG_INFINITY, |a, b| if b > a { b } else { a })
+}
+
+/// Smallest value in a square window around each pixel.
+pub(crate) fn lowest(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    extreme(src, w, h, r, f32::INFINITY, |a, b| if b < a { b } else { a })
+}
+
+/// Joins windows of growing size, so a large window costs little more than a small one.
+/// `outside` stands for the values beyond the edges and must never win.
+#[inline]
+fn extreme(src: &[f32], w: usize, h: usize, r: usize, outside: f32, f: impl Fn(f32, f32) -> f32) -> Vec<f32> {
     let full = 2 * r + 1;
-    // Values outside the picture are NaN, which minimum and maximum ignore.
-    let mut tall = vec![f32::NAN; w * (h + 2 * r)];
+    let mut tall = vec![outside; w * (h + 2 * r)];
     let mut line = vec![0f32; w + 2 * r];
     for (row, out) in src.chunks(w).zip(tall[r * w..].chunks_mut(w)) {
-        line.fill(f32::NAN);
+        line.fill(outside);
         line[r..r + w].copy_from_slice(row);
         let mut have = 1;
         while have < full {
@@ -843,7 +1080,7 @@ mod tests {
         let (w, h) = (23usize, 17usize);
         let src: Vec<f32> = (0..w * h).map(|i| (i * 7919 % 1009) as f32).collect();
         for r in [1, 2, 3, 7] {
-            let fast = extreme(&src, w, h, r, f32::max);
+            let fast = highest(&src, w, h, r);
             for (i, v) in fast.iter().enumerate() {
                 let (x, y) = (i % w, i / w);
                 let near = (0..w * h).filter(|j| (j % w).abs_diff(x) <= r && (j / w).abs_diff(y) <= r);

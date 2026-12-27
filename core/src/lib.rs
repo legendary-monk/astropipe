@@ -9,6 +9,7 @@ pub mod flat;
 pub mod frame;
 pub mod geometry;
 pub mod import;
+pub mod layers;
 pub mod linear;
 pub mod register;
 mod rounding;

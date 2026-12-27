@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0f1a2e" />
+    <meta name="theme-color" content="#191919" />
     <meta name="description" content="Photo editor made for astrophotography. Photos are never uploaded." />
     <title>astro-pipe</title>
     <link rel="manifest" href="/manifest.webmanifest" />
@@ -13,14 +13,15 @@
   <body>
     <main id="home" class="screen">
       <canvas class="trails" id="home-trails" aria-hidden="true"></canvas>
+      <div>
       <h1>The photo editor for the night sky</h1>
-      <p>Open a stacked picture or a single photo. The app removes light pollution and dark corners, balances the colours on the stars, and gives you tools that only star photos need. Your photos stay on this phone.</p>
+      <p>Open a stacked picture or a single photo. The app removes light pollution and dark corners, balances the colours on the stars, and gives you tools that only star photos need. Your photos stay on this device.</p>
 
       <label class="button primary" for="picture">Open a picture</label>
       <input id="picture" type="file" />
       <p id="problem" class="problem" role="alert" hidden></p>
       <button id="last" hidden>Continue with last picture</button>
-      <p class="small">JPEG, PNG, TIFF, FITS, or RAW (DNG). TIFF and FITS keep the most detail. A new picture replaces the last one.</p>
+      <p class="small">JPEG, PNG, TIFF, FITS, or RAW (DNG). TIFF and FITS keep the most detail. A new picture replaces the last one. On a computer you can also drop a file here.</p>
 
       <section id="unfinished" hidden>
         <h2>Unfinished session</h2>
@@ -46,6 +47,7 @@
           <li>Take 100 photos or more, and do not move the tripod.</li>
         </ul>
       </details>
+      </div>
     </main>
 
     <main id="work" class="screen" hidden>
@@ -62,35 +64,40 @@
       <button id="stop">Stop</button>
     </main>
 
-    <main id="result" hidden>
-      <div class="picture" id="stage">
-        <div id="sheet">
-          <canvas id="view" role="img" aria-label="Your picture"></canvas>
-          <canvas id="before" role="img" aria-label="Picture before editing" hidden></canvas>
-          <div id="crop" hidden>
-            <button class="corner" data-corner="lt" aria-label="Top left corner"></button>
-            <button class="corner" data-corner="rt" aria-label="Top right corner"></button>
-            <button class="corner" data-corner="lb" aria-label="Bottom left corner"></button>
-            <button class="corner" data-corner="rb" aria-label="Bottom right corner"></button>
+    <div id="result" hidden></div>
+    <template id="workspace">
+      <div id="app">
+        <header id="top"></header>
+        <nav id="tools" aria-label="Tools on the picture"></nav>
+        <aside id="side"></aside>
+        <main id="mid">
+          <div id="opts" role="toolbar" aria-label="Options of the tool" hidden></div>
+          <div id="stage">
+            <div id="sheet">
+              <canvas id="view" role="img" aria-label="Your picture"></canvas>
+              <canvas id="before" role="img" aria-label="Picture before editing" hidden></canvas>
+              <canvas id="mask" aria-hidden="true" hidden></canvas>
+              <i id="ring" aria-hidden="true" hidden></i>
+              <div id="crop" hidden>
+                <button class="corner" data-corner="lt" aria-label="Top left corner"></button>
+                <button class="corner" data-corner="rt" aria-label="Top right corner"></button>
+                <button class="corner" data-corner="lb" aria-label="Bottom left corner"></button>
+                <button class="corner" data-corner="rb" aria-label="Bottom right corner"></button>
+              </div>
+            </div>
+            <p id="tag" hidden>As opened</p>
+            <p id="busy" role="status"></p>
+            <p id="say" class="off" role="status"></p>
+            <div id="start" hidden><h2>How do you want to start?</h2></div>
           </div>
-        </div>
-        <p id="busy" role="status"></p>
+          <ol id="passes" aria-label="Every step of the picture"></ol>
+        </main>
+        <nav id="rail" aria-label="Panels"></nav>
+        <aside id="studio"></aside>
+        <aside id="dock"></aside>
       </div>
-      <div class="panel">
-        <div class="bar">
-          <button id="undo">Undo</button>
-          <button id="redo">Redo</button>
-          <button id="compare">Hold for before</button>
-        </div>
-        <div class="tabs" id="tabs" role="tablist" aria-label="Tools"></div>
-        <form id="sliders"></form>
-        <button class="primary" id="save-jpeg" data-kind="jpeg">Save picture</button>
-        <button id="share" hidden>Share picture</button>
-        <details>
-          <summary>Files for other editors</summary>
-          <button data-kind="tiff">Save edited picture as 16-bit TIFF</button>
-          <button data-kind="fits">Save unedited picture as FITS</button>
-        </details>
+      <dialog id="about" aria-label="Picture information">
+        <h2>Picture information</h2>
         <p id="facts"></p>
         <details id="result-rejects" hidden>
           <summary></summary>
@@ -99,11 +106,13 @@
         <details id="tech" hidden>
           <summary>Technical report</summary>
           <pre id="report" tabindex="0"></pre>
-          <button id="copy">Copy report</button>
+          <button class="b" id="copy">Copy report</button>
         </details>
-        <button class="quiet" id="new">Open another picture</button>
-      </div>
-    </main>
+        <form method="dialog"><button class="b go">Close</button></form>
+      </dialog>
+    </template>
+    <div id="pop" popover></div>
+    <div id="tip" role="tooltip" hidden></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
