@@ -1,81 +1,131 @@
 //! Combines aligned frames. Memory use depends on the image size, not on the frame count.
+//!
+//! Every frame is visited twice. The first visit finds a safe centre for each output value: the
+//! mean without the two brightest samples. The second visit averages all samples that the known
+//! noise of the sensor allows around this centre. A limit from the measured spread would fail with
+//! few frames, because an outlier widens the spread that has to reveal it.
 
 use crate::frame::Frame;
 use crate::linear::Rect;
 use crate::register::{Placement, Plan};
 use crate::skymap::SkyMap;
 
-/// How frame pixels reach the output grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sampling {
-    /// Each output pixel takes the nearest sensor pixel, which carries one colour.
-    /// Nothing is interpolated, so detail and noise stay true. Needs many frames.
-    Drizzle,
-    /// Each output pixel takes all three colours, interpolated. Works with few frames.
-    Interpolate,
-}
-
-impl Sampling {
-    pub fn for_frames(n: usize) -> Self {
-        if n >= 60 { Sampling::Drizzle } else { Sampling::Interpolate }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pass {
-    /// Adds all samples.
+    /// Finds the centres.
     Add,
-    /// Second visit of the same frames: takes outliers out again.
+    /// Second visit of the same frames: averages the samples near the centres.
     Prune,
 }
 
-/// Weighted running mean and variance.
+/// Accepted difference in standard deviations of one sample. A smaller limit rejects good samples
+/// where thin cloud makes the sky level wrong.
+pub const CLIP: f32 = 5.0;
+/// Accepted difference as a part of the largest brightness step to the four next pixels.
+/// Star light moves inside the pixel, and the seeing changes.
+const SLOPE: f32 = 1.0;
+/// Accepted difference as a part of the brightness above the sky. Thin cloud dims the stars.
+const SHARE: f32 = 0.5;
+
+/// First visit: sum, count, and the two largest samples in one number.
+/// Second visit: centre, weighted sum of the differences from it, and the bits of the weight.
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
-pub struct Cell {
-    mean: f32,
-    /// Weighted sum of squared differences from the mean.
-    spread: f32,
-    weight: f32,
+pub struct Cell(f32, f32, u32);
+
+/// Range of the two largest samples. The highest corrected value is near 1 / 0.3 in a dark corner.
+const LOW: f32 = -0.25;
+const HIGH: f32 = 3.75;
+
+fn pack(v: f32) -> u32 {
+    // Zero means no sample.
+    1 + ((v - LOW) * (65534.0 / (HIGH - LOW))) as u32
+}
+
+fn unpack(code: u32) -> f32 {
+    LOW + (code as f32 - 0.5) * ((HIGH - LOW) / 65534.0)
 }
 
 impl Cell {
-    #[inline]
-    fn add(&mut self, v: f32, w: f32, _floor: f32) {
-        self.weight += w;
-        let d = v - self.mean;
-        self.mean += d * w / self.weight;
-        self.spread += w * d * (v - self.mean);
+    #[inline(always)]
+    fn collect(&mut self, v: f32) {
+        let v = v.clamp(LOW, HIGH);
+        self.0 += v;
+        self.1 += 1.0;
+        let code = pack(v);
+        let (first, second) = (self.2 >> 16, self.2 & 0xffff);
+        if code > second {
+            self.2 = code.max(first) << 16 | code.min(first);
+        }
     }
 
-    #[inline]
-    /// `floor` is the smallest believable variance of a sample.
-    fn prune(&mut self, v: f32, w: f32, floor: f32) {
-        let n = self.weight;
-        let rest = n - w;
-        if n < 4.5 || rest <= 0.0 {
-            return;
+    /// Mean without the two brightest samples. It is slightly low, but only limits depend on it.
+    fn centre(&self) -> f32 {
+        let (first, second) = (unpack(self.2 >> 16), unpack(self.2 & 0xffff));
+        match self.1 as u32 {
+            0 => f32::NAN,
+            1 => self.0,
+            2 | 3 => (self.0 - first) / (self.1 - 1.0),
+            _ => (self.0 - first - second) / (self.1 - 2.0),
         }
-        // An outlier also widens the measured spread. A single sample with weight w can never be
-        // more than sqrt((n - w) / w) deviations from the mean, so the limit stays below that.
-        let limit2 = (0.72 * rest / w).min(9.0);
-        let d = v - self.mean;
-        if d * d * n <= limit2 * self.spread.max(floor * n) {
-            return;
-        }
-        let mean = self.mean - d * w / rest;
-        self.spread = (self.spread - w * d * (v - mean)).max(0.0);
-        self.mean = mean;
-        self.weight = rest;
+    }
+
+    #[inline(always)]
+    fn accept(&mut self, d: f32, w: f32) {
+        self.1 += w * d;
+        self.2 = (f32::from_bits(self.2) + w).to_bits();
+    }
+
+    fn weight(&self) -> f32 {
+        f32::from_bits(self.2)
     }
 }
 
+/// What one frame gives to one output value.
+struct Sample {
+    v: f32,
+    /// Number of independent sensor pixels in it, times the weight of the frame.
+    w: f32,
+    /// Its variance as a part of the variance of one sensor pixel.
+    calm: f32,
+}
+
+/// Fewer frames than this use the wide kernel, because red and blue have few samples.
+pub const FEW: usize = 8;
+
+/// Weights of the `N` pixels around a position `t` from the middle one, from -0.5 to 0.5.
+#[inline(always)]
+fn kernel<const N: usize>(t: f32) -> [f32; N] {
+    std::array::from_fn(|i| {
+        let d = i as f32 - (N / 2) as f32 - t;
+        match (N, i) {
+            // Quadratic B-spline, sigma 0.5.
+            (3, 1) => 0.75 - d * d,
+            (3, _) => 0.5 * (1.5 - d.abs()) * (1.5 - d.abs()),
+            // Gaussian, sigma 0.7.
+            _ => (-d * d / 0.98).exp(),
+        }
+    })
+}
+
+/// `integral k / integral k^2` of the kernel. With it the weights count sensor pixels.
+const fn count<const N: usize>() -> f32 {
+    if N == 3 { 400.0 / 121.0 } else { 2.0 }
+}
+
 /// Horizontal part of the output image. Several strips can run in parallel.
+///
+/// Each output pixel takes the sensor pixels around its position, each only for its own colour. A
+/// 3x3 window of a Bayer sensor always holds all colours, so no colour comes from another one.
 pub struct Strip {
     pub width: usize,
     pub y0: usize,
     pub y1: usize,
+    /// One more row on each side makes the result independent of the division into strips.
+    rows: (usize, usize),
     cells: Vec<[Cell; 3]>,
+    /// The cells hold centres.
+    sealed: bool,
 }
 
 /// Block size of the coverage map in pixels.
@@ -84,99 +134,133 @@ pub const COVER: usize = 8;
 const BLOCK: usize = 16;
 
 impl Strip {
-    pub fn new(width: usize, y0: usize, y1: usize) -> Self {
-        Strip { width, y0, y1, cells: vec![[Cell::default(); 3]; width * (y1 - y0)] }
+    pub fn new(plan: &Plan, y0: usize, y1: usize) -> Self {
+        let rows = (y0.saturating_sub(1), (y1 + 1).min(plan.height));
+        let cells = vec![[Cell::default(); 3]; plan.width * (rows.1 - rows.0)];
+        Strip { width: plan.width, y0, y1, rows, cells, sealed: false }
     }
 
     /// Visits one frame. The typical sky level becomes zero in the stack.
     /// Both passes must see the same frames with the same arguments.
-    pub fn visit(&mut self, frame: &Frame, plan: &Plan, place: &Placement, sampling: Sampling, pass: Pass) {
-        match pass {
-            Pass::Add => self.run(frame, plan, place, sampling, Cell::add),
-            Pass::Prune => self.run(frame, plan, place, sampling, Cell::prune),
+    pub fn visit(&mut self, frame: &Frame, plan: &Plan, place: &Placement, pass: Pass) {
+        if pass == Pass::Prune {
+            self.seal();
+        }
+        let few = plan.accepted() < FEW;
+        match (pass, few) {
+            (Pass::Add, false) => self.collect::<3>(frame, plan, place),
+            (Pass::Add, true) => self.collect::<5>(frame, plan, place),
+            (Pass::Prune, false) => self.average::<3>(frame, plan, place),
+            (Pass::Prune, true) => self.average::<5>(frame, plan, place),
         }
     }
 
+    /// Ends the first pass.
+    fn seal(&mut self) {
+        if !self.sealed {
+            self.cells.iter_mut().flatten().for_each(|c| *c = Cell(c.centre(), 0.0, 0));
+            self.sealed = true;
+        }
+    }
+
+    fn collect<const N: usize>(&mut self, frame: &Frame, plan: &Plan, place: &Placement) {
+        self.run::<N>(frame, plan, place, |cells, i, c, s, _| cells[i][c].collect(s.v));
+    }
+
+    fn average<const N: usize>(&mut self, frame: &Frame, plan: &Plan, place: &Placement) {
+        let clip = plan.clip;
+        // The centre has noise too.
+        let clip = clip * (1.0 + 2.0 / (plan.accepted() as f32).max(2.0)).sqrt();
+        let width = self.width;
+        self.run::<N>(frame, plan, place, |cells, i, c, s, corner| {
+            let mid = cells[i][c].0;
+            let d = s.v - mid;
+            let variance = corner.dark[c] + corner.gain[c] * mid.max(0.0);
+            let sure = clip * (variance * s.calm).sqrt() + corner.half[c];
+            // Almost all samples end at this first test.
+            if d.abs() > sure {
+                // `max` ignores NaN. The step to a pixel outside the strip counts as zero.
+                let near = [i.wrapping_sub(1), i + 1, i.wrapping_sub(width), i + width];
+                let steps = near.map(|j| cells.get(j).map_or(0.0, |n| (n[c].0 - mid).abs()));
+                let steep = steps.into_iter().fold(0f32, f32::max);
+                if d.abs() > sure + SLOPE * steep + SHARE * mid.max(0.0) {
+                    return;
+                }
+            }
+            if !d.is_nan() {
+                cells[i][c].accept(d, s.w);
+            }
+        });
+    }
+
     #[inline(always)]
-    fn run(
+    fn run<const N: usize>(
         &mut self,
         frame: &Frame,
         plan: &Plan,
         place: &Placement,
-        sampling: Sampling,
-        op: impl Fn(&mut Cell, f32, f32, f32) + Copy,
+        op: impl Fn(&mut [[Cell; 3]], usize, usize, Sample, &Corner) + Copy,
     ) {
-        let (w, h) = (frame.width as i32, frame.height as i32);
-        let greens: Vec<(i32, i32)> =
-            (0..4).filter(|&i| frame.source.pattern[i] == 1).map(|i| (i as i32 & 1, i as i32 >> 1)).collect();
-        let find = |c: u8| {
-            let i = frame.source.pattern.iter().position(|&p| p == c).unwrap_or(0) as i32;
-            (i & 1, i >> 1)
-        };
-        let lattices = [(0usize, find(0)), (1, greens[0]), (1, greens[greens.len() - 1]), (2, find(2))];
-
-        let camera_sky =
-            plan.rounding.background(&plan.camera_sky, &place.gradient, &plan.source, frame.width, frame.height);
+        let (count, reach) = (count::<N>(), N / 2);
+        let (w, h) = (frame.width, frame.height);
+        // Colour of each pixel in the window, for the four Bayer phases of its first pixel.
+        let colours: [[[usize; N]; N]; 4] = std::array::from_fn(|at| {
+            std::array::from_fn(|j| std::array::from_fn(|i| frame.channel_at((at & 1) + i, (at >> 1) + j)))
+        });
+        let edge = reach as f32;
+        let camera_sky = plan.rounding.background(&plan.camera_sky, &place.gradient, &plan.source, w, h);
         let corners = |y: usize| -> Vec<Option<Corner>> {
             (0..=self.width.div_ceil(BLOCK))
                 .map(|i| Corner::new(plan, &camera_sky, place, frame, [(i * BLOCK) as f64, y as f64]))
                 .collect()
         };
-        let mut top = corners(self.y0);
-        for by in (self.y0..self.y1).step_by(BLOCK) {
+        // Blocks have fixed places in the image, so all strips interpolate between the same corners.
+        let first = self.rows.0 / BLOCK * BLOCK;
+        let mut top = corners(first);
+        for by in (first..self.rows.1).step_by(BLOCK) {
             let low = corners(by + BLOCK);
             for (bx, (upper, lower)) in top.windows(2).zip(low.windows(2)).enumerate() {
                 let (Some(a), Some(b), Some(c), Some(d)) = (&upper[0], &upper[1], &lower[0], &lower[1]) else {
                     continue;
                 };
                 let x0 = bx * BLOCK;
-                let floor = a.1;
                 let columns = BLOCK.min(self.width - x0);
-                for y in by..(by + BLOCK).min(self.y1) {
+                for y in by.max(self.rows.0)..(by + BLOCK).min(self.rows.1) {
                     let t = (y - by) as f32 / BLOCK as f32;
                     let mix = |p: f32, q: f32| p + (q - p) * t;
-                    let left: [f32; 5] = std::array::from_fn(|i| mix(a.0[i], c.0[i]));
-                    let step: [f32; 5] = std::array::from_fn(|i| (mix(b.0[i], d.0[i]) - left[i]) / BLOCK as f32);
-                    let [mut sx, mut sy, mut sky @ ..] = left;
-                    let start = (y - self.y0) * self.width + x0;
-                    for cell in &mut self.cells[start..start + columns] {
-                        match sampling {
-                            Sampling::Drizzle => {
-                                let (px, py) = ((sx + 0.5).floor(), (sy + 0.5).floor());
-                                let (ix, iy) = (px as i32, py as i32);
-                                if ix >= 0 && iy >= 0 && ix < w && iy < h {
-                                    let at = ((iy & 1) * 2 + (ix & 1)) as usize;
-                                    let v = frame.data[(iy * w + ix) as usize];
-                                    // Samples close to the output pixel centre count more.
-                                    let near = (1.0 - (sx - px).abs()) * (1.0 - (sy - py).abs());
-                                    if v.is_finite() {
-                                        let c = frame.source.pattern[at] as usize;
-                                        op(
-                                            &mut cell[c],
-                                            v * place.scale - sky[c],
-                                            near * 1.78 * place.weight,
-                                            floor[c],
-                                        );
-                                    }
-                                }
-                            }
-                            Sampling::Interpolate => {
-                                let mut sum = [(0f32, 0f32); 3];
-                                for &(c, (ox, oy)) in &lattices {
-                                    let (v, n) = bilinear(frame, w, h, sx, sy, ox, oy);
-                                    sum[c].0 += v;
-                                    sum[c].1 += n;
-                                }
-                                for (c, (v, n)) in sum.into_iter().enumerate() {
-                                    if n > 0.3 {
-                                        op(&mut cell[c], v / n * place.scale - sky[c], place.weight, floor[c]);
-                                    }
+                    let left: [f32; 7] = std::array::from_fn(|i| mix(a.slow[i], c.slow[i]));
+                    let step: [f32; 7] = std::array::from_fn(|i| (mix(b.slow[i], d.slow[i]) - left[i]) / BLOCK as f32);
+                    let start = (y - self.rows.0) * self.width + x0;
+                    for i in 0..columns {
+                        let at = |k: usize| left[k] + step[k] * i as f32;
+                        let (sx, sy) = (at(0) + 0.5, at(1) + 0.5);
+                        if !(sx >= edge && sy >= edge && sx < (w - reach) as f32 && sy < (h - reach) as f32) {
+                            continue;
+                        }
+                        let (ix, iy) = (sx as usize, sy as usize);
+                        let kx = kernel::<N>(sx - ix as f32 - 0.5);
+                        let ky = kernel::<N>(sy - iy as f32 - 0.5);
+                        let (px, py) = (ix - reach, iy - reach);
+                        let colour = &colours[(py & 1) * 2 + (px & 1)];
+                        let mut sum = [[0f32; 3]; 3];
+                        for j in 0..N {
+                            let row = &frame.data[(py + j) * w + px..][..N];
+                            for i in 0..N {
+                                let k = kx[i] * ky[j];
+                                if row[i].is_finite() {
+                                    let s = &mut sum[colour[j][i]];
+                                    *s = [s[0] + k * row[i], s[1] + k, s[2] + k * k];
                                 }
                             }
                         }
-                        sx += step[0];
-                        sy += step[1];
-                        (0..3).for_each(|c| sky[c] += step[2 + c]);
+                        let (scale, weight) = (at(5), at(6));
+                        for (c, [v, k, k2]) in sum.into_iter().enumerate() {
+                            if k > 1e-4 {
+                                let s =
+                                    Sample { v: v / k * scale - at(2 + c), w: count * weight * k, calm: k2 / (k * k) };
+                                op(&mut self.cells, start + i, c, s, a);
+                            }
+                        }
                     }
                 }
             }
@@ -184,19 +268,30 @@ impl Strip {
         }
     }
 
-    /// Working state, for saving and restoring an unfinished stack.
-    pub fn cells_mut(&mut self) -> &mut [[Cell; 3]] {
+    /// Working state, for saving and restoring an unfinished stack. `second` tells that the state
+    /// belongs to the second pass.
+    pub fn cells_mut(&mut self, second: bool) -> &mut [[Cell; 3]] {
+        if second {
+            self.seal();
+        }
+        self.sealed = second;
         &mut self.cells
     }
 
-    /// Green sample weight summed over blocks of [`COVER`] pixels. Single pixels vary too much.
+    fn own(&self, y: usize) -> &[[Cell; 3]] {
+        &self.cells[(y - self.rows.0) * self.width..][..self.width]
+    }
+
+    /// Green sample weight summed over blocks of [`COVER`] pixels, after the second pass.
     pub fn cover(&self) -> Vec<f32> {
         let cols = self.width / COVER;
         let mut out = vec![0f32; (self.y1 - self.y0) / COVER * cols];
-        for (y, row) in self.cells.chunks(self.width).enumerate() {
-            let Some(line) = out.get_mut(y / COVER * cols..(y / COVER + 1) * cols) else { break };
-            for (sum, block) in line.iter_mut().zip(row.chunks(COVER)) {
-                *sum += block.iter().map(|px| px[1].weight).sum::<f32>();
+        for y in self.y0..self.y1 {
+            let Some(line) = out.get_mut((y - self.y0) / COVER * cols..((y - self.y0) / COVER + 1) * cols) else {
+                break;
+            };
+            for (sum, block) in line.iter_mut().zip(self.own(y).chunks(COVER)) {
+                *sum += block.iter().map(|px| px[1].weight()).sum::<f32>();
             }
         }
         out
@@ -204,16 +299,20 @@ impl Strip {
 
     /// Part of the finished image inside `area`: its first row in the area, then red, green
     /// and blue values, then their variances. Missing values are NaN and infinity.
-    pub fn planes(&self, area: &Rect) -> (usize, [Vec<f32>; 6]) {
+    pub fn planes(&self, plan: &Plan, area: &Rect) -> (usize, [Vec<f32>; 6]) {
         let rows = self.y0.max(area.y)..self.y1.min(area.y + area.height).max(self.y0.max(area.y));
         let mut out = [0; 6].map(|_| Vec::with_capacity(rows.len() * area.width));
         for y in rows.clone() {
-            for px in &self.cells[(y - self.y0) * self.width + area.x..][..area.width] {
-                for (i, c) in px.iter().enumerate() {
-                    out[i].push(if c.weight > 0.0 { c.mean } else { f32::NAN });
-                    // Variance of the mean, measured from the frames.
-                    let known = c.weight > 1.5;
-                    out[3 + i].push(if known { c.spread / c.weight / (c.weight - 1.0) } else { f32::INFINITY });
+            let grain = plan.grain(y);
+            for (x, px) in self.own(y)[area.x..][..area.width].iter().enumerate() {
+                let grain = &grain[(x + area.x) / BLOCK];
+                for (c, cell) in px.iter().enumerate() {
+                    let w = cell.weight();
+                    let v = if w > 0.0 { cell.0 + cell.1 / w } else { cell.0 };
+                    out[c].push(v);
+                    let one = grain[c][0] + grain[c][1] * v.max(0.0);
+                    // All samples were far from each other: the centre stays, but nobody is sure.
+                    out[3 + c].push(if w > 0.0 { one / w } else { f32::INFINITY });
                 }
             }
         }
@@ -222,10 +321,41 @@ impl Strip {
     }
 }
 
-/// Values that change slowly over the image: position in the frame (x, y), then the
-/// brightness to subtract from red, green and blue. The second part is the smallest believable
-/// variance per colour.
-struct Corner([f32; 5], [f32; 3]);
+impl Plan {
+    /// Variance of one sample of the typical frame for a row of blocks: at the sky level, and its
+    /// growth with the brightness.
+    fn grain(&self, y: usize) -> Vec<[[f32; 2]; 3]> {
+        let Ok(place) = &self.frames[self.typical] else { return Vec::new() };
+        let (w, h) = (self.width as f64, self.height as f64);
+        (0..self.width.div_ceil(BLOCK))
+            .map(|i| {
+                let p = [((i * BLOCK + BLOCK / 2) as f64).min(w - 1.0), y as f64];
+                [0, 1, 2].map(|c| {
+                    let level = place.gradient[c].at(2.0 * p[0] / w - 1.0, 2.0 * p[1] / h - 1.0)
+                        + self.camera_sky.at(c, p[0], p[1]);
+                    let pass = self.source.transmission(c, p[0], p[1]) as f32;
+                    [
+                        place.grain[c].variance(level as f32, pass) * place.scale.powi(2),
+                        place.grain[c].gain * place.scale / pass,
+                    ]
+                })
+            })
+            .collect()
+    }
+}
+
+/// Values that change slowly over the image.
+struct Corner {
+    /// Position in the frame (x, y), the brightness to subtract from red, green and blue, the
+    /// brightness factor, and the weight.
+    slow: [f32; 7],
+    /// Variance of one sensor pixel at the sky level, after scaling.
+    dark: [f32; 3],
+    /// Growth of this variance with the brightness.
+    gain: [f32; 3],
+    /// Half of the distance between two whole numbers in the file.
+    half: [f32; 3],
+}
 
 impl Corner {
     fn new(plan: &Plan, camera_sky: &SkyMap, place: &Placement, frame: &Frame, at: [f64; 2]) -> Option<Self> {
@@ -236,38 +366,17 @@ impl Corner {
             ((2.0 * p[0] / w - 1.0).clamp(-1.1, 1.1), (2.0 * p[1] / h - 1.0).clamp(-1.1, 1.1))
         };
         let (here, there) = (unit(at), unit(p));
-        let sky = |c: usize| {
-            let level = place.gradient[c].at(there.0, there.1) + camera_sky.at(c, p[0], p[1]);
-            (level * place.scale as f64 - plan.gradient[c].at(here.0, here.1)) as f32
-        };
-        // Pixels with equal rounded values would otherwise reject the next whole number.
-        let floor = [0, 1, 2].map(|c| {
-            let step = frame.step() / plan.source.transmission(c, p[0], p[1]) as f32;
-            ((0.5 * place.noise[c]).max(0.5 * step) * place.scale).powi(2)
-        });
-        Some(Corner([p[0] as f32, p[1] as f32, sky(0), sky(1), sky(2)], floor))
+        // Cloud can cover a part of the frame.
+        let veil = place.veil.at(there.0.clamp(-1.0, 1.0), there.1.clamp(-1.0, 1.0)).exp() as f32;
+        let scale = place.scale * veil;
+        let level = [0, 1, 2].map(|c| place.gradient[c].at(there.0, there.1) + camera_sky.at(c, p[0], p[1]));
+        let sky = |c: usize| (level[c] * scale as f64 - plan.gradient[c].at(here.0, here.1)) as f32;
+        let pass = [0, 1, 2].map(|c| plan.source.transmission(c, p[0], p[1]) as f32);
+        Some(Corner {
+            slow: [p[0] as f32, p[1] as f32, sky(0), sky(1), sky(2), scale, place.weight / (veil * veil)],
+            dark: [0, 1, 2].map(|c| place.grain[c].variance(level[c] as f32, pass[c]) * scale * scale),
+            gain: [0, 1, 2].map(|c| place.grain[c].gain * scale / pass[c]),
+            half: pass.map(|pass| 0.5 * frame.step() / pass * scale),
+        })
     }
-}
-
-/// Weighted sum and weight on the sub-grid of one Bayer position.
-#[inline]
-fn bilinear(frame: &Frame, w: i32, h: i32, sx: f32, sy: f32, ox: i32, oy: i32) -> (f32, f32) {
-    let (u, v) = ((sx - ox as f32) * 0.5, (sy - oy as f32) * 0.5);
-    let (iu, iv) = (u.floor(), v.floor());
-    let (fu, fv) = (u - iu, v - iv);
-    let (x, y) = (iu as i32 * 2 + ox, iv as i32 * 2 + oy);
-    if x < 0 || y < 0 || x + 2 >= w || y + 2 >= h {
-        return (0.0, 0.0);
-    }
-    let (mut sum, mut n) = (0.0, 0.0);
-    for (dx, dy, k) in
-        [(0, 0, (1.0 - fu) * (1.0 - fv)), (2, 0, fu * (1.0 - fv)), (0, 2, (1.0 - fu) * fv), (2, 2, fu * fv)]
-    {
-        let s = frame.data[((y + dy) * w + x + dx) as usize];
-        if s.is_finite() {
-            sum += s * k;
-            n += k;
-        }
-    }
-    (sum, n)
 }

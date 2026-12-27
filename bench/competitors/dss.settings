@@ -1,0 +1,20 @@
+DeepSkyStacker settings for the command line, appended to the file list.
+Lines without the #V5WS# mark are notes and are not passed on.
+
+All frames, AHD debayer, kappa-sigma average. Alignment 0 = automatic, up to bicubic.
+#V5WS#Register/PercentStack#100
+#V5WS#RawDDP/Interpolation#AHD
+#V5WS#Stacking/Light_Method#4
+#V5WS#Stacking/Light_Kappa#2.5
+#V5WS#Stacking/Light_Iteration#5
+#V5WS#Stacking/AlignmentTransformation#0
+
+Same sky level in all frames before rejection, per channel.
+#V5WS#Stacking/BackgroundCalibration#true
+
+Without these two, DSS takes hot pixels for stars and stacks only 3 or 4 of 40 test frames.
+#V5WS#Register/DetectHotPixels#true
+#V5WS#Register/ApplyMedianFilter#true
+
+FITS input is RAW; the pattern comes from the header.
+#V5WS#FitsDDP/FITSisRAW#true

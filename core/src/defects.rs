@@ -44,7 +44,9 @@ impl SensorStats {
 
     /// `moving`: the sky drifted by many pixels, so small constant offsets are sensor
     /// offsets and not faint stars. `sure`: see [`crate::skymap::certainty`].
-    pub fn finish(self, moving: bool, sure: f32) -> Defects {
+    /// `rounded`: see [`crate::register::Plan::rounded`].
+    /// `reach` is the distance to the pixels that a hot pixel does not change: 2 for sensor data.
+    pub fn finish(self, moving: bool, sure: f32, rounded: bool, reach: usize) -> Defects {
         if self.frames < MIN_FRAMES {
             return Defects::default();
         }
@@ -58,8 +60,8 @@ impl SensorStats {
             .filter(|&i| {
                 // Same colour, so rounding offsets between the colours do not matter.
                 let near = |d: isize| map.get((i as isize + d) as usize).copied().unwrap_or(0.0);
-                let step = 2 * w as isize;
-                let mut beside = [near(-2), near(2), near(-step), near(step)];
+                let (side, step) = (reach as isize, (reach * w) as isize);
+                let mut beside = [near(-side), near(side), near(-step), near(step)];
                 beside.sort_by(f32::total_cmp);
                 // Median, so two hot pixels close to each other are both found.
                 let level = (beside[1] + beside[2]) / 2.0;
@@ -71,11 +73,14 @@ impl SensorStats {
         if moving {
             let smooth = split_local_mean::<8>(&mut map, w);
             let fine = split_local_mean::<2>(&mut map, w);
+            // Only rounding makes wide structures on a sensor. Without it they come from a bright
+            // cluster or nebula, and removing them would leave a dark hole next to it.
+            let wide = if rounded { sure } else { 0.0 };
             // Keep only offsets well above their own uncertainty. Pure noise becomes zero.
             let keep = |v: f32, floor: f32| v * (1.0 - floor / (v * v).max(1e-12)).max(0.0);
             for ((v, s), f) in map.iter_mut().zip(smooth).zip(fine) {
                 // About 6 pixels of one colour share the `fine` value.
-                *v = keep(*v, 6.0 / n) + sure * (s + keep(f, 10.0 / (6.0 * n)));
+                *v = keep(*v, 6.0 / n) + wide * s + sure * keep(f, 10.0 / (6.0 * n));
             }
         } else {
             map = Vec::new();
@@ -180,5 +185,20 @@ mod tests {
         let back = Defects::from_bytes(&d.to_bytes()).unwrap();
         assert_eq!((back.hot, back.offset), (d.hot, d.offset));
         assert!(Defects::from_bytes(&[9, 0, 0, 0, 1]).is_none());
+    }
+
+    #[test]
+    fn finds_hot_pixels_that_a_camera_has_spread() {
+        let w = 40;
+        let mut sum = vec![0.0; w * w];
+        for (dx, dy) in (0..5).flat_map(|y| (0..5).map(move |x| (x, y))) {
+            sum[(18 + dy) * w + 18 + dx] = 3.0 * MIN_FRAMES as f32;
+        }
+        let found = |reach| {
+            let stats = SensorStats { width: w, sum: sum.clone(), frames: MIN_FRAMES };
+            stats.finish(false, 0.0, false, reach).hot
+        };
+        assert!(!found(2).contains(&(20 * w as u32 + 20)));
+        assert_eq!(found(6).len(), 25);
     }
 }

@@ -6,6 +6,8 @@ export type Levels = [number, number, number];
 export type Look = {
   stretch: number; background: number; colour: number; noise: number; stars: number; starlight: number;
   corners: number; sky: number; cores: number; detail: number; warmth: number; green: number;
+  /** Brightness of the landscape. */
+  land: number;
   /** Dark as recorded, without the automatic brightness curve. */
   linear: boolean;
   /** From bottom to top. */
@@ -20,11 +22,11 @@ export type Slider = Exclude<keyof Look, "turn" | "crop" | "linear" | "layers">;
 
 export const AUTO: Look = {
   stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1, corners: 0, sky: 0.5,
-  cores: 0, detail: 0, warmth: 0.5, green: 0.8, linear: false, layers: [], turn: 0, crop: [0, 0, 1, 1], frame: 0,
+  cores: 0, detail: 0, warmth: 0.5, green: 0.8, land: 0.5, linear: false, layers: [], turn: 0, crop: [0, 0, 1, 1], frame: 0,
 };
 
 /** These tools need the automatic brightness curve. */
-export const NEED_CURVE: Slider[] = ["stretch", "cores", "detail", "sky", "colour", "stars", "starlight"];
+export const NEED_CURVE: Slider[] = ["stretch", "cores", "detail", "sky", "colour", "stars", "starlight", "land"];
 
 /** `middle`: the slider changes nothing at its centre, so its value runs from -50 to 50. */
 export type Tool = { key: Slider; label: string; help: string; middle?: boolean };
@@ -49,6 +51,9 @@ export const GROUPS: { label: string; tools: Tool[] }[] = [
   { label: "Stars", tools: [
     { key: "stars", label: "Star size", help: "Smaller stars let a nebula stand out." },
     { key: "starlight", label: "Star brightness", help: "Zero removes the stars." },
+  ] },
+  { label: "Landscape", tools: [
+    { key: "land", label: "Landscape brightness", help: "Zero is a dark outline. The sky does not change." },
   ] },
 ];
 

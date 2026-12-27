@@ -15,13 +15,10 @@
       <canvas class="trails" id="home-trails" aria-hidden="true"></canvas>
       <div>
       <h1>The photo editor for the night sky</h1>
-      <p>Open a stacked picture or a single photo. The app removes light pollution and dark corners, balances the colours on the stars, and gives you tools that only star photos need. Your photos stay on this device.</p>
+      <p>Combine all photos of one night into one clean picture, then finish it here with tools that only star photos need. Your photos stay on this device.</p>
 
-      <label class="button primary" for="picture">Open a picture</label>
-      <input id="picture" type="file" />
       <p id="problem" class="problem" role="alert" hidden></p>
       <button id="last" hidden>Continue with last picture</button>
-      <p class="small">JPEG, PNG, TIFF, FITS, or RAW (DNG). TIFF and FITS keep the most detail. A new picture replaces the last one. On a computer you can also drop a file here.</p>
 
       <section id="unfinished" hidden>
         <h2>Unfinished session</h2>
@@ -31,16 +28,23 @@
         <button class="quiet" id="discard">Delete unfinished session</button>
       </section>
 
-      <details id="stacking">
-        <summary>No stacked picture yet?</summary>
-        <p>Select all RAW photos of one session. The app aligns the stars and combines the photos into one clean picture.</p>
-        <label class="button" id="pick" for="files">Stack RAW photos</label>
+      <section class="card">
+        <h2>Edit a picture</h2>
+        <label class="button primary" for="picture">Open a picture</label>
+        <input id="picture" type="file" />
+        <p class="small">JPEG, PNG, TIFF, FITS, or RAW (DNG). TIFF and FITS keep the most detail. A new picture replaces the last one. On a computer you can also drop a file here.</p>
+      </section>
+      <section id="stacking" class="card">
+        <h2>Stack photos</h2>
+        <div id="options"></div>
+        <label class="button primary" id="pick" for="files">Select photos</label>
         <input id="files" type="file" multiple />
-      </details>
+        <p class="small">Select all photos of one session: RAW, FITS, TIFF or JPEG. RAW gives the best result.</p>
+      </section>
       <details>
         <summary>How to take good photos</summary>
         <ul>
-          <li>Use a tripod and the main 1x camera.</li>
+          <li>Use a tripod. On a phone, use the main 1x camera.</li>
           <li>Save as RAW (DNG). Focus by hand on a bright star.</li>
           <li>Expose 5 to 10 seconds. Longer times stretch the stars.</li>
           <li>Use ISO 1600 to 3200.</li>
@@ -77,6 +81,7 @@
               <canvas id="view" role="img" aria-label="Your picture"></canvas>
               <canvas id="before" role="img" aria-label="Picture before editing" hidden></canvas>
               <canvas id="mask" aria-hidden="true" hidden></canvas>
+              <canvas id="border" aria-label="Painted corrections of the horizon" hidden></canvas>
               <i id="ring" aria-hidden="true" hidden></i>
               <div id="crop" hidden>
                 <button class="corner" data-corner="lt" aria-label="Top left corner"></button>
@@ -99,6 +104,7 @@
       <dialog id="about" aria-label="Picture information">
         <h2>Picture information</h2>
         <p id="facts"></p>
+        <p id="note" hidden></p>
         <details id="result-rejects" hidden>
           <summary></summary>
           <ul class="files"></ul>

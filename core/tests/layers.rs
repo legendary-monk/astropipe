@@ -34,7 +34,19 @@ fn scene(unit: usize, extra: impl Fn(usize, usize, usize) -> f32) -> Edit {
     }
     let variance = [0; 3].map(|_| vec![0.0005f32 * 0.0005; w * h]);
     let source = Default::default();
-    Edit::new(Linear { width: w, height: h, origin: [0, 0], rgb, variance, frames: 50, source, finished: false })
+    Edit::new(Linear {
+        width: w,
+        height: h,
+        origin: [0, 0],
+        rgb,
+        variance,
+        frames: 50,
+        source,
+        finished: false,
+        land: Vec::new(),
+        trails: false,
+        level: [0.0; 3],
+    })
 }
 
 fn plain(unit: usize) -> Edit {

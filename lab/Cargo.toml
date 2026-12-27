@@ -1,0 +1,10 @@
+[package]
+name = "astro-lab"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+astro-core.workspace = true
+astro-synth.workspace = true
+rayon = "1"

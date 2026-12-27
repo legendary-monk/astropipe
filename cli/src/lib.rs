@@ -1,28 +1,49 @@
 //! Runs a full session on a computer. The web app does the same with browser workers.
 
 use astro_core::analyse::{Analysis, analyse};
-use astro_core::decode::decode;
-use astro_core::defects::SensorStats;
+use astro_core::calibrate::{Calibration, Kind, Master};
 use astro_core::frame::Frame;
-use astro_core::linear::{Linear, covered_area};
-use astro_core::register::{Plan, plan};
-use astro_core::stack::{Pass, Sampling, Strip};
+use astro_core::import::photo;
+use astro_core::linear::Linear;
+use astro_core::register::Plan;
+use astro_core::session::{Job, Mode, Piece, Settings, Survey};
+use astro_core::stack::Pass;
 use rayon::prelude::*;
 
-/// Supplies the RAW bytes of one frame. Called several times per frame.
+/// Supplies the bytes of one photo. Called several times per photo.
 pub type Load<'a> = dyn Fn(usize) -> Result<Vec<u8>, String> + Sync + 'a;
 
 #[derive(Default)]
 pub struct Options {
-    pub sampling: Option<Sampling>,
-    /// Skips the outlier pass. For measurements only.
-    pub keep_outliers: bool,
+    pub settings: Settings,
+    pub calibration: Calibration,
 }
 
 pub struct Session {
     pub linear: Linear,
     pub plan: Plan,
-    pub sampling: Sampling,
+    /// What the automatic mode has found.
+    pub mode: Mode,
+}
+
+/// Joins calibration photos. Each entry holds the kind and the bytes of one file.
+pub fn calibration(photos: impl Iterator<Item = Result<(Kind, Vec<u8>), String>>) -> Result<Calibration, String> {
+    let (mut dark, mut bias, mut flats) = (Master::default(), Master::default(), Vec::new());
+    for entry in photos {
+        let (kind, bytes) = entry?;
+        match kind {
+            Kind::Dark => dark.add(&photo(bytes)?, kind, None)?,
+            Kind::Bias => bias.add(&photo(bytes)?, kind, None)?,
+            // Flats need the finished bias.
+            Kind::Flat => flats.push(bytes),
+        }
+    }
+    let level = (bias.count() > 0).then(|| bias.clone().finish());
+    let mut flat = Master::default();
+    for bytes in flats {
+        flat.add(&photo(bytes)?, Kind::Flat, level.as_deref())?;
+    }
+    Calibration::new(dark, bias, flat)
 }
 
 pub fn run(
@@ -32,9 +53,16 @@ pub fn run(
     progress: &(dyn Fn(&str, usize) + Sync),
 ) -> Result<Session, String> {
     let batch = rayon::current_num_threads().clamp(1, 8);
+    let open = |i: usize| -> Result<Frame, String> {
+        let mut frame = load(i).and_then(photo)?;
+        if options.calibration.mismatch(&frame).is_none() {
+            options.calibration.apply(&mut frame);
+        }
+        Ok(frame)
+    };
 
-    // Measure every frame. An unreadable file counts as a frame without stars.
-    let mut stats = SensorStats::default();
+    // Measure every photo. An unreadable file counts as a photo without stars.
+    let mut survey = Survey::default();
     let mut measured = Vec::with_capacity(count);
     let mut fault = None;
     for start in (0..count).step_by(batch) {
@@ -42,14 +70,15 @@ pub fn run(
         let done: Vec<_> = ids
             .par_iter()
             .map(|&i| {
-                let frame = load(i).and_then(decode)?;
-                Ok::<_, String>(analyse(&frame))
+                let frame = open(i)?;
+                let (analysis, residual) = analyse(&frame);
+                Ok::<_, String>((frame, analysis, residual))
             })
             .collect();
         for r in done {
             measured.push(match r {
-                Ok((analysis, residual)) => {
-                    stats.add(&residual);
+                Ok((frame, analysis, residual)) => {
+                    survey.join(&frame, &residual, measured.len(), count);
                     analysis
                 }
                 Err(e) => {
@@ -64,35 +93,30 @@ pub fn run(
         return Err(fault);
     }
 
-    let plan = plan(&measured)?;
-    let defects = stats.finish(plan.moving(), plan.certainty());
-    let sampling = options.sampling.unwrap_or(Sampling::for_frames(plan.accepted()));
-
-    let threads = rayon::current_num_threads();
-    let height = plan.height.div_ceil(threads * 4).next_multiple_of(16);
-    let mut strips: Vec<Strip> =
-        (0..plan.height).step_by(height).map(|y| Strip::new(plan.width, y, (y + height).min(plan.height))).collect();
-
-    let used: Vec<usize> = (0..count).filter(|&i| plan.frames[i].is_ok()).collect();
-    let passes: &[Pass] = if options.keep_outliers { &[Pass::Add] } else { &[Pass::Add, Pass::Prune] };
-    for &pass in passes {
+    let sums = survey.common();
+    let job = Job::new(&measured, &sums.cues, &options.settings)?;
+    let defects = job.defects(sums.sensor);
+    let mut pieces = Piece::split(&job, rayon::current_num_threads() * 4);
+    let used: Vec<usize> = (0..count).filter(|&i| job.plan.frames[i].is_ok()).collect();
+    for pass in [Pass::Add, Pass::Prune] {
         let mut n = 0;
         for ids in used.chunks(batch) {
-            let frames: Vec<Frame> = ids
+            let frames: Vec<(Frame, Option<Frame>)> = ids
                 .par_iter()
                 .map(|&i| {
-                    let mut frame = load(i).and_then(decode)?;
-                    if let Ok(place) = &plan.frames[i] {
-                        defects.correct(&mut frame, place.noise);
-                    }
-                    Ok(frame)
+                    let mut frame = open(i)?;
+                    job.prepare(&mut frame, i, &defects);
+                    let sky = (job.mode == Mode::Landscape).then(|| {
+                        let mut sky = frame.clone();
+                        job.hide_ground(&mut sky, i);
+                        sky
+                    });
+                    Ok((frame, sky))
                 })
                 .collect::<Result<_, String>>()?;
-            strips.par_iter_mut().for_each(|strip| {
-                for (&i, frame) in ids.iter().zip(&frames) {
-                    if let Ok(place) = &plan.frames[i] {
-                        strip.visit(frame, &plan, place, sampling, pass);
-                    }
+            pieces.par_iter_mut().for_each(|piece| {
+                for (&i, (frame, sky)) in ids.iter().zip(&frames) {
+                    piece.visit(&job, frame, sky.as_ref().unwrap_or(frame), i, pass);
                 }
             });
             n += ids.len();
@@ -100,14 +124,10 @@ pub fn run(
         }
     }
 
-    let area = covered_area(&strips.iter().flat_map(Strip::cover).collect::<Vec<_>>(), plan.width);
-    let mut linear = Linear::new(&area, used.len(), plan.source.clone());
-    for strip in strips {
-        let (row, planes) = strip.planes(&area);
-        for (i, part) in planes.iter().enumerate() {
-            linear.plane_mut(i)[row * area.width..][..part.len()].copy_from_slice(part);
-        }
+    let area = job.area(&pieces.iter().flat_map(Piece::cover).collect::<Vec<_>>());
+    let mut planes = vec![Vec::with_capacity(area.width * area.height); job.planes()];
+    for piece in pieces {
+        planes.iter_mut().zip(piece.planes(&job, &area).1).for_each(|(plane, part)| plane.extend(part));
     }
-    linear.complete();
-    Ok(Session { linear, plan, sampling })
+    Ok(Session { linear: job.finish(&area, planes), mode: job.mode, plan: job.plan })
 }

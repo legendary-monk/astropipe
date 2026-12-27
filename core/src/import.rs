@@ -1,5 +1,6 @@
 //! Opens one picture for editing: a RAW photo, a FITS or TIFF stack, or a finished picture.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
@@ -32,6 +33,35 @@ pub fn open(bytes: Vec<u8>) -> Result<Linear, String> {
         }
         _ => decode(bytes).map(raw).map_err(|e| format!("This file could not be opened. {e}")),
     }
+}
+
+/// Opens one photo for stacking. RAW gives the best result, but finished pictures and FITS files
+/// of astronomy cameras work too. The error text is written for the end user.
+pub fn photo(bytes: Vec<u8>) -> Result<Frame, String> {
+    if bytes.starts_with(b"SIMPLE") {
+        let fits = Fits::read(&bytes)?;
+        return match fits.pattern()? {
+            Some(pattern) => Ok(fits.sensor(pattern)),
+            None => fits.picture().map(mosaic),
+        };
+    }
+    match image::guess_format(&bytes).ok() {
+        Some(ImageFormat::Jpeg | ImageFormat::Png) => picture(&bytes).map(mosaic),
+        Some(ImageFormat::Tiff) if !is_raw(&bytes) => picture(&bytes).map(mosaic),
+        // Some editors add the marks of a RAW file to finished pictures.
+        Some(ImageFormat::Tiff) => decode(bytes.clone()).or_else(|e| picture(&bytes).map(mosaic).map_err(|_| e)),
+        _ => decode(bytes),
+    }
+}
+
+/// Keeps one colour per pixel, as a sensor does, because the stacker works on sensor data. The
+/// shifts between the photos bring the other colours back.
+fn mosaic(l: Linear) -> Frame {
+    let mut source = Source { pattern: [0, 1, 1, 2], ..l.source };
+    source.meta.developed = true;
+    let color = |i: usize| source.pattern[((i / l.width) & 1) * 2 + ((i % l.width) & 1)] as usize;
+    let data = (0..l.width * l.height).map(|i| l.rgb[color(i)][i]).collect();
+    Frame { width: l.width, height: l.height, data, source }
 }
 
 /// A TIFF file whose first directory names a DNG version, a camera pattern or a camera without
@@ -215,46 +245,66 @@ fn estimate_noise(l: &mut Linear) {
 // ------------------------------------------------------------------------------------ FITS
 
 fn fits(b: &[u8]) -> Result<Linear, String> {
-    let mut cards = std::collections::HashMap::new();
-    let mut at = 0;
-    loop {
-        let card = b.get(at..at + 80).ok_or("This FITS file is incomplete.")?;
-        at += 80;
-        let text = String::from_utf8_lossy(card).into_owned();
-        let key = text.get(..8).unwrap_or("").trim().to_string();
-        if key == "END" {
-            break;
-        }
-        if let Some(value) = text.get(10..).filter(|_| text.get(8..9) == Some("=")) {
-            let value = value.trim();
-            let value = match value.strip_prefix('\'') {
-                Some(rest) => rest.split('\'').next().unwrap_or(""),
-                None => value.split('/').next().unwrap_or(""),
-            };
-            cards.insert(key, value.trim().to_string());
-        }
-    }
-    at = at.next_multiple_of(2880);
-    let number = |k: &str| cards.get(k).and_then(|v| v.parse::<f64>().ok());
-    let size = |k: &str| number(k).unwrap_or(0.0) as usize;
-    let (w, h, bits) = (size("NAXIS1"), size("NAXIS2"), number("BITPIX").unwrap_or(0.0) as i32);
-    let planes = if size("NAXIS") >= 3 { size("NAXIS3") } else { 1 };
-    if w == 0 || h == 0 || !(planes == 1 || planes == 3) || !matches!(bits, 8 | 16 | 32 | -32 | -64) {
-        return Err("This kind of FITS file is not supported. Save the stack as one RGB image.".into());
-    }
-    if cards.contains_key("BAYERPAT") && planes == 1 {
+    let file = Fits::read(b)?;
+    if file.cards.contains_key("BAYERPAT") && file.planes == 1 {
         return Err("This FITS file holds unprocessed sensor data. Open the finished stack instead.".into());
     }
-    let bytes = bits.unsigned_abs() as usize / 8;
-    let need = w.checked_mul(h).and_then(|n| n.checked_mul(planes * bytes)).ok_or("This FITS file is damaged.")?;
-    let data = b.get(at..).filter(|d| d.len() >= need).ok_or("This FITS file is incomplete.")?;
-    let (zero, scale) = (number("BZERO").unwrap_or(0.0), number("BSCALE").unwrap_or(1.0));
-    // The first row is at the bottom, unless the file says otherwise.
-    let flip = cards.get("ROWORDER").is_none_or(|v| v != "TOP-DOWN");
-    let get = |i: usize, c: usize| {
-        let i = if flip { (h - 1 - i / w) * w + i % w } else { i };
-        let v = &data[(c.min(planes - 1) * w * h + i) * bytes..][..bytes];
-        let v = match bits {
+    file.picture()
+}
+
+struct Fits<'a> {
+    cards: HashMap<String, String>,
+    width: usize,
+    height: usize,
+    planes: usize,
+    bits: i32,
+    data: &'a [u8],
+}
+
+impl<'a> Fits<'a> {
+    fn read(b: &'a [u8]) -> Result<Self, String> {
+        let mut cards = HashMap::new();
+        let mut at = 0;
+        loop {
+            let card = b.get(at..at + 80).ok_or("This FITS file is incomplete.")?;
+            at += 80;
+            let text = String::from_utf8_lossy(card).into_owned();
+            let key = text.get(..8).unwrap_or("").trim().to_string();
+            if key == "END" {
+                break;
+            }
+            if let Some(value) = text.get(10..).filter(|_| text.get(8..9) == Some("=")) {
+                let value = value.trim();
+                let value = match value.strip_prefix('\'') {
+                    Some(rest) => rest.split('\'').next().unwrap_or(""),
+                    None => value.split('/').next().unwrap_or(""),
+                };
+                cards.insert(key, value.trim().to_string());
+            }
+        }
+        let mut out = Fits { cards, width: 0, height: 0, planes: 1, bits: 0, data: &[] };
+        let size = |k: &str| out.number(k).unwrap_or(0.0) as usize;
+        let (w, h, bits) = (size("NAXIS1"), size("NAXIS2"), out.number("BITPIX").unwrap_or(0.0) as i32);
+        let planes = if size("NAXIS") >= 3 { size("NAXIS3") } else { 1 };
+        if w == 0 || h == 0 || !(planes == 1 || planes == 3) || !matches!(bits, 8 | 16 | 32 | -32 | -64) {
+            return Err("This kind of FITS file is not supported. Save the stack as one RGB image.".into());
+        }
+        let bytes = bits.unsigned_abs() as usize / 8;
+        let need = w.checked_mul(h).and_then(|n| n.checked_mul(planes * bytes)).ok_or("This FITS file is damaged.")?;
+        let data = b.get(at.next_multiple_of(2880)..).filter(|d| d.len() >= need);
+        out.data = data.ok_or("This FITS file is incomplete.")?;
+        (out.width, out.height, out.planes, out.bits) = (w, h, planes, bits);
+        Ok(out)
+    }
+
+    fn number(&self, k: &str) -> Option<f64> {
+        self.cards.get(k).and_then(|v| v.parse::<f64>().ok())
+    }
+
+    fn value(&self, zero: f64, scale: f64, i: usize) -> f32 {
+        let bytes = self.bits.unsigned_abs() as usize / 8;
+        let v = &self.data[i * bytes..][..bytes];
+        let v = match self.bits {
             8 => v[0] as f64,
             16 => i16::from_be_bytes([v[0], v[1]]) as f64,
             32 => i32::from_be_bytes([v[0], v[1], v[2], v[3]]) as f64,
@@ -262,8 +312,61 @@ fn fits(b: &[u8]) -> Result<Linear, String> {
             _ => f64::from_be_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]),
         };
         (v * scale + zero) as f32
-    };
-    let mut out = collect(w, h, true, get);
-    out.frames = number("NCOMBINE").or(number("STACKCNT")).map_or(1, |n| (n as usize).max(1));
-    Ok(out)
+    }
+
+    fn picture(&self) -> Result<Linear, String> {
+        let (w, h) = (self.width, self.height);
+        let (zero, scale) = (self.number("BZERO").unwrap_or(0.0), self.number("BSCALE").unwrap_or(1.0));
+        // The first row is at the bottom, unless the file says otherwise.
+        let flip = self.cards.get("ROWORDER").is_none_or(|v| v != "TOP-DOWN");
+        let get = |i: usize, c: usize| {
+            let i = if flip { (h - 1 - i / w) * w + i % w } else { i };
+            self.value(zero, scale, c.min(self.planes - 1) * w * h + i)
+        };
+        let mut out = collect(w, h, true, get);
+        out.frames = self.number("NCOMBINE").or(self.number("STACKCNT")).map_or(1, |n| (n as usize).max(1));
+        Ok(out)
+    }
+
+    /// Bayer pattern of the first two rows, for files with unprocessed sensor data.
+    fn pattern(&self) -> Result<Option<[u8; 4]>, String> {
+        let Some(name) = self.cards.get("BAYERPAT").filter(|_| self.planes == 1) else { return Ok(None) };
+        let codes: Vec<u8> =
+            name.bytes().filter_map(|b| b"RGB".iter().position(|c| *c == b)).map(|c| c as u8).collect();
+        let codes: [u8; 4] = codes.try_into().map_err(|_| format!("The colour pattern {name} is not supported."))?;
+        let odd = |k: &str| self.number(k).unwrap_or(0.0) as i64 as usize & 1;
+        let (dx, dy) = (odd("XBAYROFF"), odd("YBAYROFF"));
+        Ok(Some([0, 1, 2, 3].map(|i| codes[((i / 2 + dy) & 1) * 2 + ((i + dx) & 1)])))
+    }
+
+    /// One exposure of an astronomy camera.
+    fn sensor(&self, pattern: [u8; 4]) -> Frame {
+        let (w, h) = (self.width, self.height);
+        let (zero, scale) = (self.number("BZERO").unwrap_or(0.0), self.number("BSCALE").unwrap_or(1.0));
+        // The pattern belongs to the picture with the first row at the top.
+        let flip = self.cards.get("ROWORDER").is_some_and(|v| v == "BOTTOM-UP");
+        let row = |y: usize| if flip { h - 1 - y } else { y };
+        let mut data: Vec<f32> = (0..w * h).map(|i| self.value(zero, scale, row(i / w) * w + i % w)).collect();
+        let top = data.iter().copied().filter(|v| v.is_finite()).fold(0f32, f32::max);
+        // The same for all photos of a session. The brightest pixel of a photo tells little: cameras with
+        // 12 or 14 bits usually fill 16 bits, and only a bright star shows it.
+        let white = match self.bits {
+            8 => 255.0,
+            _ if self.bits < 0 && top <= 1.5 => 1.0,
+            _ => f32::max(65535.0, top),
+        };
+        data.iter_mut().for_each(|v| *v /= white);
+        let text = |k: &str| self.cards.get(k).cloned();
+        let meta = Meta {
+            model: text("INSTRUME").unwrap_or_default(),
+            exposure_s: self.number("EXPTIME").or(self.number("EXPOSURE")).map(|v| v as f32),
+            iso: self.number("GAIN").map(|v| v as u32),
+            focal_mm: self.number("FOCALLEN").map(|v| v as f32),
+            taken_at: text("DATE-OBS"),
+            bits: self.bits.unsigned_abs() as usize,
+            white: if self.bits < 0 { 65535.0 } else { white },
+            ..Meta::default()
+        };
+        Frame { width: w, height: h, data, source: Source { pattern, meta, ..Source::default() } }
+    }
 }

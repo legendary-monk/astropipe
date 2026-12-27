@@ -61,7 +61,17 @@ dependencies = [
  "image",
  "rawler",
  "serde",
+ "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "astro-lab"
+version = "0.1.0"
+dependencies = [
+ "astro-core",
+ "astro-synth",
+ "rayon",
 ]
 
 [[package]]

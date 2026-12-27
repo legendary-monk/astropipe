@@ -23,6 +23,7 @@ const SHAPES = {
   curves: `<path d="M4 4v16h16"/><path d="M4.5 19.5C6 9 12 5.5 20 4.5"/><circle cx="8.6" cy="10.4" r="1.7" fill="currentColor"/>`,
   layers: `<path d="m12 4 8.5 4.5L12 13 3.5 8.5zM4 12.5l8 4.3 8-4.3M4 16.5l8 4.3 8-4.3"/>`,
   actions: `<path d="M13.5 3 5.5 13.5h5L9.5 21l9-11.5h-5.5z"/>`,
+  stack: `<rect x="3.5" y="9" width="12" height="11" rx="1.2"/><path d="M6.5 6h11a1.2 1.2 0 0 1 1.2 1.2V17M9.5 3h11A1.2 1.2 0 0 1 21.5 4.2V14"/><path d="M9.5 12v5m-2.5-2.5h5"/>`,
   base: `<path d="M4 7h9m4 0h3M4 12h2m4 0h10M4 17h8m4 0h4"/><circle cx="15" cy="7" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="14" cy="17" r="2"/>`,
   history: `<path d="M4 5v4.5h4.5"/><path d="M4.5 9.2A8 8 0 1 1 4 13M12 8v4.5l3 2"/>`,
   info: `<path d="M4 20V4M4 20h16"/><path d="M7 20v-5m3 5V7m3 13v-8m3 8v-4m3 4v-2" stroke-width="2.2"/>`,

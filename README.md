@@ -1,19 +1,32 @@
 # astro-pipe
 
-A photo editor made only for astrophotography. It runs in the browser of a phone or computer; photos are never uploaded.
+Stacking and editing for astrophotography in one app: from the photos of a night to the finished picture. It runs in the browser of a phone or computer; photos are never uploaded.
 
 Web app: https://astro-pipe.vercel.app. Install it from the browser menu to use it without a network.
 
-Status: early version. Tests use synthetic photos.
+Status: early version. Tests use synthetic photos and one real session.
 
 ## Use
 
-1. Open one picture: JPEG, PNG, TIFF, FITS or RAW (DNG). A stack in TIFF or FITS keeps the most detail.
+1. Select all photos of one session (RAW, FITS, TIFF or JPEG), and the app stacks them. Or open one picture: JPEG, PNG, TIFF, FITS or RAW (DNG). A stack in TIFF or FITS keeps the most detail.
 2. Choose "Stretch by hand" for a dark stack, or start from an automatic look.
 3. Make passes until the picture is right. Then use layers, actions and crop.
-4. Save as JPEG or 16-bit TIFF.
+4. Save as JPEG, 16-bit TIFF, or as unedited 32-bit TIFF or FITS for other programs.
 
 The editor is designed for a tablet and a desktop browser. It also works on a phone.
+
+### Stacking
+
+| Result | Use |
+|---|---|
+| Automatic | Finds out if the photos show a landscape |
+| Sky | Milky Way, nebulae, galaxies, star clusters |
+| Sky and landscape | Both sharp, without a hand-made mask. Paint a line to correct the border |
+| Star trails | Lines without gaps above a sharp landscape, with an optional comet effect |
+
+No settings are necessary. Expert options: outlier rejection, star width, weights, dark, flat and bias photos, a list with the measured values of each photo, and another stack without a new measurement.
+
+Method and measurements: [docs/stacking.md](docs/stacking.md). Comparison with Siril, DeepSkyStacker, ASTAP and Sequator: [bench/README.md](bench/README.md).
 
 ### Stretch in passes
 
@@ -42,6 +55,7 @@ All passes stay in a strip below the picture. Open an old pass to change it; the
 | Histogram | Black point, midtone and white point per colour, on 32-bit values, with zoom into the shadows |
 | Nebula contrast, bright cores | Work between the stars, so stars get no dark rings |
 | Star size, star brightness | Act on stars only; zero brightness removes them |
+| Landscape brightness | Acts on the ground only |
 | Layers | Masks that find stars, nebulae or empty sky by themselves |
 
 Nothing is invented: there is no generative AI. The one decoration is the star spikes layer, which draws rays and says so.
@@ -60,7 +74,7 @@ Actions add ready-made layers, such as "Enhance nebulae, reduce stars" or "Hydro
 
 Limits of this version: one picture at a time, so no exposure blending and no colour picture from separate filter files. Also, the zoom shows a reduced preview. Pictures above 26 megapixels are reduced.
 
-The app can also stack RAW photos of one session first. This needs up to 1.5 GB of free storage for 12 MP photos.
+Stacking needs up to 2 GB of free storage for 12 MP photos.
 
 ## Layout
 
@@ -71,7 +85,9 @@ The app can also stack RAW photos of one session first. This needs up to 1.5 GB 
 | `synth/` | Synthetic star frames with known truth, for tests |
 | `wasm/` | Browser bindings |
 | `web/` | Web app |
-| `bench/` | Comparison with Siril |
+| `lab/` | Scores of the stacker against the exact scene |
+| `bench/` | Comparison with other programs |
+| `docs/` | Method and literature study |
 
 ## Build
 
@@ -90,4 +106,4 @@ npm run dev --prefix web    # local web app
 cargo run --release -p astro-pipe -- FOLDER_OR_FILES... -o result
 ```
 
-Writes `result.jpg`, `result.tif` (16-bit) and `result.fits` (linear stack).
+Writes `result.jpg`, `result.tif` (16-bit), `result.fits` and `result-linear.tif` (linear stack, 32-bit). `--help` lists the options.

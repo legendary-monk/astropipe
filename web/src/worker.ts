@@ -1,12 +1,12 @@
 // Runs the WebAssembly core. The same worker file serves two jobs: measuring and stacking
 // photos (several workers), and editing the finished stack (one worker).
-import init, { Darkroom, Easel, Engine, Inbox, Master, Raw, covered_area, memory_bytes, plan } from "./pkg/astro_wasm.js";
+import init, { Calibrator, Darkroom, Easel, Engine, Inbox, Master, Raw, Table, covered_area, memory_bytes } from "./pkg/astro_wasm.js";
 import type { InitOutput, Span } from "./pkg/astro_wasm.js";
 import type { Reply, Request } from "./rpc";
 
 let wasm: InitOutput;
 let engine: Engine;
-let planText = "";
+let jobText = "";
 let easel: Easel | undefined;
 
 /** Bytes inside WebAssembly memory. Valid until the next call into the module. */
@@ -15,6 +15,8 @@ function view(s: Span): Uint8Array<ArrayBuffer> {
   s.free();
   return v;
 }
+
+const bytes = (start: number, length: number) => new Uint8Array(wasm.memory.buffer as ArrayBuffer, start, length);
 
 const CHUNK = 4 * 1024 * 1024;
 let chunk = new ArrayBuffer(CHUNK);
@@ -73,6 +75,18 @@ async function save(dir: string, name: string, count: number, part: (i: number) 
   }
 }
 
+/** Saves a linear picture and a small copy for the sliders. Frees the picture. */
+async function keep(dir: string, master: Master, side: number) {
+  const header = master.header();
+  await save(dir, "master.bin", master.count(), (i) => view(master.plane(i)));
+  const full = master.edit();
+  const small = full.reduced(Math.max(1, Math.round(Math.max(full.width(), full.height()) / side)));
+  const out: Finished = { master: header, preview: small.header(), width: full.width(), height: full.height() };
+  full.free();
+  await save(dir, "preview.bin", small.count(), (i) => view(small.plane(i)));
+  return { out, header, small };
+}
+
 /** Fills the parts from a file written by `save`. */
 async function restore(dir: string, name: string, count: number, part: (i: number) => Uint8Array<ArrayBuffer>) {
   const file = await open(dir, name);
@@ -92,38 +106,78 @@ export type Finished = { master: string; preview: string; width: number; height:
 
 const api = {
   // ------------------------------------------------------------------ measuring
-  async measure(file: Blob): Promise<string> {
-    return engine.measure(await read(file));
+  /** Joins calibration photos and saves the result. */
+  async calibrate(dir: string, files: { kind: string; file: Blob; name: string }[]) {
+    const all = new Calibrator();
+    const order = ["bias", "dark", "flat"];
+    for (const { kind, file, name } of [...files].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
+      try {
+        const raw = await read(file);
+        all.add(kind, raw);
+        raw.free();
+      } catch (e) {
+        throw new Error(`Calibration photo ${name}: ${e instanceof Error ? e.message : e}`);
+      }
+    }
+    const bytes = all.finish() as Uint8Array<ArrayBuffer>;
+    await save(dir, "calibration.bin", 1, () => bytes);
   },
+  async useCalibration(file: Blob) {
+    engine.set_calibration(new Uint8Array(await file.arrayBuffer()));
+  },
+  mismatch: (): string | undefined => engine.mismatch(),
+  async measure(file: Blob, i: number, count: number): Promise<string> {
+    return engine.measure(await read(file), i, count);
+  },
+  /** Sums of this worker. Each photo size has its own ones. */
   takeStats() {
-    const out = { width: engine.stats_width(), frames: engine.stats_frames(), sum: view(engine.stats_sum()).slice().buffer };
+    const out = Array.from({ length: engine.stats_parts() }, (_, k) => ({
+      head: engine.stats_head(k), sum: view(engine.stats_sum(k)).slice().buffer, cues: engine.stats_cues(k),
+    }));
     engine.clear_stats();
     return out;
   },
-  mergeStats(width: number, frames: number, sum: ArrayBuffer) {
-    engine.merge_stats(width, frames, new Float32Array(sum));
+  mergeStats(head: Uint32Array, sum: ArrayBuffer, cues: Float32Array) {
+    engine.merge_stats(head, new Float32Array(sum), cues);
   },
-  plan: (analyses: string): string => plan(analyses),
-  findDefects: (text: string): Uint8Array => engine.find_defects(text),
+  /** Keeps the measurement, so the photos can be stacked again in another way. */
+  async saveStats(dir: string) {
+    engine.settle_stats();
+    const head = engine.stats_head(0), cues = engine.stats_cues(0);
+    const parts = [Uint32Array.of(head.length, cues.length), head, cues].map((v) => new Uint8Array(v.buffer as ArrayBuffer));
+    await save(dir, "sums.bin", 4, (i) => parts[i] ?? view(engine.stats_sum(0)));
+  },
+  async loadStats(dir: string) {
+    const file = await open(dir, "sums.bin");
+    const all = new ArrayBuffer(file.getSize());
+    file.read(new Uint8Array(all));
+    file.close();
+    const [n, m] = new Uint32Array(all, 0, 2) as unknown as [number, number];
+    engine.clear_stats();
+    engine.merge_stats(new Uint32Array(all, 8, n), new Float32Array(all, 8 + 4 * (n + m)), new Float32Array(all, 8 + 4 * n, m));
+  },
+  plan: (analyses: string, settings: string): string => engine.plan(analyses, settings),
+  findDefects: (job: string): Uint8Array => engine.find_defects(job),
 
   // ------------------------------------------------------------------- stacking
-  begin(text: string, defects: Uint8Array, pieces: number[], total: number) {
-    planText = text;
-    engine.begin(text, defects, new Uint32Array(pieces), total);
+  begin(job: string, defects: Uint8Array, pieces: number[], total: number) {
+    jobText = job;
+    engine.begin(job, defects, new Uint32Array(pieces), total);
   },
   /** Reads a photo, stacks it into this worker's pieces, and returns its pixels for the other workers. */
   async stack(i: number, file: Blob, prune: boolean, spare: ArrayBuffer | null, compareDir: string | null) {
     const raw = await read(file);
     if (compareDir) {
       const look = JSON.stringify({ background: 0, noise: 0, stars: 1 });
-      const jpeg = Master.single(raw, planText, i).edit().jpeg(look) as Uint8Array<ArrayBuffer>;
+      const jpeg = Master.single(raw, jobText, i).edit().jpeg(look) as Uint8Array<ArrayBuffer>;
       await save(compareDir, "before.jpg", 1, () => jpeg);
     }
     engine.load(i, raw);
-    engine.visit(i, prune);
+    // Stacking changes the pixels, so the copy comes first.
     const pixels = view(engine.frame());
     const out = spare?.byteLength === pixels.length ? spare : new ArrayBuffer(pixels.length);
     new Uint8Array(out).set(pixels);
+    engine.visit(i, prune);
     engine.drop_frame();
     return out;
   },
@@ -134,59 +188,50 @@ const api = {
     engine.drop_frame();
     return pixels;
   },
-  async saveCells(dir: string, slot: string, pieces: number[]) {
-    for (const p of pieces) await save(dir, `cells-${slot}-${p}`, 1, () => view(engine.cells(p)));
+  async saveCells(dir: string, slot: string, pieces: number[], prune: boolean) {
+    for (const p of pieces) {
+      const arrays = engine.cells(p, prune);
+      await save(dir, `cells-${slot}-${p}`, arrays.length / 2, (i) => bytes(arrays[2 * i]!, arrays[2 * i + 1]!));
+    }
   },
-  async loadCells(dir: string, slot: string, pieces: number[]) {
-    for (const p of pieces) await restore(dir, `cells-${slot}-${p}`, 1, () => view(engine.cells(p)));
+  async loadCells(dir: string, slot: string, pieces: number[], prune: boolean) {
+    for (const p of pieces) {
+      const arrays = engine.cells(p, prune);
+      await restore(dir, `cells-${slot}-${p}`, arrays.length / 2, (i) => bytes(arrays[2 * i]!, arrays[2 * i + 1]!));
+    }
   },
 
   // ------------------------------------------------------------------ finishing
   cover: (piece: number): Float32Array => engine.cover(piece),
-  coveredArea: (cover: Float32Array, width: number): string => covered_area(cover, width),
+  coveredArea: (cover: Float32Array): string => covered_area(jobText, cover),
   /** Saves a finished piece. Returns its start position in the full plane. */
   async savePart(dir: string, piece: number, area: string): Promise<number> {
     const part = engine.planes(piece, area);
-    await save(dir, `part-${piece}`, 6, (i) => view(part.plane(i)));
+    await save(dir, `part-${piece}`, part.count(), (i) => view(part.plane(i)));
     const start = part.start;
     part.free();
     return start;
   },
   /** Joins the pieces, then saves the linear stack and a small copy for the sliders. */
-  async finish(dir: string, text: string, area: string, parts: { piece: number; start: number }[], side: number): Promise<Finished> {
-    const master = new Master(text, area);
+  async finish(dir: string, job: string, area: string, parts: { piece: number; start: number }[], side: number): Promise<Finished> {
+    const table = new Table(job, area);
+    const count = table.count();
     for (const { piece, start } of parts) {
       const file = await open(dir, `part-${piece}`);
-      const bytes = file.getSize() / 6;
-      for (let i = 0; i < 6 && bytes > 0; i++) {
-        file.read(view(master.plane(i)).subarray(start * 4, start * 4 + bytes), { at: i * bytes });
+      const bytes = file.getSize() / count;
+      for (let i = 0; i < count && bytes > 0; i++) {
+        file.read(view(table.plane(i)).subarray(start * 4, start * 4 + bytes), { at: i * bytes });
       }
       file.close();
     }
-    master.complete();
-    const header = master.header();
-    await save(dir, "master.bin", 6, (i) => view(master.plane(i)));
-    const full = master.edit();
-    const small = full.reduced(Math.max(1, Math.round(Math.max(full.width(), full.height()) / side)));
-    const out = { master: header, preview: small.header(), width: full.width(), height: full.height() };
-    full.free();
-    await save(dir, "preview.bin", 6, (i) => view(small.plane(i)));
-    small.free();
-    return out;
+    return (await keep(dir, table.finish(), side)).out;
   },
 
   /** Opens one picture and saves it like a finished stack. */
   async importPicture(dir: string, file: Blob, side: number): Promise<Finished & { frames: number }> {
     const inbox = new Inbox(file.size);
     view(inbox.span()).set(new Uint8Array(await file.arrayBuffer()));
-    const master = Master.open(inbox);
-    const header = master.header();
-    await save(dir, "master.bin", 6, (i) => view(master.plane(i)));
-    const full = master.edit();
-    const small = full.reduced(Math.max(1, Math.round(Math.max(full.width(), full.height()) / side)));
-    const out = { master: header, preview: small.header(), width: full.width(), height: full.height() };
-    full.free();
-    await save(dir, "preview.bin", 6, (i) => view(small.plane(i)));
+    const { out, header, small } = await keep(dir, Master.open(inbox), side);
     const before = small.original() as Uint8Array<ArrayBuffer>;
     await save(dir, "before.jpg", 1, () => before);
     return { ...out, frames: (JSON.parse(header) as { frames: number }).frames };
@@ -195,8 +240,11 @@ const api = {
   // -------------------------------------------------------------------- editing
   async openPreview(dir: string, header: string) {
     const room = Darkroom.from_header(header);
-    await restore(dir, "preview.bin", 6, (i) => view(room.plane(i)));
-    const facts = { width: room.width(), height: room.height(), corners: room.has_flat(), lens: room.trusts_flat() };
+    await restore(dir, "preview.bin", room.count(), (i) => view(room.plane(i)));
+    const facts = {
+      width: room.width(), height: room.height(), corners: room.has_flat(), lens: room.trusts_flat(),
+      land: room.has_land(), trails: room.has_trails(),
+    };
     easel = room.preview();
     return facts;
   },
@@ -205,10 +253,10 @@ const api = {
   mask: (look: string, layer: number): ArrayBuffer => easel!.mask(look, layer).buffer as ArrayBuffer,
   sample: (look: string, layer: number, x: number, y: number): number[] => [...easel!.sample(look, layer, x, y)],
   /** Full-size file. Needs a fresh worker, because the memory of a worker never shrinks. */
-  async develop(dir: string, header: string, kind: "jpeg" | "tiff" | "fits", look: string): Promise<ArrayBuffer> {
+  async develop(dir: string, header: string, kind: "jpeg" | "tiff" | "fits" | "tiff32", look: string): Promise<ArrayBuffer> {
     const master = Master.from_header(header);
-    await restore(dir, "master.bin", 6, (i) => view(master.plane(i)));
-    const bytes = kind === "fits" ? master.fits() : master.edit()[kind](look);
+    await restore(dir, "master.bin", master.count(), (i) => view(master.plane(i)));
+    const bytes = kind === "fits" || kind === "tiff32" ? master[kind]() : master.edit()[kind](look);
     return bytes.buffer as ArrayBuffer;
   },
   memory: (): number => memory_bytes(),

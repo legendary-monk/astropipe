@@ -2,6 +2,8 @@
 // computer.
 // Usage: node e2e/run.mjs PHOTO_FOLDER REFERENCE.fits [SCREENSHOT_FOLDER]
 // REFERENCE.fits is the stack that the command-line tool makes from the same photos.
+// The environment variable LANDSCAPE can name a folder with photos that show a landscape, and DARKS a
+// folder with dark photos for them.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -73,6 +75,18 @@ const editor = (page) => {
       for (let j = -5; j < 5; j++) for (let i = -5; i < 5; i++) for (let c = 0; c < 3; c++) sum += d[((Math.round(h * y) + j) * w + Math.round(w * x) + i) * 4 + c];
       return sum / 300;
     }, x, y),
+    /** Red minus green around a position in the window. */
+    async tint(x, y) {
+      const b = await page.locator("#view").boundingBox();
+      return read((d, w, h, x, y) => {
+        let sum = 0;
+        for (let j = -5; j < 5; j++) for (let i = -5; i < 5; i++) {
+          const at = ((Math.round(h * y) + j) * w + Math.round(w * x) + i) * 4;
+          sum += d[at] - d[at + 1];
+        }
+        return sum / 100;
+      }, (x - b.x) / b.width, (y - b.y) / b.height);
+    },
     /** Drags from one position to others, as shares of an element. */
     async drag(target, ...path) {
       const b = await target.boundingBox();
@@ -100,13 +114,71 @@ const editor = (page) => {
   };
 };
 
-async function window(options) {
+async function window(options, url = address) {
   const other = await browser.newContext(options);
   const page = await other.newPage();
   page.on("pageerror", (e) => errors.push(String(e)));
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
-  await page.goto(address);
+  await page.goto(url);
   return page;
+}
+
+/** Finds a landscape without a question, on a computer. The user then corrects the horizon. */
+async function landscape(folder, darks) {
+  // Without a checkpoint, so a stop has nothing to continue from.
+  const page = await window({ viewport: { width: 1440, height: 900 } }, address.replace("0.2", "999"));
+  const e = editor(page);
+  const list = (dir) => readdirSync(dir).sort().map((n) => join(dir, n));
+  const done = async () => {
+    await page.locator("#result").waitFor({ timeout: 120_000 });
+    await e.idle();
+    assert.match(await page.locator("#facts").textContent(), /^Sky and landscape\. /);
+    assert.equal(await page.locator("#note").getAttribute("hidden"), "", "the dark photos fit");
+  };
+  if (darks) {
+    await page.locator("#stacking").getByText("Expert options").click();
+    await page.setInputFiles("#first-dark", list(darks));
+    await visible(page, `Dark photos: ${list(darks).length}`);
+  }
+  await shot(page, "stacking");
+  await page.setInputFiles("#files", list(folder));
+  // A second tab waits, because it would delete the files of the first one.
+  await visible(page, "Finding stars");
+  const second = await page.context().newPage();
+  await second.goto(address);
+  await visible(second, "open in another tab");
+  assert(await second.locator("#files").isDisabled());
+  await second.close();
+  await done();
+  await page.getByRole("button", { name: "Automatic The app" }).click();
+  const [ground, sky] = [await e.at(0.5, 0.95), await e.at(0.5, 0.1)];
+  await page.locator("#land").fill("1");
+  assert((await e.at(0.5, 0.95)) > ground + 5);
+  assert.equal(await e.at(0.5, 0.1), sky);
+  await shot(page, "landscape");
+
+  await e.show("stack");
+  await e.fits();
+  await e.tap("Paint landscape");
+  await e.fits();
+  await e.drag(page.locator("#border"), [0.3, 0.2], [0.5, 0.2]);
+  await shot(page, "horizon");
+  await e.tap("Done");
+  await page.getByRole("region", { name: "Stacking" }).getByText("Expert options").focus();
+  await page.keyboard.press("Enter");
+  assert(await page.locator("#again-rejection").isVisible());
+  // A stop in the second pass. The stack starts again from the measurement, and the edits stay.
+  await page.locator("#restack").click();
+  await visible(page, "Removing satellites");
+  await page.locator("#stop").click();
+  await page.locator("#home").waitFor();
+  await page.setInputFiles("#again", list(folder));
+  await done();
+  await e.show("base");
+  assert.equal(await page.locator("#land").inputValue(), "1");
+  assert.notEqual(await e.at(0.4, 0.2), sky);
+  await shot(page, "horizon-after");
+  await page.context().close();
 }
 
 /** A stretch by hand in many passes, and every tool, on a tablet. */
@@ -197,12 +269,13 @@ async function tablet(file) {
   const red = await e.average();
   assert(red[0] > before[0] + 5 && Math.abs(red[1] - before[1]) < 0.1 && Math.abs(red[2] - before[2]) < 0.1, `${before} to ${red}`);
   // The picker makes the tinted sky neutral.
+  const tinted = await e.tint(500, 620);
   await e.tap("Tap empty sky: it becomes dark and neutral");
   await page.mouse.click(500, 620);
   await page.waitForFunction(() => document.querySelector("#stage").dataset.tool === "hand");
-  const picked = await e.average();
+  const picked = await e.tint(500, 620);
   await shot(page, "tablet-picked");
-  assert(Math.abs(picked[0] - picked[1]) < 0.4 * (red[0] - red[1]), `${red} to ${picked}`);
+  assert(tinted > 5 && Math.abs(picked) < 0.4 * tinted, `${tinted} to ${picked}`);
   await e.tap("Cancel");
   // The complete stretch in one pass.
   await e.show("levels");
@@ -389,9 +462,9 @@ try {
   let page = await visit();
   await shot(page, "home");
 
-  // Finished pictures are refused with an explanation.
+  // One photo is not a session.
   await page.setInputFiles("#files", photos.filter((p) => p.endsWith(".jpg")));
-  await visible(page, "These are finished pictures");
+  await visible(page, "Select at least 3 photos");
 
   // Stop returns to the start without an error message.
   await page.setInputFiles("#files", photos);
@@ -420,7 +493,7 @@ try {
   console.log(`resumed at ${complete}% of stacking`);
   await shot(page, "result");
   assert.match(await page.locator("#facts").textContent(), new RegExp(`Made from ${raw.length - 1} of ${raw.length} photos`));
-  assert.match(await page.locator("#result-rejects").textContent(), /broken\.dng: Not a readable RAW photo/);
+  assert.match(await page.locator("#result-rejects").textContent(), /broken\.dng: Not a readable photo/);
 
   // A base slider changes the picture. Undo, redo and reset work.
   await page.getByRole("button", { name: "Automatic The app" }).click();
@@ -464,9 +537,27 @@ try {
   assert.match(await page.locator("#report").textContent(), /"camera"/);
   await page.getByRole("button", { name: "Close", exact: true }).click();
 
+  const fitsFile = await save("fits");
+
+  // The same photos become star trails without another measurement. The edits stay.
+  await page.locator("#stretch").fill("0.3");
+  await e.show("stack");
+  await e.fits();
+  const again = page.getByRole("region", { name: "Stacking" });
+  await again.getByText("Star trails", { exact: true }).click();
+  await shot(page, "again");
+  await page.locator("#restack").click();
+  await page.locator("#work").waitFor();
+  await page.locator("#result").waitFor({ timeout: 120_000 });
+  await e.idle();
+  await shot(page, "trails");
+  assert.match(await page.locator("#facts").textContent(), /^Star trails\. /);
+  await e.show("base");
+  assert.equal(await page.locator("#stretch").inputValue(), "0.3");
+  assert(!(await page.locator("#stars").isVisible()), "trails have no star size");
+
   // The files open again as pictures: a JPEG, a 16-bit TIFF, the FITS stack and one RAW photo.
   const outputs = mkdtempSync(join(tmpdir(), "astro-files-"));
-  const fitsFile = await save("fits");
   for (const [name, bytes] of [["a.jpg", jpeg], ["b.tif", tiff], ["c.fits", fitsFile], ["d.dng", readFileSync(photos.find((p) => p.endsWith(".dng") && !p.endsWith("broken.dng")))]]) {
     writeFileSync(join(outputs, name), bytes);
     // An open pass of the last picture must not stop the next one.
@@ -485,6 +576,7 @@ try {
   await page.setInputFiles("#picture", photos.find((p) => p.endsWith("broken.dng")));
   await visible(page, "This file could not be opened");
 
+  if (process.env.LANDSCAPE) await landscape(process.env.LANDSCAPE, process.env.DARKS);
   await tablet(join(outputs, "c.fits"));
   await computer(join(outputs, "b.tif"));
 

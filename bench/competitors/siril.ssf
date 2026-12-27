@@ -1,0 +1,14 @@
+# Siril 1.4, best quality without calibration frames: RCD debayer, two-pass star alignment with
+# homography, Lanczos resampling, additive and scaling normalisation, GESDT rejection, noise weights.
+# The cosmetic limits are high on purpose. Hot limit 3 or 5 removes star centres (signal to noise 15
+# and 19 instead of 27 on the test frames). A cold limit of 0 replaces all pixels below the median.
+requires 1.4.0
+cd lights
+convert light -out=../process
+cd ../process
+seqfind_cosme_cfa light 50 30
+calibrate cc_light -debayer
+register pp_cc_light -2pass -maxstars=2000
+seqapplyreg pp_cc_light -interp=lanczos4
+stack r_pp_cc_light rej g 0.3 0.05 -norm=addscale -weight=noise -32b -out=../result
+close

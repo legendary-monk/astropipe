@@ -20,6 +20,9 @@ pub struct Meta {
     /// The file contained a lens shading map, and it was applied.
     #[serde(default)]
     pub shading: bool,
+    /// The file held a finished picture, not sensor data. A hot pixel then covers its neighbours.
+    #[serde(default)]
+    pub developed: bool,
 }
 
 impl Meta {

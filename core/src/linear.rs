@@ -24,6 +24,15 @@ pub struct Linear {
     /// The values come from a finished picture such as a JPEG.
     #[serde(default)]
     pub finished: bool,
+    /// Part of each pixel that is landscape, from 0 to 1. Empty without a landscape.
+    #[serde(skip)]
+    pub land: Vec<f32>,
+    /// The stars are lines.
+    #[serde(default)]
+    pub trails: bool,
+    /// Sky brightness that was subtracted. Only known with a landscape.
+    #[serde(default)]
+    pub level: [f32; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,12 +94,24 @@ impl Linear {
             frames,
             source,
             finished: false,
+            land: Vec::new(),
+            trails: false,
+            level: [0.0; 3],
         }
     }
 
-    /// Planes 0 to 2 hold the colours, planes 3 to 5 their variances.
+    /// Planes 0 to 2 hold the colours, planes 3 to 5 their variances, plane 6 the landscape.
     pub fn plane_mut(&mut self, i: usize) -> &mut Vec<f32> {
-        if i < 3 { &mut self.rgb[i] } else { &mut self.variance[i - 3] }
+        match i {
+            0..3 => &mut self.rgb[i],
+            3..6 => &mut self.variance[i - 3],
+            _ => &mut self.land,
+        }
+    }
+
+    /// Seven with a landscape, six without.
+    pub fn plane_count(&self) -> usize {
+        6 + usize::from(!self.land.is_empty())
     }
 
     /// Fills the few pixels without data. Call once, after all parts have arrived.

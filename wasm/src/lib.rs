@@ -1,14 +1,16 @@
 //! Browser bindings. Large arrays stay in WebAssembly memory; JavaScript reads and writes
 //! them in place through a pointer and a length in bytes.
 
-use astro_core::analyse::{Analysis, analyse};
+use astro_core::analyse::Analysis;
+use astro_core::calibrate::{Calibration, Kind};
 use astro_core::defects::{Defects, SensorStats};
 use astro_core::edit::{Edit, Look, Preview};
 use astro_core::frame::Frame;
+use astro_core::landscape::Cues;
 use astro_core::linear::{Linear, Rect};
-use astro_core::register::{Placement, Plan};
-use astro_core::stack::{Pass, Sampling, Strip};
-use astro_core::{decode, export, linear, register};
+use astro_core::session::{Job, Piece, Settings, Sums, Survey};
+use astro_core::stack::Pass;
+use astro_core::{calibrate, export, import};
 use wasm_bindgen::prelude::*;
 
 type Outcome<T> = Result<T, JsError>;
@@ -70,48 +72,84 @@ pub struct Raw(Frame);
 impl Raw {
     #[wasm_bindgen(constructor)]
     pub fn new(file: Inbox) -> Outcome<Raw> {
-        decode::decode(file.0).map(Raw).map_err(fail)
+        import::photo(file.0).map(Raw).map_err(fail)
     }
-}
-
-/// Finds the position of every frame. `analyses` is a JSON list with `null` for unreadable
-/// files; the result is a plan.
-#[wasm_bindgen]
-pub fn plan(analyses: &str) -> Outcome<String> {
-    let frames: Vec<Option<Analysis>> = parse(analyses)?;
-    let frames: Vec<Analysis> = frames.into_iter().map(Option::unwrap_or_default).collect();
-    json(&register::plan(&frames).map_err(fail)?)
 }
 
 /// Picture area with enough frames. `cover` joins the coverage of all pieces, top to bottom.
 #[wasm_bindgen]
-pub fn covered_area(cover: &[f32], width: usize) -> Outcome<String> {
-    json(&linear::covered_area(cover, width))
+pub fn covered_area(job: &str, cover: &[f32]) -> Outcome<String> {
+    json(&parse::<Job>(job)?.area(cover))
+}
+
+/// Joins calibration photos of all kinds.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct Calibrator {
+    dark: calibrate::Master,
+    bias: calibrate::Master,
+    flat: calibrate::Master,
+    level: Option<Vec<f32>>,
+}
+
+#[wasm_bindgen]
+impl Calibrator {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Calibrator {
+        Calibrator::default()
+    }
+
+    /// `kind` is "dark", "bias" or "flat". All bias photos must come before the first flat.
+    pub fn add(&mut self, kind: &str, raw: &Raw) -> Outcome<()> {
+        match kind {
+            "dark" => self.dark.add(&raw.0, Kind::Dark, None),
+            "bias" => self.bias.add(&raw.0, Kind::Bias, None),
+            _ => {
+                if self.level.is_none() && self.bias.count() > 0 {
+                    self.level = Some(self.bias.clone().finish());
+                }
+                self.flat.add(&raw.0, Kind::Flat, self.level.as_deref())
+            }
+        }
+        .map_err(fail)
+    }
+
+    pub fn finish(self) -> Outcome<Vec<u8>> {
+        Ok(Calibration::new(self.dark, self.bias, self.flat).map_err(fail)?.to_bytes())
+    }
 }
 
 /// Measuring and stacking in one worker. Each worker owns some horizontal pieces of the image.
 #[wasm_bindgen]
 #[derive(Default)]
 pub struct Engine {
-    stats: SensorStats,
+    survey: Survey,
+    calibration: Calibration,
+    mismatch: Option<String>,
     defects: Defects,
-    plan: Option<Plan>,
-    pieces: Vec<(usize, Strip)>,
+    job: Option<Job>,
+    pieces: Vec<(usize, Piece)>,
     frame: Option<Frame>,
 }
 
 impl Engine {
-    fn plan(&self) -> Outcome<&Plan> {
-        self.plan.as_ref().ok_or_else(|| fail("The session has no plan"))
+    fn job(&self) -> Outcome<&Job> {
+        self.job.as_ref().ok_or_else(|| fail("The session has no plan"))
     }
 
-    fn piece(&mut self, id: usize) -> Outcome<&mut Strip> {
-        self.pieces.iter_mut().find(|p| p.0 == id).map(|p| &mut p.1).ok_or_else(|| fail("Unknown image piece"))
+    fn piece(&self, id: usize) -> Outcome<&Piece> {
+        self.pieces.iter().find(|p| p.0 == id).map(|p| &p.1).ok_or_else(|| fail("Unknown image piece"))
     }
-}
 
-fn place(plan: &Plan, i: usize) -> Outcome<&Placement> {
-    plan.frames.get(i).and_then(|f| f.as_ref().ok()).ok_or_else(|| fail("This frame is not in the plan"))
+    fn calibrate(&mut self, frame: &mut Frame) {
+        if self.calibration.is_empty() {
+            return;
+        }
+        match self.calibration.mismatch(frame) {
+            None => self.calibration.apply(frame),
+            Some(reason) => self.mismatch = Some(reason.into()),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -121,63 +159,103 @@ impl Engine {
         Engine::default()
     }
 
-    /// Measures one photo and learns the sensor defects. Returns the analysis.
-    pub fn measure(&mut self, raw: Raw) -> Outcome<String> {
-        let (analysis, residual) = analyse(&raw.0);
-        self.stats.add(&residual);
-        json(&analysis)
-    }
-
-    pub fn stats_frames(&self) -> u32 {
-        self.stats.frames
-    }
-
-    pub fn stats_width(&self) -> usize {
-        self.stats.width
-    }
-
-    pub fn stats_sum(&mut self) -> Span {
-        span(&mut self.stats.sum)
-    }
-
-    pub fn clear_stats(&mut self) {
-        self.stats = SensorStats::default();
-    }
-
-    pub fn merge_stats(&mut self, width: usize, frames: u32, sum: Vec<f32>) {
-        self.stats.merge(&SensorStats { width, sum, frames });
-    }
-
-    /// Turns the merged statistics into the defect map.
-    pub fn find_defects(&mut self, plan: &str) -> Outcome<Vec<u8>> {
-        let plan: Plan = parse(plan)?;
-        Ok(std::mem::take(&mut self.stats).finish(plan.moving(), plan.certainty()).to_bytes())
-    }
-
-    /// Prepares stacking. `pieces` are the numbers of the image pieces for this worker.
-    pub fn begin(&mut self, plan: &str, defects: &[u8], pieces: &[usize], total: usize) -> Outcome<()> {
-        let plan: Plan = parse(plan)?;
-        self.stats = SensorStats::default();
-        self.defects = Defects::from_bytes(defects).ok_or_else(|| fail("The defect map is damaged"))?;
-        let rows = plan.height.div_ceil(total).next_multiple_of(16);
-        self.pieces = pieces
-            .iter()
-            .map(|&k| (k, (k * rows).min(plan.height), ((k + 1) * rows).min(plan.height)))
-            .map(|(k, y0, y1)| (k, Strip::new(plan.width, y0, y1)))
-            .collect();
-        self.plan = Some(plan);
+    /// Takes the result of [`Calibrator::finish`].
+    pub fn set_calibration(&mut self, bytes: &[u8]) -> Outcome<()> {
+        self.calibration = Calibration::from_bytes(bytes).ok_or_else(|| fail("The calibration is damaged"))?;
         Ok(())
     }
 
-    /// Working state of one piece, for checkpoints.
-    pub fn cells(&mut self, piece: usize) -> Outcome<Span> {
-        Ok(span(self.piece(piece)?.cells_mut()))
+    /// Why the calibration photos do not fit the last photos.
+    pub fn mismatch(&self) -> Option<String> {
+        self.mismatch.clone()
+    }
+
+    /// Measures photo `i` of `count` and learns the sensor defects. Returns the analysis.
+    pub fn measure(&mut self, mut raw: Raw, i: usize, count: usize) -> Outcome<String> {
+        self.calibrate(&mut raw.0);
+        json(&self.survey.add(&raw.0, i, count))
+    }
+
+    /// Number of different photo sizes. Each one has its own sums.
+    pub fn stats_parts(&self) -> usize {
+        self.survey.parts.len()
+    }
+
+    /// Number of photos, width, height and the four colours of the pattern.
+    pub fn stats_head(&self, part: usize) -> Vec<u32> {
+        let Sums { kind: (w, h, pattern), sensor, .. } = &self.survey.parts[part];
+        [sensor.frames, *w as u32, *h as u32].into_iter().chain(pattern.map(u32::from)).collect()
+    }
+
+    pub fn stats_sum(&mut self, part: usize) -> Span {
+        span(&mut self.survey.parts[part].sensor.sum)
+    }
+
+    /// Coarse picture of the session, for the search of a landscape.
+    pub fn stats_cues(&self, part: usize) -> Vec<f32> {
+        self.survey.parts[part].cues.to_values()
+    }
+
+    pub fn clear_stats(&mut self) {
+        self.survey = Survey::default();
+    }
+
+    /// Keeps only the sums of the most common size, which is the size of the stack.
+    pub fn settle_stats(&mut self) {
+        self.survey.parts = vec![std::mem::take(&mut self.survey).common()];
+    }
+
+    /// Adds the sums of another worker, or saved sums. `head` is from [`Engine::stats_head`].
+    pub fn merge_stats(&mut self, head: &[u32], sum: Vec<f32>, cues: &[f32]) -> Outcome<()> {
+        let damaged = || fail("The saved measurement is damaged");
+        let &[frames, w, h, a, b, c, d] = head else { return Err(damaged()) };
+        let sensor = SensorStats { width: w as usize, sum, frames };
+        let cues = Cues::from_values(cues).ok_or_else(damaged)?;
+        let kind = (w as usize, h as usize, [a, b, c, d].map(|c| c as u8));
+        self.survey.merge(Survey { parts: vec![Sums { kind, sensor, cues }] });
+        Ok(())
+    }
+
+    /// Plans the stack. `analyses` is a JSON list with `null` for unreadable files.
+    pub fn plan(&self, analyses: &str, settings: &str) -> Outcome<String> {
+        let frames: Vec<Option<Analysis>> = parse(analyses)?;
+        let frames: Vec<Analysis> = frames.into_iter().map(Option::unwrap_or_default).collect();
+        let cues = self.survey.parts.first().map(|p| &p.cues).ok_or_else(|| fail("The session has no sums"))?;
+        json(&Job::new(&frames, cues, &parse::<Settings>(settings)?).map_err(fail)?)
+    }
+
+    /// Turns the merged statistics into the defect map.
+    pub fn find_defects(&mut self, job: &str) -> Outcome<Vec<u8>> {
+        let job: Job = parse(job)?;
+        Ok(job.defects(std::mem::take(&mut self.survey).common().sensor).to_bytes())
+    }
+
+    /// Prepares stacking. `pieces` are the numbers of the image pieces for this worker.
+    pub fn begin(&mut self, job: &str, defects: &[u8], pieces: &[usize], total: usize) -> Outcome<()> {
+        let job: Job = parse(job)?;
+        self.survey = Survey::default();
+        self.defects = Defects::from_bytes(defects).ok_or_else(|| fail("The defect map is damaged"))?;
+        let (h, rows) = (job.plan.height, job.piece_height(total));
+        self.pieces =
+            pieces.iter().map(|&k| (k, Piece::new(&job, (k * rows).min(h), ((k + 1) * rows).min(h)))).collect();
+        self.job = Some(job);
+        Ok(())
+    }
+
+    /// Working state of one piece, for checkpoints: start and length of each array in bytes.
+    /// `prune` tells that the state belongs to the second pass.
+    pub fn cells(&mut self, piece: usize, prune: bool) -> Outcome<Vec<usize>> {
+        let job = self.job.as_ref().ok_or_else(|| fail("The session has no plan"))?;
+        let pass = if prune { Pass::Prune } else { Pass::Add };
+        let piece = self.pieces.iter_mut().find(|p| p.0 == piece).ok_or_else(|| fail("Unknown image piece"))?;
+        Ok(piece.1.state(job, pass).into_iter().flat_map(|b| [b.as_mut_ptr() as usize, b.len()]).collect())
     }
 
     /// Takes a decoded photo as the current frame and removes the sensor defects.
     pub fn load(&mut self, i: usize, raw: Raw) -> Outcome<()> {
         let mut frame = raw.0;
-        self.defects.correct(&mut frame, place(self.plan()?, i)?.noise);
+        self.calibrate(&mut frame);
+        self.job()?.prepare(&mut frame, i, &self.defects);
         self.frame = Some(frame);
         Ok(())
     }
@@ -186,23 +264,22 @@ impl Engine {
     /// JavaScript can fill in a frame from another worker.
     pub fn frame(&mut self) -> Outcome<Span> {
         if self.frame.is_none() {
-            let plan = self.plan()?;
+            let plan = &self.job()?.plan;
             let (width, height, source) = (plan.width, plan.height, plan.source.clone());
             self.frame = Some(Frame { width, height, data: vec![0.0; width * height], source });
         }
         self.frame.as_mut().map(|f| span(&mut f.data)).ok_or_else(|| fail("No frame"))
     }
 
-    /// Adds the current frame to the pieces of this worker, or removes its outliers.
+    /// Adds the current frame to the pieces of this worker, or averages its good samples. Removes
+    /// the ground from the frame.
     pub fn visit(&mut self, i: usize, prune: bool) -> Outcome<()> {
-        let plan = self.plan.as_ref().ok_or_else(|| fail("The session has no plan"))?;
-        let frame = self.frame.as_ref().ok_or_else(|| fail("No frame"))?;
-        let sampling = Sampling::for_frames(plan.accepted());
+        let job = self.job.as_ref().ok_or_else(|| fail("The session has no plan"))?;
+        let frame = self.frame.as_mut().ok_or_else(|| fail("No frame"))?;
         let pass = if prune { Pass::Prune } else { Pass::Add };
-        let place = place(plan, i)?;
-        for (_, strip) in &mut self.pieces {
-            strip.visit(frame, plan, place, sampling, pass);
-        }
+        self.pieces.iter_mut().for_each(|(_, p)| p.visit_ground(job, frame, i, pass));
+        job.hide_ground(frame, i);
+        self.pieces.iter_mut().for_each(|(_, p)| p.visit_sky(job, frame, i, pass));
         Ok(())
     }
 
@@ -218,25 +295,73 @@ impl Engine {
     /// Finished part of the image. Frees the piece.
     pub fn planes(&mut self, piece: usize, area: &str) -> Outcome<Part> {
         let area: Rect = parse(area)?;
-        let (row, planes) = self.piece(piece)?.planes(&area);
+        let (row, planes) = self.piece(piece)?.planes(self.job()?, &area);
         self.pieces.retain(|p| p.0 != piece);
         Ok(Part { start: row * area.width, planes })
     }
 }
 
-/// Six planes of one image piece: three colours, then their variances.
+/// Planes of one image piece. Their number and meaning depend on the job.
 #[wasm_bindgen]
 pub struct Part {
     /// Position of the first value in the full plane.
     pub start: usize,
-    planes: [Vec<f32>; 6],
+    planes: Vec<Vec<f32>>,
 }
 
 #[wasm_bindgen]
 impl Part {
+    pub fn count(&self) -> usize {
+        self.planes.len()
+    }
+
     pub fn plane(&mut self, i: usize) -> Span {
         span(&mut self.planes[i])
     }
+}
+
+/// Room for the planes of the whole picture. JavaScript fills them from the pieces.
+#[wasm_bindgen]
+pub struct Table {
+    job: Job,
+    area: Rect,
+    planes: Vec<Vec<f32>>,
+}
+
+#[wasm_bindgen]
+impl Table {
+    #[wasm_bindgen(constructor)]
+    pub fn new(job: &str, area: &str) -> Outcome<Table> {
+        let (job, area): (Job, Rect) = (parse(job)?, parse(area)?);
+        let planes = vec![vec![0.0; area.width * area.height]; job.planes()];
+        Ok(Table { job, area, planes })
+    }
+
+    pub fn count(&self) -> usize {
+        self.planes.len()
+    }
+
+    pub fn plane(&mut self, i: usize) -> Span {
+        span(&mut self.planes[i])
+    }
+
+    pub fn finish(self) -> Master {
+        Master(self.job.finish(&self.area, self.planes))
+    }
+}
+
+/// Description of a picture together with the number of its planes. Pictures of older versions have
+/// no number and six planes.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored<T> {
+    #[serde(default = "six")]
+    planes: usize,
+    #[serde(flatten)]
+    inner: T,
+}
+
+fn six() -> usize {
+    6
 }
 
 /// The finished linear stack.
@@ -245,13 +370,6 @@ pub struct Master(Linear);
 
 #[wasm_bindgen]
 impl Master {
-    /// Empty stack. JavaScript fills the planes, then calls `complete`.
-    #[wasm_bindgen(constructor)]
-    pub fn new(plan: &str, area: &str) -> Outcome<Master> {
-        let plan: Plan = parse(plan)?;
-        Ok(Master(Linear::new(&parse(area)?, plan.accepted(), plan.source.clone())))
-    }
-
     /// Opens one picture of any supported format.
     pub fn open(file: Inbox) -> Outcome<Master> {
         astro_core::import::open(file.0).map(Master).map_err(fail)
@@ -259,21 +377,25 @@ impl Master {
 
     /// Empty stack with the header of a saved one. The planes come from the saved file.
     pub fn from_header(header: &str) -> Outcome<Master> {
-        let mut l: Linear = parse(header)?;
-        (0..6).for_each(|i| *l.plane_mut(i) = vec![0.0; l.width * l.height]);
+        let Stored { planes, inner: mut l } = parse::<Stored<Linear>>(header)?;
+        (0..planes).for_each(|i| *l.plane_mut(i) = vec![0.0; l.width * l.height]);
         Ok(Master(l))
     }
 
     pub fn header(&self) -> Outcome<String> {
-        json(&self.0)
+        json(&Stored { planes: self.0.plane_count(), inner: &self.0 })
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.plane_count()
     }
 
     pub fn plane(&mut self, i: usize) -> Span {
         span(self.0.plane_mut(i))
     }
 
-    pub fn complete(&mut self) {
-        self.0.complete();
+    pub fn tiff32(self) -> Vec<u8> {
+        export::tiff32(&self.0)
     }
 
     pub fn fits(self) -> Vec<u8> {
@@ -285,8 +407,10 @@ impl Master {
     }
 
     /// One photo at half size, for comparison.
-    pub fn single(raw: &Raw, plan: &str, i: usize) -> Outcome<Master> {
-        Ok(Master(Linear::single(&raw.0, place(&parse(plan)?, i)?.noise)))
+    pub fn single(raw: &Raw, job: &str, i: usize) -> Outcome<Master> {
+        let job: Job = parse(job)?;
+        let place = job.plan.frames.get(i).and_then(|f| f.as_ref().ok());
+        Ok(Master(Linear::single(&raw.0, place.ok_or_else(|| fail("This photo is not in the plan"))?.noise)))
     }
 }
 
@@ -297,13 +421,17 @@ pub struct Darkroom(Edit);
 #[wasm_bindgen]
 impl Darkroom {
     pub fn from_header(header: &str) -> Outcome<Darkroom> {
-        let mut e: Edit = parse(header)?;
-        (0..6).for_each(|i| *e.plane_mut(i) = vec![0.0; e.width * e.height]);
+        let Stored { planes, inner: mut e } = parse::<Stored<Edit>>(header)?;
+        (0..planes).for_each(|i| *e.plane_mut(i) = vec![0.0; e.width * e.height]);
         Ok(Darkroom(e))
     }
 
     pub fn header(&self) -> Outcome<String> {
-        json(&self.0)
+        json(&Stored { planes: self.0.plane_count(), inner: &self.0 })
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.plane_count()
     }
 
     pub fn plane(&mut self, i: usize) -> Span {
@@ -331,6 +459,14 @@ impl Darkroom {
     /// The picture before editing, as JPEG.
     pub fn original(self) -> Outcome<Vec<u8>> {
         export::jpeg(&self.0.original()).map_err(fail)
+    }
+
+    pub fn has_land(&self) -> bool {
+        self.0.has_land()
+    }
+
+    pub fn has_trails(&self) -> bool {
+        self.0.has_trails()
     }
 
     pub fn has_flat(&self) -> bool {

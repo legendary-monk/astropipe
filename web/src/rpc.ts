@@ -14,6 +14,7 @@ export class Remote {
   private worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
   private waiting = new Map<number, { resolve: (v: never) => void; reject: (e: Error) => void }>();
   private next = 0;
+  private closed: WorkerError | undefined;
 
   constructor() {
     this.worker.onmessage = ({ data }: MessageEvent<Reply>) => {
@@ -27,6 +28,7 @@ export class Remote {
 
   call<K extends keyof Api>(name: K, ...args: Parameters<Api[K]>): Promise<Awaited<ReturnType<Api[K]>>> {
     return new Promise((resolve, reject) => {
+      if (this.closed) return reject(this.closed);
       const id = this.next++;
       this.waiting.set(id, { resolve, reject });
       this.worker.postMessage({ id, name, args } satisfies Request, args.filter((a) => a instanceof ArrayBuffer));
@@ -35,7 +37,8 @@ export class Remote {
 
   close(reason = "Stopped") {
     this.worker.terminate();
-    this.fail(new WorkerError(reason, false));
+    this.closed = new WorkerError(reason, false);
+    this.fail(this.closed);
   }
 
   private fail(e: Error) {

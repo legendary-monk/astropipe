@@ -2,7 +2,8 @@ import { Remote, WorkerError } from "./rpc";
 import { PREVIEW, Runner, matchFiles, settings } from "./session";
 import type { Progress, Step } from "./session";
 import { loadState, readFile, saveState, tidy } from "./store";
-import type { Rejected, Result, State } from "./store";
+import type { Rejected, Result, Settings, State } from "./store";
+import { Options } from "./stacking";
 import { $, element, tooltips } from "./dom";
 import { Model } from "./model";
 import { Studio } from "./studio";
@@ -10,6 +11,7 @@ import { AUTO } from "./tools";
 import { drawTrails } from "./trails";
 
 const STEPS: Record<Step, string> = {
+  calibrate: "Joining calibration photos",
   measure: "Finding stars",
   align: "Aligning",
   stack: "Stacking",
@@ -65,14 +67,21 @@ function goHome(problem = "") {
   drawTrails($<HTMLCanvasElement>("home-trails"), 0.05);
 }
 
-/** Phones often save a JPEG copy of each RAW photo. */
-const isRaw = (f: File) => !/\.(jpe?g|heic|heif|png|webp|gif|mp4|mov|txt|xmp|tiff?|fits?)$/i.test(f.name);
+const FINISHED = /\.(jpe?g|png|tiff?)$/i;
+const USELESS = /\.(heic|heif|webp|gif|mp4|mov|txt|xmp|json|html?|zip)$/i;
+
+/** The photos to stack. Phones often save a JPEG copy of each RAW photo, and the copies do not count. */
+function choose(all: File[]): File[] {
+  const photos = all.filter((f) => !USELESS.test(f.name));
+  const raw = photos.filter((f) => !FINISHED.test(f.name));
+  return raw.length ? raw : photos;
+}
 
 const picture = $<HTMLInputElement>("picture");
 picture.onchange = () => {
   const file = picture.files?.[0];
   picture.value = "";
-  if (file) void openFile(file);
+  if (file && !opening) void openFile(file);
 };
 
 // A file from the desktop can be dropped anywhere.
@@ -80,10 +89,18 @@ addEventListener("dragover", (e) => e.preventDefault());
 addEventListener("drop", (e) => {
   e.preventDefault();
   const file = e.dataTransfer?.files[0];
-  if (!file || runner || picture.disabled) return;
+  if (!file || runner || opening) return;
   goHome();
   void openFile(file);
 });
+
+/** True while a picture opens. Nothing else can start then, because it would replace the same result. */
+let opening = false;
+
+function setOpening(on: boolean) {
+  opening = on;
+  for (const id of ["picture", "files", "again", "discard", "last"]) $<HTMLInputElement>(id).disabled = on;
+}
 
 /** Opens one picture in the editor. */
 async function openFile(file: File) {
@@ -91,7 +108,7 @@ async function openFile(file: File) {
   const label = document.querySelector<HTMLLabelElement>('label[for="picture"]')!;
   const text = label.textContent;
   label.textContent = "Opening. This can take a minute";
-  picture.disabled = true;
+  setOpening(true);
   const worker = new Remote();
   const dir = `picture-${Date.now()}`;
   let problem = "";
@@ -108,35 +125,68 @@ async function openFile(file: File) {
   } finally {
     worker.close();
     label.textContent = text;
-    picture.disabled = false;
   }
   await tidy(state);
+  setOpening(false);
   if (problem) return goHome(problem);
   await openResult(state.result!);
 }
 
+const options = new Options($("options"), "first", true);
+/** Photos of the last stack by their number. They allow a new stack without another selection. */
+let known: { dir: string; files: Map<number, File> } | undefined;
+
+function remember(photos: File[]) {
+  const measured = state.result?.measured;
+  const found = measured && matchFiles(measured.files.map((f, index) => ({ ...f, index })), photos);
+  known = found instanceof Map ? { dir: measured!.dir, files: found } : undefined;
+}
+
 const files = $<HTMLInputElement>("files");
 files.onchange = () => {
-  const raw = [...(files.files ?? [])].filter(isRaw);
-  const picked = files.files?.length ?? 0;
+  const all = [...(files.files ?? [])];
   files.value = "";
-  if (!picked) return;
-  if (!raw.length) return goHome("These are finished pictures (JPEG or similar). Select the RAW photos, usually DNG files.");
-  if (raw.length < 3) return goHome("Select at least 3 RAW photos. 100 or more give a clean picture.");
-  void work((r) => r.start(raw));
+  if (!all.length) return;
+  const photos = choose(all);
+  if (!photos.length) return goHome("The app cannot read these files. Set the camera to RAW or JPEG. HEIC does not work.");
+  if (photos.length < 3) return goHome("Select at least 3 photos of one session. 30 or more give a clean picture.");
+  void work(async (r) => {
+    await r.start(photos, options.value, options.calibrators);
+    remember(photos);
+  });
 };
+
+/** Another stack of the same photos. The edits stay. */
+function stackAgain(settings: Settings, photos?: File[]): boolean {
+  const { dir, measured } = state.result!;
+  if (photos) remember(photos);
+  if (!measured || known?.dir !== measured.dir) return false;
+  const { files } = known;
+  studio?.close();
+  studio = undefined;
+  void work(async (r) => {
+    await r.again(measured, files, settings, dir);
+  });
+  return true;
+}
 
 const again = $<HTMLInputElement>("again");
 again.onchange = () => {
-  const found = matchFiles(state.session!, [...(again.files ?? [])]);
+  const photos = [...(again.files ?? [])];
+  const found = matchFiles(state.session!.files, photos);
   again.value = "";
   if (typeof found === "number") {
     return goHome(`${plural(found, "photo")} of this session ${found === 1 ? "is" : "are"} not in the selection. Select all photos of the session.`);
   }
-  void work((r) => r.resume(found));
+  void work(async (r) => {
+    await r.resume(found);
+    remember(photos);
+  });
 };
 
 $("discard").onclick = async () => {
+  // The painted lines of the last picture stay.
+  if (state.session?.from === state.result?.dir && state.result?.settings) state.result.settings.strokes = state.session!.settings.strokes;
   delete state.session;
   await saveState(state);
   await tidy(state);
@@ -155,8 +205,8 @@ document.addEventListener("visibilitychange", stayAwake);
 addEventListener("beforeunload", (e) => runner && e.preventDefault());
 
 function progress(p: Progress) {
-  const before: Record<Step, number> = { measure: 0, align: 1, stack: 1, clean: 2, finish: 3 };
-  const share = (before[p.step] + (p.step === "align" || p.step === "finish" ? 0 : p.done / p.total)) / 3;
+  const before: Record<Step, number> = { calibrate: 0, measure: 0, align: 1, stack: 1, clean: 2, finish: 3 };
+  const share = (before[p.step] + (p.total === 1 ? 0 : p.done / p.total)) / 3;
   if ($("step").textContent !== STEPS[p.step]) $("step").textContent = STEPS[p.step];
   $("count").textContent = p.total > 1 ? `${p.done} of ${p.total} photos` : "Please wait";
   $<HTMLProgressElement>("bar").value = share;
@@ -197,23 +247,30 @@ $("stop").onclick = async () => {
 
 // ---------------------------------------------------------------------------------- result
 
+const NAMES = { auto: "", sky: "", landscape: "Sky and landscape. ", trails: "Star trails. " };
+
 async function openResult(r: Result) {
   const remote = new Remote();
   try {
-    const { corners, lens, width, height } = await remote.call("openPreview", r.dir, r.preview);
+    const { lens, ...facts } = await remote.call("openPreview", r.dir, r.preview);
     let auto = { ...AUTO, corners: lens && r.imported ? 1 : 0 };
     // A finished picture already has contrast and colour. The full strength would double them.
     if ((JSON.parse(r.master) as { finished?: boolean }).finished) auto = { ...auto, stretch: 0.4, colour: 0.4 };
     const before = await firstPicture(r);
+    // Another stack of the same photos keeps the edits.
+    for (const key of ["look", "snapshots"]) {
+      const old = r.from && localStorage.getItem(`${key} ${r.from}`);
+      if (old && !localStorage.getItem(`${key} ${r.dir}`)) localStorage.setItem(`${key} ${r.dir}`, old);
+    }
     // Settings of pictures that are gone.
     for (const key of Object.keys(localStorage)) {
       if (/^(look|snapshots) /.test(key) && !key.endsWith(` ${r.dir}`)) localStorage.removeItem(key);
     }
     show("result");
-    studio = new Studio(new Model(r.dir, auto), remote, r, { width, height, corners, before }, (open) => {
+    studio = new Studio(new Model(r.dir, auto), remote, r, { ...facts, before }, (open) => {
       goHome();
       if (open) picture.click();
-    });
+    }, stackAgain);
   } catch (e) {
     remote.close();
     return goHome(`The last picture could not be opened. ${e instanceof Error ? e.message : e}`);
@@ -236,7 +293,9 @@ async function firstPicture(r: Result): Promise<HTMLCanvasElement> {
 function describe(r: Result) {
   const s = r.summary;
   const exposure = s.exposure >= 60 ? `, ${plural(Math.round(s.exposure / 60), "minute")} of light` : "";
-  $("facts").textContent = `${r.imported ? `${r.imported}, ${r.width} x ${r.height} pixels.` : `Made from ${s.used} of ${plural(s.selected, "photo")}${exposure}.`} The editor shows a reduced copy. Saved files have the full size.`;
+  $("facts").textContent = `${r.imported ? `${r.imported}, ${r.width} x ${r.height} pixels.` : `${NAMES[s.mode ?? "sky"]}Made from ${s.used} of ${plural(s.selected, "photo")}${exposure}.`} The editor shows a reduced copy. Saved files have the full size.`;
+  $("note").hidden = !s.note;
+  $("note").textContent = s.note ?? "";
   listRejected("result-rejects", s.rejected);
   const facts = localStorage.getItem("report");
   $("tech").hidden = !facts || !!r.imported;
@@ -260,8 +319,23 @@ function describe(r: Result) {
 
 // ----------------------------------------------------------------------------------- start
 
+/** Waits until no other tab uses the saved pictures. Two tabs would delete the files of each other. */
+function alone(): Promise<void> {
+  return new Promise((ready) => {
+    const hold = () => (ready(), new Promise<never>(() => {}));
+    void navigator.locks.request("astro-pipe", { ifAvailable: true }, (free) => {
+      if (free) return hold();
+      goHome("This app is open in another tab. Close the other tab to continue here.");
+      setOpening(true);
+      void navigator.locks.request("astro-pipe", () => (setOpening(false), hold()));
+      return undefined;
+    });
+  });
+}
+
 tooltips();
 addEventListener("resize", () => $("home").hidden || drawTrails($<HTMLCanvasElement>("home-trails"), 0.05));
+await alone();
 try {
   state = await loadState();
   goHome();

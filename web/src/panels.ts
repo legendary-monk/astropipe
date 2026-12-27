@@ -1,4 +1,5 @@
 // The panels beside the picture: layers, actions, base settings, history and histogram.
+import { Options, PhotoList } from "./stacking";
 import { histogram, lost, quantile, surface } from "./charts";
 import { askName, button, choice, draggable, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import { icon } from "./icons";
@@ -243,7 +244,8 @@ export function basePanel(s: Studio): Panel {
   });
   const note = element("p", { className: "dim", textContent: "This picture is as recorded. The grey sliders need the automatic brightness." });
   const sync: (() => void)[] = [];
-  const groups = GROUPS.map(({ label, tools }) => element("div", { className: "group" }, element("h3", { textContent: label }), ...tools.map((t) => {
+  const fits = (key: string) => s.has[key as keyof typeof s.has] ?? true;
+  const groups = GROUPS.filter((g) => g.tools.some((t) => fits(t.key))).map(({ label, tools }) => element("div", { className: "group" }, element("h3", { textContent: label }), ...tools.map((t) => {
     const own = slider(t.key, { label: t.label, help: t.help, step: 0.02, ...(t.middle ? { from: -0.5, to: 0.5 } : {}) }, (v, done) => {
       model.try({ [t.key]: v + (t.middle ? 0.5 : 0) });
       if (done) model.commit(t.label);
@@ -252,7 +254,7 @@ export function basePanel(s: Studio): Panel {
     sync.push(() => {
       own.show(model.look[t.key] - (t.middle ? 0.5 : 0));
       own.input.disabled = model.look.linear && NEED_CURVE.includes(t.key);
-      own.box.hidden = t.key === "corners" && !s.corners;
+      own.box.hidden = !fits(t.key);
     });
     return own.box;
   })));
@@ -267,6 +269,49 @@ export function basePanel(s: Studio): Panel {
       note.hidden = !model.look.linear;
       sync.forEach((f) => f());
     },
+  };
+}
+
+// -------------------------------------------------------------------------------- stacking
+
+/** Everything to stack the same photos again in another way. */
+export function stackPanel(s: Studio): Panel {
+  const { settings, photos } = s.file;
+  const options = new Options(element("div"), "again", false);
+  if (settings) options.value = settings;
+  const list = new PhotoList(element("ul", { className: "files", id: "photos" }));
+  list.show(photos ?? []);
+  const lines = button({ icon: "undo", text: "Remove last line" }, () => {
+    s.border.strokes.pop();
+    s.update();
+  });
+  const start = (chosen?: File[]) => {
+    const now = { ...options.value, left_out: list.leftOut, strokes: s.border.strokes };
+    // Painted ground is a landscape, also when the app did not find one.
+    if (now.strokes.some((p) => !p.sky) && now.mode === "auto") now.mode = "landscape";
+    if (s.again(now, chosen)) return;
+    // The browser forgets the photos when the page closes.
+    if (chosen) say("Select the same photos as before");
+    else same.click();
+  };
+  const same = element("input", { type: "file", multiple: true, id: "same", ariaLabel: "Select the same photos" });
+  same.onchange = () => {
+    const chosen = [...(same.files ?? [])];
+    same.value = "";
+    if (chosen.length) start(chosen);
+  };
+  const go = button({ icon: "stack", text: "Stack again", className: "b go" }, () => start());
+  go.id = "restack";
+  return {
+    box: element("section", { className: "pn", ariaLabel: "Stacking" }, head(s, "Stack again"),
+      row("bd", options.box,
+        element("div", { className: "group" }, element("h3", { textContent: "Horizon" }),
+          element("p", { className: "dim", textContent: "Is a part of the landscape blurred or missing? Paint a line on it and stack again. One short line is often enough." }),
+          row("row", button({ icon: "paintIn", text: "Sky" , label: "Paint sky" }, () => s.use("sky")), button({ icon: "paintIn", text: "Landscape", label: "Paint landscape" }, () => s.use("land"))), lines),
+        element("details", {}, element("summary", { textContent: "Photos" }),
+          element("p", { className: "dim", textContent: "Width is the star width in pixels. Remove the check mark to leave a photo out." }), list.box)),
+      row("ft", same, go)),
+    draw: () => void (lines.disabled = !s.border.strokes.length),
   };
 }
 

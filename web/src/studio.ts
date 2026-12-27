@@ -6,31 +6,32 @@ import type { Icon } from "./icons";
 import { KINDS, isPass, layer } from "./layers";
 import type { Kind, Layer, Pass, Point, Stroke } from "./layers";
 import type { Model } from "./model";
-import { actionsPanel, basePanel, historyPanel, infoPanel, layersPanel, summary, thumb } from "./panels";
+import { Border } from "./border";
+import { actionsPanel, basePanel, historyPanel, infoPanel, layersPanel, stackPanel, summary, thumb } from "./panels";
 import type { Panel } from "./panels";
 import { PassPanel } from "./pass";
 import { Remote } from "./rpc";
-import type { Result } from "./store";
+import type { Result, Settings } from "./store";
 import { pick } from "./tone";
 import type { Tone } from "./tone";
 import type { Look } from "./tools";
 import { Viewer } from "./viewer";
 
-export type Tool = "hand" | "crop" | "pick" | "in" | "out" | "lasso";
-export type PanelName = Pass["kind"] | "layers" | "actions" | "base" | "history" | "info";
+export type Tool = "hand" | "crop" | "pick" | "in" | "out" | "lasso" | "sky" | "land";
+export type PanelName = Pass["kind"] | "layers" | "actions" | "base" | "stack" | "history" | "info";
 
 const PASSES = ["levels", "curves", "hyperbolic"] as const;
 const isPassPanel = (p: PanelName | undefined): p is Pass["kind"] => PASSES.includes(p as Pass["kind"]);
 const RAIL: [PanelName, string, string][] = [
   ["levels", "Levels", "L"], ["curves", "Curves", "M"], ["hyperbolic", "Hyperbolic", "N"], ["layers", "Layers", "Y"],
-  ["actions", "Actions", "A"], ["base", "Base", "S"], ["history", "History", "G"], ["info", "Histogram", "T"],
+  ["actions", "Actions", "A"], ["base", "Base", "S"], ["stack", "Stacking", "W"], ["history", "History", "G"], ["info", "Histogram", "T"],
 ];
 const TOOLS: [Tool, Icon, string, string][] = [
   ["hand", "hand", "Move and zoom", "H"], ["crop", "crop", "Crop and turn", "K"], ["pick", "pick", "Read colours", "I"],
   ["in", "paintIn", "Paint the layer in", "B"], ["out", "paintOut", "Paint the layer out", "E"], ["lasso", "lasso", "Lasso", "O"],
 ];
 const RATIOS: [string, string][] = [["free", "Free"], ["same", "Original"], ["1.5", "3:2"], ["1.7778", "16:9"], ["1", "1:1"]];
-const FILES = { jpeg: ["jpg", "image/jpeg"], tiff: ["tif", "image/tiff"], fits: ["fits", "application/fits"] } as const;
+const FILES = { jpeg: ["jpg", "image/jpeg"], tiff: ["tif", "image/tiff"], tiff32: ["tif", "image/tiff"], fits: ["fits", "application/fits"] } as const;
 type FileKind = keyof typeof FILES;
 
 /** Fixed places for the panels that are always open on a computer screen. */
@@ -38,7 +39,9 @@ const DESK = matchMedia("(min-width: 1360px) and (pointer: fine)");
 const WIDE = matchMedia("(min-width: 1720px) and (pointer: fine)");
 const PHONE = matchMedia("(max-width: 640px)");
 
-export type Opened = { width: number; height: number; corners: boolean; before: HTMLCanvasElement };
+export type Opened = { width: number; height: number; corners: boolean; land: boolean; trails: boolean; before: HTMLCanvasElement };
+/** Stacks the same photos again. False when the photos are needed first. */
+export type Again = (settings: Settings, photos?: File[]) => boolean;
 
 export class Studio {
   /** Pixels per brightness step in the picture, and in the input of the open pass. */
@@ -51,7 +54,10 @@ export class Studio {
   tone: Tone | undefined;
   /** Colour under the pointer, and its position in the file. */
   point: { x: number; y: number; colour: number[] } | undefined;
-  readonly corners: boolean;
+  /** Sliders that only some pictures have. */
+  readonly has: { corners: boolean; land: boolean; stars: boolean; starlight: boolean };
+  /** Lines that correct the border between sky and landscape. */
+  readonly border: Border;
 
   private open: PanelName | undefined;
   /** The panel that comes back after painting or cropping on a small screen. */
@@ -59,7 +65,7 @@ export class Studio {
   private brush = { size: 0.04, strength: 1, soft: 0.01, erase: false };
   private cropFrom: Look | undefined;
   private ratio = "free";
-  private border = 0;
+  private edge = 0;
   private pixels = new Uint8ClampedArray(4);
   private thumbs: ImageData[] = [];
   private viewer: Viewer;
@@ -71,10 +77,13 @@ export class Studio {
   private end = new AbortController();
   private brushBox = element("div", { id: "brush" });
 
-  constructor(readonly model: Model, private remote: Remote, private file: Result, private opened: Opened, private leave: (open: boolean) => void) {
-    this.corners = opened.corners;
+  constructor(readonly model: Model, private remote: Remote, readonly file: Result, private opened: Opened, private leave: (open: boolean) => void, readonly again: Again) {
+    const { corners, land, trails } = opened;
+    this.has = { corners, land, stars: !trails, starlight: !trails };
     const page = $<HTMLTemplateElement>("workspace").content.cloneNode(true);
     $("result").replaceChildren(page);
+    this.border = new Border($("border"), () => this.update());
+    this.border.strokes = structuredClone(file.settings?.strokes ?? []);
     this.viewer = new Viewer($("stage"), $("sheet"), $("crop"), {
       cropped: (crop) => this.model.try({ crop }),
       zoomed: (scale) => ($("zoom").firstElementChild!.textContent = `${scale < 0.1 ? (scale * 100).toFixed(1) : Math.round(scale * 100)} %`),
@@ -83,7 +92,7 @@ export class Studio {
     });
     this.panels = {
       pass: new PassPanel(this), layers: layersPanel(this), actions: actionsPanel(this),
-      base: basePanel(this), history: historyPanel(this), info: infoPanel(this),
+      base: basePanel(this), stack: stackPanel(this), history: historyPanel(this), info: infoPanel(this),
     };
     this.top();
     this.tools();
@@ -162,16 +171,24 @@ export class Studio {
     this.rail.forEach((b, name) => (b.ariaExpanded = String(name === open)));
     this.options();
     this.sync.forEach((f) => f());
+    const { file } = this, line = this.tool === "sky" || this.tool === "land" ? this.tool : undefined;
+    this.border.show(line && { ...file.area, width: file.width, height: file.height, turn: model.look.turn });
+    this.border.use(line);
     this.viewer.showCrop(this.tool === "crop" ? model.look.crop : undefined);
     this.connect();
     this.drawStrip();
   }
 
-  /** The look for the preview. The crop frame needs the complete picture under it. */
+  /** The tool needs the complete picture. */
+  private get uncut() {
+    return ["crop", "sky", "land"].includes(this.tool);
+  }
+
+  /** The look for the preview. */
   private shown(): Look {
     const { model } = this, d = model.draft, look = model.live();
     const layers = d ? look.layers.map((l, i) => (i === d.at ? { ...l, on: l.on && model.preview && (!d.fresh || model.touched) } : l)) : look.layers;
-    return { ...look, layers, ...(this.tool === "crop" ? { crop: [0, 0, 1, 1] as Look["crop"], frame: 0 } : {}) };
+    return { ...look, layers, ...(this.uncut ? { crop: [0, 0, 1, 1] as Look["crop"], frame: 0 } : {}) };
   }
 
   private running: Promise<void> | undefined;
@@ -212,7 +229,7 @@ export class Studio {
       // Before the first stroke nothing is painted, although the layer still acts everywhere.
       if (["in", "lasso"].includes(this.tool) && !this.model.live().layers[masked!]?.mask.strokes.length) share?.fill(0);
       const [width, height, border] = new Uint32Array(bytes, 0, 3) as unknown as [number, number, number];
-      this.border = border;
+      this.edge = border;
       this.result = new Uint32Array(bytes, 12, 3 * BINS);
       this.below = new Uint32Array(bytes, 12 + 12 * BINS, 3 * BINS);
       this.pixels = new Uint8ClampedArray(bytes, 12 + 24 * BINS);
@@ -230,7 +247,7 @@ export class Studio {
 
   /** Copies the pixels to the canvas, with marks for clipped areas and the mask. */
   private paint(width: number, height: number, share: Uint8Array | undefined) {
-    const view = $<HTMLCanvasElement>("view"), mask = $<HTMLCanvasElement>("mask"), { border } = this;
+    const view = $<HTMLCanvasElement>("view"), mask = $<HTMLCanvasElement>("mask"), { edge: border } = this;
     let shades = this.pixels;
     if (this.clipping) {
       shades = shades.slice();
@@ -435,7 +452,7 @@ export class Studio {
     this.tool = tool;
     this.tone = tone;
     if (tool === "crop") this.cropFrom = model.look;
-    if (large && tool !== "crop") this.maskShown = true;
+    if (["in", "out", "lasso"].includes(tool)) this.maskShown = true;
     // Small screens give the whole height to the picture while the user paints.
     if (!DESK.matches) [this.open, this.stash] = large ? [undefined, was] : [was, undefined];
     this.update();
@@ -486,6 +503,8 @@ export class Studio {
           this.turn([0, 0, 1, 1]);
         }),
         row("end", button({ text: "Cancel", key: "Esc" }, () => this.uncrop()), done));
+    } else if (tool === "sky" || tool === "land") {
+      box.replaceChildren(element("span", { textContent: tool === "sky" ? "Paint a line on the sky. Then stack again" : "Paint a line on the landscape. Then stack again" }), row("end", done));
     } else if (tool === "pick") {
       const text = this.tone ? { black: "Tap empty sky in the picture", grey: "Tap something that should be grey", white: "Tap something that should be white" }[this.tone] : "Point at the picture for its colour";
       const values = row("val");
@@ -553,7 +572,7 @@ export class Studio {
 
   /** Position in the picture before turn and crop, from a position in the shown picture. */
   private source(x: number, y: number): Point {
-    const { width, height } = $<HTMLCanvasElement>("view"), { border } = this, { turn, crop } = this.shown();
+    const { width, height } = $<HTMLCanvasElement>("view"), { edge: border } = this, { turn, crop } = this.shown();
     const along = (v: number, size: number, from: number, to: number) => from + clamp((v * size - border) / (size - 2 * border)) * (to - from);
     const u = along(x, width, crop[0], crop[2]), v = along(y, height, crop[1], crop[3]);
     return ([[u, v], [v, 1 - u], [1 - u, 1 - v], [1 - v, u]] as Point[])[turn % 4]!;
@@ -561,7 +580,7 @@ export class Studio {
 
   /** Average colour around a position. */
   private hover(x?: number, y?: number) {
-    const { width, height } = $<HTMLCanvasElement>("view"), { border: b, pixels } = this;
+    const { width, height } = $<HTMLCanvasElement>("view"), { edge: b, pixels } = this;
     const [px, py] = [Math.floor(x! * width), Math.floor(y! * height)];
     const inside = px >= b && py >= b && px < width - b && py < height - b;
     if (!inside) this.point = undefined;
@@ -592,7 +611,7 @@ export class Studio {
   /** Connects touches on the picture with the tool. */
   private connect() {
     const { viewer, model, tool } = this;
-    if (tool === "hand" || tool === "crop") return void (viewer.touch = undefined);
+    if (tool === "hand" || this.uncut) return void (viewer.touch = undefined);
     if (tool === "pick") {
       viewer.touch = (phase, x, y) => {
         if (phase !== "cancel") this.hover(x, y);
@@ -649,7 +668,7 @@ export class Studio {
     const [tw, th] = turn % 2 ? [h, w] : [w, h];
     const [cw, ch] = [Math.round((crop[2] - crop[0]) * tw), Math.round((crop[3] - crop[1]) * th)];
     // As much room at the edges as the border of the edited picture.
-    const edge = Math.round((cw * this.border) / Math.max(1, view.width - 2 * this.border));
+    const edge = Math.round((cw * this.edge) / Math.max(1, view.width - 2 * this.edge));
     [canvas.width, canvas.height] = [cw + 2 * edge, ch + 2 * edge];
     const c = canvas.getContext("2d")!;
     c.fillRect(0, 0, canvas.width, canvas.height);
@@ -726,6 +745,7 @@ export class Studio {
     });
     $("tools").append(row("grp", ...tools), row("grp", hold, undo, redo));
     for (const [name, text, key] of RAIL) {
+      if (name === "stack" && !this.file.measured) continue;
       const b = button({ icon: name as Icon, text, key, className: "st" }, () => this.show(name));
       b.dataset.panel = name;
       this.rail.set(name, b);
@@ -748,7 +768,8 @@ export class Studio {
     };
     const share = navigator.canShare?.({ files: [new File(["x"], "x.jpg", { type: "image/jpeg" })] });
     return [
-      item("jpeg", "Save JPEG", "Ctrl S"), item("tiff", "Save 16-bit TIFF"), item("fits", "Save FITS, without edits"),
+      item("jpeg", "Save JPEG", "Ctrl S"), item("tiff", "Save 16-bit TIFF"),
+      item("tiff32", "Save 32-bit TIFF, without edits"), item("fits", "Save FITS, without edits"),
       ...(share ? [menuItem({ icon: "share", text: "Share" }, () => void this.share())] : []),
     ];
   }
@@ -762,7 +783,7 @@ export class Studio {
     try {
       const bytes = await worker.call("develop", r.dir, r.master, kind, JSON.stringify(model.touched ? model.live() : model.look));
       const [extension, type] = FILES[kind];
-      return new File([bytes], `astro-pipe-${new Date().toISOString().slice(0, 10)}.${extension}`, { type });
+      return new File([bytes], `astro-pipe-${kind === "tiff32" ? "linear-" : ""}${new Date().toISOString().slice(0, 10)}.${extension}`, { type });
     } catch (e) {
       say(`Not saved: ${e instanceof Error ? e.message : e}`);
     } finally {
@@ -811,8 +832,8 @@ export class Studio {
       return;
     }
     if (typing || e.altKey) return;
-    // A focused button keeps its own Enter.
-    const free = !(e.target as HTMLElement).closest("button");
+    // A focused button or list keeps its own Enter.
+    const free = !(e.target as HTMLElement).closest("button, summary, a");
     const { model } = this;
     if (key === "enter" && free) {
       if (this.tool !== "hand") return run(() => this.use("hand"));
@@ -825,7 +846,7 @@ export class Studio {
     }
     const tool = TOOLS.find((t) => t[3].toLowerCase() === key), panel = RAIL.find((p) => p[2].toLowerCase() === key);
     if (tool) this.use(tool[0]);
-    else if (panel) this.show(panel[0]);
+    else if (panel && this.rail.has(panel[0])) this.show(panel[0]);
     else if (key === "\\" && !e.repeat) this.compare(true);
     else if (key === "p" && model.draft) {
       model.preview = !model.preview;

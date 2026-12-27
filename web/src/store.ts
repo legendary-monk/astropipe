@@ -4,7 +4,29 @@ import type { Finished } from "./worker";
 export type FileId = { name: string; size: number };
 export type Rejected = { name: string; reason: string };
 
+export type Mode = "auto" | "sky" | "landscape" | "trails";
+export type Stroke = { points: [number, number][]; radius: number; sky: boolean };
+/** The choices of the user. Names and values as in the core. */
+export type Settings = {
+  mode: Mode;
+  rejection: "off" | "standard" | "strong";
+  soft: boolean;
+  equal: boolean;
+  comet: boolean;
+  left_out: number[];
+  strokes: Stroke[];
+};
+export const DEFAULTS: Settings = { mode: "auto", rejection: "standard", soft: false, equal: false, comet: false, left_out: [], strokes: [] };
+
+/** The first step of a session. It stays valid when only the settings change. */
+export type Measured = { dir: string; files: FileId[]; rejected: Rejected[]; calibrated: boolean; /** Why the calibration photos were not used. */ mismatch?: string };
+/** Values for the list of photos. */
+export type Photo = { name: string; /** Reason for a photo that is not in the stack. */ out?: string; stars: number; width: number; sky: number; weight: number };
+
 export type Summary = {
+  mode?: Mode;
+  /** Why something was not used. */
+  note?: string;
   selected: number;
   used: number;
   /** Total exposure time of the used photos in seconds. */
@@ -15,7 +37,7 @@ export type Summary = {
 };
 
 /** Changes when the saved work of an older version cannot continue. */
-export const VERSION = 2;
+export const VERSION = 3;
 
 export type Session = {
   version: number;
@@ -30,10 +52,15 @@ export type Session = {
   /** Still true at the next start when the browser stopped the page. */
   running: boolean;
   summary: Summary;
+  settings: Settings;
+  measured: Measured;
+  photos: Photo[];
+  /** The picture that this stack replaces. Its edits stay. */
+  from?: string;
 };
 
-export type Result = Finished & { dir: string; area: { x: number; y: number }; summary: Summary; /** Name of the opened file. Absent for a stack made here. */ imported?: string };
-export type State = { session?: Session; result?: Result };
+export type Result = Finished & { dir: string; area: { x: number; y: number }; summary: Summary; /** Name of the opened file. Absent for a stack made here. */ imported?: string; settings?: Settings; measured?: Measured; photos?: Photo[]; from?: string };
+export type State = { session?: Session; result?: Result; /** Folder of a measurement that is not complete. */ measuring?: string };
 
 const root = () => navigator.storage.getDirectory();
 
@@ -65,6 +92,7 @@ export async function loadState(): Promise<State> {
   }
   const state = JSON.parse(await file.text()) as State;
   if (state.session?.version !== VERSION) delete state.session;
+  delete state.measuring;
   return state;
 }
 
@@ -75,7 +103,7 @@ export async function saveState(state: State) {
 
 /** Deletes everything that the state does not mention. */
 export async function tidy(state: State) {
-  const keep = new Set(["state", state.session?.dir, state.result?.dir]);
+  const keep = new Set(["state", state.measuring, state.session?.dir, state.result?.dir, state.session?.measured.dir, state.result?.measured?.dir]);
   const folder = await root();
   const names: string[] = [];
   for await (const name of folder.keys()) if (!keep.has(name)) names.push(name);

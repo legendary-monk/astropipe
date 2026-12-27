@@ -1,0 +1,167 @@
+//! Full colour from one value per pixel. Runs once, on a finished stack with little noise.
+
+/// Directional interpolation with Laplacian correction (Hamilton and Adams 1997). `balance` makes
+/// grey equal in all channels. `data` must have no gaps.
+pub fn directional(data: &[f32], w: usize, h: usize, pattern: [u8; 4], balance: [f32; 3]) -> [Vec<f32>; 3] {
+    let colour = |x: usize, y: usize| pattern[(y & 1) * 2 + (x & 1)] as usize;
+    let mirror = |p: i64, n: usize| {
+        let p = if p < 0 { -p } else { p };
+        (if p >= n as i64 { 2 * (n as i64 - 1) - p } else { p }) as usize
+    };
+    let at = |x: i64, y: i64| {
+        let (x, y) = (mirror(x, w), mirror(y, h));
+        data[y * w + x] * balance[colour(x, y)]
+    };
+    let mut green = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (i, j) = (x as i64, y as i64);
+            let v = at(i, j);
+            green[y * w + x] = if colour(x, y) == 1 {
+                v
+            } else {
+                let guess = |dx: i64, dy: i64| {
+                    let (a, b) = (at(i - dx, j - dy), at(i + dx, j + dy));
+                    let bend = 2.0 * v - at(i - 2 * dx, j - 2 * dy) - at(i + 2 * dx, j + 2 * dy);
+                    ((a + b) / 2.0 + bend / 4.0, (a - b).abs() + bend.abs())
+                };
+                let ((gh, dh), (gv, dv)) = (guess(1, 0), guess(0, 1));
+                // A soft choice keeps noise from switching the direction.
+                let (a, b) = (dv * dv + 1e-12, dh * dh + 1e-12);
+                (gh * a + gv * b) / (a + b)
+            };
+        }
+    }
+    // Colour differences are smooth, so plain interpolation is enough for them.
+    let mut out = [vec![0f32; w * h], green.clone(), vec![0f32; w * h]];
+    for c in [0usize, 2] {
+        let difference = |x: i64, y: i64| {
+            let (x, y) = (mirror(x, w), mirror(y, h));
+            data[y * w + x] * balance[c] - green[y * w + x]
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let (i, j) = (x as i64, y as i64);
+                let d = if colour(x, y) == c {
+                    difference(i, j)
+                } else if colour(x, y) != 1 {
+                    (difference(i - 1, j - 1)
+                        + difference(i + 1, j - 1)
+                        + difference(i - 1, j + 1)
+                        + difference(i + 1, j + 1))
+                        / 4.0
+                } else if colour(x ^ 1, y) == c {
+                    (difference(i - 1, j) + difference(i + 1, j)) / 2.0
+                } else {
+                    (difference(i, j - 1) + difference(i, j + 1)) / 2.0
+                };
+                out[c][y * w + x] = (green[y * w + x] + d) / balance[c];
+            }
+        }
+    }
+    out[1].iter_mut().for_each(|v| *v /= balance[1]);
+    out
+}
+
+/// Directional colours where the picture has clear detail, bilinear colours where the difference
+/// between both is only noise. `noise` gives the noise of the mosaic for a channel and brightness.
+pub fn careful(
+    data: &[f32],
+    w: usize,
+    h: usize,
+    pattern: [u8; 4],
+    balance: [f32; 3],
+    noise: impl Fn(usize, f32) -> f32,
+) -> [Vec<f32>; 3] {
+    // Difference of both methods for noise of one, measured with an empty picture.
+    const SPREAD: [f32; 3] = [0.71, 0.565, 0.71];
+    let detail = directional(data, w, h, pattern, balance);
+    let mut out = bilinear(data, w, h, pattern);
+    // The directional method mixes the channels, so the noisiest one after balancing counts.
+    let worst: Vec<f32> =
+        (0..w * h).map(|i| (0..3).map(|c| balance[c] * noise(c, out[c][i])).fold(0.0, f32::max)).collect();
+    for c in 0..3 {
+        let square: Vec<f32> = out[c].iter().zip(&detail[c]).map(|(a, b)| (a - b).powi(2)).collect();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (mut sum, mut n) = (0f32, 0f32);
+                for j in y.saturating_sub(1)..(y + 2).min(h) {
+                    for v in &square[j * w + x.saturating_sub(1)..j * w + (x + 2).min(w)] {
+                        sum += v;
+                        n += 1.0;
+                    }
+                }
+                let own = worst[i] / balance[c] * SPREAD[c];
+                let keep = (1.0 - 2.5 * own * own * n / sum.max(1e-20)).max(0.0);
+                out[c][i] += keep * (detail[c][i] - out[c][i]);
+            }
+        }
+    }
+    out
+}
+
+/// Plain bilinear interpolation, as simple programs do.
+pub fn bilinear(data: &[f32], w: usize, h: usize, pattern: [u8; 4]) -> [Vec<f32>; 3] {
+    let mut out = [0; 3].map(|_| vec![0f32; w * h]);
+    for (c, plane) in out.iter_mut().enumerate() {
+        for (i, o) in plane.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let (mut sum, mut n) = (0f32, 0f32);
+            for j in y.saturating_sub(1)..(y + 2).min(h) {
+                for k in x.saturating_sub(1)..(x + 2).min(w) {
+                    if pattern[(j & 1) * 2 + (k & 1)] as usize == c {
+                        let g = [2.0, 1.0][k.abs_diff(x)] * [2.0, 1.0][j.abs_diff(y)];
+                        sum += g * data[j * w + k];
+                        n += g;
+                    }
+                }
+            }
+            *o = if n == 0.0 { 0.0 } else { sum / n };
+        }
+    }
+    out
+}
+
+/// Moves a picture by a part of a pixel: `out(p) = plane(p - by)`, with cubic interpolation.
+pub fn moved(plane: &[f32], w: usize, h: usize, by: [f64; 2]) -> Vec<f32> {
+    let kernel = |t: f32| {
+        // Catmull-Rom.
+        [
+            0.5 * t * ((2.0 - t) * t - 1.0),
+            0.5 * (t * t * (3.0 * t - 5.0) + 2.0),
+            0.5 * t * ((4.0 - 3.0 * t) * t + 1.0),
+            0.5 * t * t * (t - 1.0),
+        ]
+    };
+    let split = |b: f64| ((-b).floor() as i64, (-b - (-b).floor()) as f32);
+    let ((ix, fx), (iy, fy)) = (split(by[0]), split(by[1]));
+    let (kx, ky) = (kernel(fx), kernel(fy));
+    let hold = |p: i64, n: usize| p.clamp(0, n as i64 - 1) as usize;
+    let mut rows = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            rows[y * w + x] = (0..4).map(|k| kx[k] * plane[y * w + hold(x as i64 + ix + k as i64 - 1, w)]).sum();
+        }
+    }
+    (0..w * h)
+        .map(|i| (0..4).map(|k| ky[k] * rows[hold((i / w) as i64 + iy + k as i64 - 1, h) * w + i % w]).sum())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spread_of_an_empty_picture() {
+        let mut rng = astro_synth::rng::Rng::new(1);
+        let v: Vec<f32> = (0..256 * 256).map(|_| 100.0 + rng.normal() as f32).collect();
+        let a = super::directional(&v, 256, 256, [2, 1, 1, 0], [1.0; 3]);
+        let b = super::bilinear(&v, 256, 256, [2, 1, 1, 0]);
+        for c in 0..3 {
+            let s = (a[c].iter().zip(&b[c]).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / a[c].len() as f32).sqrt();
+            let q = super::careful(&v, 256, 256, [2, 1, 1, 0], [1.0; 3], |_, _| 1.0);
+            let rms = |p: &[f32]| (p.iter().map(|v| (v - 100.0).powi(2)).sum::<f32>() / p.len() as f32).sqrt();
+            println!("{c}: difference {s}, noise {} {} {}", rms(&a[c]), rms(&b[c]), rms(&q[c]));
+        }
+    }
+}

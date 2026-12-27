@@ -1,0 +1,501 @@
+//! The steps of a stacking session. Programs load the files and share the work, for example between
+//! browser workers. The decisions are here, so all programs give the same result.
+//!
+//! 1. [`Survey::add`] for every photo.
+//! 2. [`Job::new`] plans the stack.
+//! 3. [`Piece::visit`] for every photo, two passes. A piece is a horizontal part of the picture.
+//! 4. [`Job::finish`] joins the planes of all pieces.
+
+use serde::{Deserialize, Serialize};
+
+use crate::analyse::{Analysis, Residual, analyse};
+use crate::defects::{Defects, SensorStats};
+use crate::frame::Frame;
+use crate::landscape::compose::{self, Field, Rgb};
+use crate::landscape::ground::{Ground, View};
+use crate::landscape::trails::{Finish, Light};
+use crate::landscape::{Cues, Problem, SkyMask, Stroke, Tripod, demosaic, mask, relevel};
+use crate::linear::{Linear, Rect, covered_area};
+use crate::register::{Kind, Plan, Reject, plan};
+use crate::skymap::cell_size;
+use crate::stack::{CLIP, FEW, Pass, Strip};
+use crate::streaks::{self, Streak};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Looks for a landscape and selects one of the next two.
+    #[default]
+    Auto,
+    Sky,
+    /// Sharp sky and sharp landscape.
+    Landscape,
+    /// The stars draw lines above a sharp landscape.
+    Trails,
+}
+
+/// Which samples do not enter the mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rejection {
+    /// All samples count. The noise is lowest, and satellites stay.
+    Off,
+    #[default]
+    Standard,
+    /// Also removes weak outliers, and a few good samples.
+    Strong,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub mode: Mode,
+    pub rejection: Rejection,
+    /// Keeps the soft sampling. The noise is lower, and the stars are a little wider.
+    pub soft: bool,
+    /// All frames get the same weight.
+    pub equal: bool,
+    /// Star trails become brighter from their start to their end.
+    pub comet: bool,
+    /// Frames that the user does not want.
+    pub left_out: Vec<usize>,
+    /// Corrections of the border between sky and ground.
+    pub strokes: Vec<Stroke>,
+}
+
+/// Sums over all measured photos of one size and colour layout.
+#[derive(Clone, Default)]
+pub struct Sums {
+    pub kind: Kind,
+    pub sensor: SensorStats,
+    pub cues: Cues,
+}
+
+/// Sums over all measured photos. A photo of another size has its own sums, because only the sums of
+/// the photos in the stack must count.
+#[derive(Default)]
+pub struct Survey {
+    pub parts: Vec<Sums>,
+}
+
+impl Survey {
+    /// Measures photo `i` of `count`.
+    pub fn add(&mut self, frame: &Frame, i: usize, count: usize) -> Analysis {
+        let (analysis, residual) = analyse(frame);
+        self.join(frame, &residual, i, count);
+        analysis
+    }
+
+    /// The part of [`Survey::add`] that needs the sums.
+    pub fn join(&mut self, frame: &Frame, residual: &Residual, i: usize, count: usize) {
+        let kind = (frame.width, frame.height, frame.source.pattern);
+        let k = self.parts.iter().position(|p| p.kind == kind).unwrap_or_else(|| {
+            let cues = Cues::new(frame.width, frame.height);
+            self.parts.push(Sums { kind, sensor: SensorStats::default(), cues });
+            self.parts.len() - 1
+        });
+        self.parts[k].sensor.add(residual);
+        self.parts[k].cues.add(frame, i, count);
+    }
+
+    pub fn merge(&mut self, other: Survey) {
+        for part in other.parts {
+            if let Some(own) = self.parts.iter_mut().find(|p| p.kind == part.kind) {
+                own.sensor.merge(&part.sensor);
+                own.cues.merge(&part.cues);
+            } else {
+                self.parts.push(part);
+            }
+        }
+    }
+
+    /// The sums of the most common kind, by the same rule as [`crate::register::plan`].
+    pub fn common(self) -> Sums {
+        self.parts.into_iter().max_by_key(|p| (p.sensor.frames, p.kind)).unwrap_or_default()
+    }
+}
+
+/// The ground of a session on a tripod.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Land {
+    pub mask: SkyMask,
+    pub tripod: Tripod,
+    /// Pixels next to the border that the sky stack does not get. A larger value would lose stars that
+    /// stay close to the horizon in all photos.
+    pub margin: f32,
+    /// Width in pixels of the change from the ground stack to the sky stack.
+    pub blend: f32,
+}
+
+/// Everything that the workers need to stack.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub plan: Plan,
+    /// Never [`Mode::Auto`].
+    pub mode: Mode,
+    pub settings: Settings,
+    /// Missing in [`Mode::Sky`].
+    pub land: Option<Land>,
+    pub streaks: Vec<Vec<Streak>>,
+    /// Mean sky brightness of the session in camera coordinates. Missing in [`Mode::Sky`].
+    pub level: Option<[Field; 3]>,
+}
+
+/// Rounds to whole pieces of the coverage map and of the sky model.
+const ALIGN: usize = 16;
+
+/// Distance from a hot pixel to pixels without its light, after a camera has developed the photo.
+const BLOB: usize = 6;
+
+impl Job {
+    pub fn new(analyses: &[Analysis], cues: &Cues, settings: &Settings) -> Result<Job, String> {
+        let mut chosen = analyses.to_vec();
+        for &i in &settings.left_out {
+            if let Some(a) = chosen.get_mut(i) {
+                *a = Analysis::default();
+            }
+        }
+        let mut plan = plan(&chosen)?;
+        for &i in &settings.left_out {
+            if let Some(f) = plan.frames.get_mut(i) {
+                *f = Err(Reject::LeftOut);
+            }
+        }
+        plan.clip = match settings.rejection {
+            Rejection::Off => 1e9,
+            Rejection::Standard => CLIP,
+            Rejection::Strong => 0.6 * CLIP,
+        };
+        if settings.equal {
+            plan.frames.iter_mut().flatten().for_each(|p| p.weight = 1.0);
+        }
+        let mut job =
+            Job { plan, mode: Mode::Sky, settings: settings.clone(), land: None, streaks: Vec::new(), level: None };
+        let fits = cues.cols > 0 && Cues::new(job.plan.width, job.plan.height).same_grid(cues);
+        if settings.mode != Mode::Sky && fits {
+            let tripod = Tripod::new(&job.plan);
+            let mask = Problem::new(cues, &chosen, &job.plan, &tripod).solve(&settings.strokes);
+            let sure = mask.has_ground() && (mask.confidence >= mask::TRUST || settings.mode != Mode::Auto);
+            if sure || settings.mode == Mode::Trails {
+                job.mode = if settings.mode == Mode::Trails { Mode::Trails } else { Mode::Landscape };
+                if mask.has_ground() {
+                    relevel(&mut job.plan, &chosen, &mask);
+                }
+                let fwhm = chosen[job.plan.reference].fwhm;
+                let [margin, blend] = [0.3, 1.9].map(|k| k * fwhm + 0.5 * mask.cell as f32);
+                job.land = Some(Land { mask, tripod, margin, blend });
+            }
+        }
+        job.streaks = if settings.rejection == Rejection::Off || job.mode == Mode::Trails {
+            vec![Vec::new(); analyses.len()]
+        } else {
+            let found: Vec<Vec<Streak>> = chosen.iter().map(|a| a.streaks.clone()).collect();
+            streaks::vet(&found, &job.plan)
+        };
+        job.level = job.land.as_ref().map(|_| compose::mean_level(&job.plan));
+        Ok(job)
+    }
+
+    fn is_ground(&self, x: f32, y: f32) -> bool {
+        self.land.as_ref().is_some_and(|l| l.mask.has_ground() && l.mask.distance(x as f64, y as f64) < l.blend)
+    }
+
+    /// Errors of the sensor. The offsets below a landscape would hold its texture.
+    pub fn defects(&self, sensor: SensorStats) -> Defects {
+        let (plan, developed) = (&self.plan, self.plan.source.meta.developed);
+        let reach = if developed { BLOB } else { 2 };
+        if sensor.width != plan.width || sensor.sum.len() != plan.width * plan.height {
+            return Defects::default();
+        }
+        let mut defects = sensor.finish(plan.moving(), plan.certainty(), plan.rounded(), reach);
+        if developed {
+            // Lamps and still stars look the same as these spots.
+            let sky = |i: &u32| !self.is_ground((*i as usize % plan.width) as f32, (*i as usize / plan.width) as f32);
+            defects.hot.retain(|i| plan.drift > BLOB as f32 && sky(i));
+            let near = |i: u32| {
+                let (x, y) = (i as usize % plan.width, i as usize / plan.width);
+                let row =
+                    move |y| (x.saturating_sub(2)..(x + 3).min(plan.width)).map(move |x| (y * plan.width + x) as u32);
+                (y.saturating_sub(2)..(y + 3).min(plan.height)).flat_map(row)
+            };
+            defects.hot = defects.hot.iter().flat_map(|&i| near(i)).collect();
+            defects.hot.sort_unstable();
+            defects.hot.dedup();
+        }
+        if let Some(land) = &self.land {
+            land.mask.free_offsets(&mut defects.offset, self.plan.width, cell_size(self.plan.width));
+        }
+        defects
+    }
+
+    /// Corrects photo `i` before [`Piece::visit`].
+    pub fn prepare(&self, frame: &mut Frame, i: usize, defects: &Defects) {
+        if let Ok(place) = &self.plan.frames[i] {
+            defects.correct(frame, place.noise);
+            streaks::mask(frame, &self.streaks[i]);
+        }
+    }
+
+    /// Height of the pieces for this number of them.
+    pub fn piece_height(&self, pieces: usize) -> usize {
+        self.plan.height.div_ceil(pieces.max(1)).next_multiple_of(ALIGN)
+    }
+
+    /// Number of planes that [`Piece::planes`] returns.
+    pub fn planes(&self) -> usize {
+        match self.mode {
+            Mode::Landscape => 8,
+            Mode::Trails => 4,
+            _ => 6,
+        }
+    }
+
+    /// Part of the picture that the result shows. `cover` joins [`Piece::cover`] of all pieces.
+    pub fn area(&self, cover: &[f32]) -> Rect {
+        match self.mode {
+            // The ground covers what the sky leaves empty.
+            Mode::Landscape | Mode::Trails => Rect { x: 0, y: 0, width: self.plan.width, height: self.plan.height },
+            _ => covered_area(cover, self.plan.width),
+        }
+    }
+
+    /// Makes the result from the planes of all pieces.
+    pub fn finish(&self, area: &Rect, planes: Vec<Vec<f32>>) -> Linear {
+        let mut out = Linear::new(area, self.plan.accepted(), self.plan.source.clone());
+        let mut planes = planes.into_iter();
+        let mut next = || planes.next().unwrap_or_default();
+        if self.mode != Mode::Trails {
+            out.rgb = [next(), next(), next()];
+            out.variance = [next(), next(), next()];
+            if !self.settings.soft && self.plan.accepted() >= FEW {
+                sharpen(&mut out);
+            }
+        }
+        if let Some(land) = &self.land {
+            let ground = [next(), next()];
+            if self.mode == Mode::Trails {
+                self.finish_trails(&mut out, land, ground, [next(), next()]);
+            } else {
+                self.finish_landscape(&mut out, land, ground);
+            }
+        }
+        out.complete();
+        out
+    }
+
+    /// The ground in full colour, the part of the sky in each pixel, and the mean sky brightness, all
+    /// in camera coordinates. Also the variance of the ground.
+    fn develop_ground(&self, land: &Land, [mosaic, weight]: [Vec<f32>; 2]) -> (Rgb, Vec<f32>, [Field; 3], Rgb) {
+        let plan = &self.plan;
+        let (w, h) = (plan.width, plan.height);
+        let grain = plan.frames[plan.reference].as_ref().map(|p| p.grain).unwrap_or_default();
+        let frames = plan.accepted().max(1) as f32;
+        let noise = |c: usize, v: f32| (grain[c].variance(v, 0.9) / frames).sqrt();
+        let rgb = demosaic::careful(&mosaic, w, h, plan.source.pattern, plan.source.wb, noise);
+        drop(mosaic);
+        let variance =
+            [0, 1, 2].map(|c| rgb[c].iter().zip(&weight).map(|(v, n)| grain[c].variance(*v, 0.9) / n).collect());
+        let alpha = compose::matte(&land.mask, &rgb, w, h);
+        let level = self.level.clone().unwrap_or_else(|| compose::mean_level(plan));
+        (rgb, alpha, level, variance)
+    }
+
+    fn finish_landscape(&self, out: &mut Linear, land: &Land, ground: [Vec<f32>; 2]) {
+        let plan = &self.plan;
+        let (w, h) = (plan.width, plan.height);
+        let offset = land.tripod.shift[plan.reference];
+        let (mut rgb, alpha, mean, variance) = self.develop_ground(land, ground);
+        compose::to_sky_zero(&mut rgb, plan, &mean, offset);
+        let rgb = rgb.map(|p| demosaic::moved(&p, w, h, offset));
+        let alpha: Vec<f32> = demosaic::moved(&alpha, w, h, offset).into_iter().map(|a| a.clamp(0.0, 1.0)).collect();
+        let cover = compose::coverage(plan, &land.mask, &land.tripod, land.margin);
+        let settings = compose::Settings {
+            frames: plan.accepted() as f32,
+            noise: plan.frames[plan.reference].as_ref().map_or([1e-3; 3], |p| p.noise),
+            blend: land.blend,
+            match_level: true,
+        };
+        let (joined, weight) = compose::compose(&out.rgb, &rgb, &alpha, &land.mask, &cover, offset, w, &settings);
+        for c in 0..3 {
+            for (i, v) in out.variance[c].iter_mut().enumerate() {
+                let (k, sky) = (weight[i], if v.is_finite() { *v } else { 0.0 });
+                *v = k * k * sky + (1.0 - k).powi(2) * variance[c][i];
+            }
+        }
+        out.rgb = joined;
+        out.level = mean.map(|m| m.mean());
+        out.land = alpha.into_iter().map(|a| 1.0 - a).collect();
+    }
+
+    fn finish_trails(&self, out: &mut Linear, land: &Land, ground: [Vec<f32>; 2], [peak, from]: [Vec<f32>; 2]) {
+        let plan = &self.plan;
+        let (rgb, alpha, mean, variance) = self.develop_ground(land, ground);
+        let from = from.into_iter().map(|v| v as u16).collect();
+        let light = Light { width: plan.width, height: plan.height, peak, from };
+        let how = Finish { fill: true, clean: self.settings.rejection != Rejection::Off };
+        let stars = light.finish(plan.source.pattern, &plan.camera, &land.tripod, plan.source.wb, how);
+        out.rgb = rgb;
+        for (plane, stars) in out.rgb.iter_mut().zip(stars) {
+            plane.iter_mut().zip(stars).zip(&alpha).for_each(|((v, s), a)| *v += a * s);
+        }
+        compose::to_sky_zero(&mut out.rgb, plan, &mean, [0.0; 2]);
+        out.variance = variance;
+        out.level = mean.map(|m| m.mean());
+        out.trails = true;
+        if land.mask.has_ground() {
+            out.land = alpha.into_iter().map(|a| 1.0 - a).collect();
+        }
+    }
+}
+
+/// Removes a part of the known blur of the sampling kernel: `out = v + (v - k * v) / 2`. The kernel is the
+/// quadratic B-spline of [`crate::stack`], so this step adds no detail that the frames do not have.
+/// Next to a bright star the result stays at the level of the pixels around it. Otherwise the star
+/// would get a dark ring, which shows after a strong stretch.
+fn sharpen(out: &mut Linear) {
+    /// Value of the kernel one pixel away from its middle.
+    const SIDE: f32 = 0.125;
+    /// The full correction gives narrower stars with the same depth, but 24 % more grain. Half of it
+    /// has 12 % more grain, and the stars are only 6 % wider.
+    const STRENGTH: f32 = 0.5;
+    /// Growth of the variance of a single pixel.
+    const NOISE: f32 = 1.25;
+    /// A darker correction than this, in noise units, comes from a star.
+    const STAR: f32 = 3.0;
+    let (w, h) = (out.width, out.height);
+    let k = [SIDE, 1.0 - 2.0 * SIDE, SIDE];
+    let near = |i: usize| [i - w - 1, i - w, i - w + 1, i - 1, i, i + 1, i + w - 1, i + w, i + w + 1];
+    let inner = || (1..h.saturating_sub(1)).flat_map(|y| (1..w.saturating_sub(1)).map(move |x| y * w + x));
+    for c in 0..3 {
+        let v = &out.rgb[c];
+        let mut change = vec![0f32; v.len()];
+        for i in inner() {
+            let row = |r: &[f32]| k[0] * r[0] + k[1] * r[1] + k[2] * r[2];
+            let soft = k[0] * row(&v[i - w - 1..]) + k[1] * row(&v[i - 1..]) + k[2] * row(&v[i + w - 1..]);
+            if soft.is_finite() {
+                change[i] = STRENGTH * (v[i] - soft);
+            }
+        }
+        let star = |i: usize| change[i] < -STAR * out.variance[c][i].sqrt();
+        let mut sharp = v.clone();
+        for i in inner() {
+            sharp[i] += change[i];
+            if change[i] < 0.0 && near(i).into_iter().any(star) {
+                sharp[i] = sharp[i].max(near(i).into_iter().map(|j| v[j]).fold(f32::INFINITY, f32::min));
+            }
+        }
+        out.rgb[c] = sharp;
+        out.variance[c].iter_mut().for_each(|v| *v *= NOISE);
+    }
+}
+
+/// Horizontal part of the picture. Several pieces can run in parallel.
+pub struct Piece {
+    pub y0: usize,
+    pub y1: usize,
+    sky: Option<Strip>,
+    ground: Option<Ground>,
+}
+
+impl Piece {
+    pub fn new(job: &Job, y0: usize, y1: usize) -> Piece {
+        let trails = job.mode == Mode::Trails;
+        Piece {
+            y0,
+            y1,
+            sky: (!trails).then(|| Strip::new(&job.plan, y0, y1)),
+            ground: job.land.as_ref().map(|_| Ground::new(&job.plan, y0, y1, trails)),
+        }
+    }
+
+    /// All pieces of a job.
+    pub fn split(job: &Job, pieces: usize) -> Vec<Piece> {
+        let (h, step) = (job.plan.height, job.piece_height(pieces));
+        (0..h).step_by(step).map(|y| Piece::new(job, y, (y + step).min(h))).collect()
+    }
+
+    /// Adds photo `i` after [`Job::prepare`]. `sky` is the same photo after [`Job::hide_ground`].
+    pub fn visit(&mut self, job: &Job, frame: &Frame, sky: &Frame, i: usize, pass: Pass) {
+        self.visit_ground(job, frame, i, pass);
+        self.visit_sky(job, sky, i, pass);
+    }
+
+    pub fn visit_sky(&mut self, job: &Job, sky: &Frame, i: usize, pass: Pass) {
+        if let (Some(strip), Ok(place)) = (&mut self.sky, &job.plan.frames[i]) {
+            strip.visit(sky, &job.plan, place, pass);
+        }
+    }
+
+    pub fn visit_ground(&mut self, job: &Job, frame: &Frame, i: usize, pass: Pass) {
+        let plan = &job.plan;
+        let Ok(place) = &plan.frames[i] else { return };
+        if let (Some(ground), Some(land), Some(mean)) = (&mut self.ground, &job.land, &job.level)
+            && let Some(extra) = compose::excess(plan, i, mean)
+        {
+            let rank = plan.rank[i];
+            let fade = if job.settings.comet { ((rank + 1) as f32 / plan.frames.len() as f32).powf(1.5) } else { 1.0 };
+            let view = View { place, rank, shift: land.tripod.shift[i], extra, fade };
+            ground.visit(frame, plan, &view, pass);
+        }
+    }
+
+    /// See [`Strip::cover`].
+    pub fn cover(&self) -> Vec<f32> {
+        self.sky.as_ref().map(Strip::cover).unwrap_or_default()
+    }
+
+    /// First row inside `area` and the planes there, see [`Job::finish`].
+    pub fn planes(&self, job: &Job, area: &Rect) -> (usize, Vec<Vec<f32>>) {
+        let mut out = Vec::new();
+        let mut row = self.y0;
+        if let Some(strip) = &self.sky {
+            let (first, planes) = strip.planes(&job.plan, area);
+            row = first;
+            out.extend(planes);
+        }
+        if let Some(ground) = &self.ground {
+            out.extend(ground.planes());
+            out.extend(ground.trail_planes().into_iter().flatten());
+        }
+        (row, out)
+    }
+
+    /// Working state as bytes, for saving and restoring. `pass` is the pass that the state is from.
+    pub fn state(&mut self, job: &Job, pass: Pass) -> Vec<&mut [u8]> {
+        let second = pass == Pass::Prune;
+        let mut out = Vec::new();
+        if let Some(strip) = &mut self.sky {
+            out.push(bytes(strip.cells_mut(second)));
+        }
+        if let Some(ground) = &mut self.ground {
+            let (cells, trails) = ground.state(&job.plan, second);
+            out.push(bytes(cells));
+            if let Some(t) = trails {
+                out.push(bytes(&mut t.peak));
+                out.push(bytes(&mut t.from));
+            }
+        }
+        out
+    }
+}
+
+/// Plain numbers without padding, for which all bit patterns are valid.
+pub trait Plain: Copy {}
+impl Plain for f32 {}
+impl Plain for u16 {}
+impl Plain for [f32; 3] {}
+impl Plain for [crate::stack::Cell; 3] {}
+
+fn bytes<T: Plain>(v: &mut [T]) -> &mut [u8] {
+    // SAFETY: `Plain` types have no padding, and every bit pattern is a valid value.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+impl Job {
+    /// The photo without its ground, for the sky stack.
+    pub fn hide_ground(&self, frame: &mut Frame, i: usize) {
+        if let (Some(land), true) = (&self.land, self.mode == Mode::Landscape) {
+            land.mask.hide_ground(frame, land.tripod.shift[i], land.margin);
+        }
+    }
+}

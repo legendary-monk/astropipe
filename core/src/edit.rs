@@ -40,6 +40,8 @@ pub struct Look {
     pub green: f32,
     /// Black point, midtone and white point from 0 to 1: for all colours, then red, green, blue.
     pub levels: [[f32; 3]; 4],
+    /// Brightness of the landscape. 0 is a dark outline.
+    pub land: f32,
     /// Keeps the light as recorded, also the brightness of the sky: no brightness curve and none
     /// of the tools that need one.
     pub linear: bool,
@@ -69,6 +71,7 @@ impl Default for Look {
             warmth: 0.5,
             green: 0.8,
             levels: [NO_LEVELS; 4],
+            land: 0.5,
             linear: false,
             layers: Vec::new(),
             turn: 0,
@@ -123,6 +126,22 @@ pub struct Edit {
     /// The input was a finished picture, and this was its white balance change.
     #[serde(default)]
     finished: Option<[f32; 3]>,
+    /// Part of each pixel that is landscape. Empty without a landscape.
+    #[serde(skip)]
+    land: Vec<f32>,
+    /// Sky brightness that the stack does not contain. The landscape needs its true brightness.
+    #[serde(default)]
+    level: [f32; 3],
+    /// The stars are lines.
+    #[serde(default)]
+    trails: bool,
+}
+
+/// Pixels with less landscape than this belong to the sky.
+const TRACE: f32 = 0.04;
+
+fn is_sky(land: &[f32], i: usize) -> bool {
+    land.is_empty() || land[i] < TRACE
 }
 
 fn one() -> usize {
@@ -145,25 +164,32 @@ struct Tone {
 const GRID: [usize; 2] = [32, 24];
 
 impl Tone {
-    fn measure(planes: &Planes, sigma: &Planes, step: f32) -> Self {
-        let n = planes[0].len();
+    fn measure(planes: &Planes, sigma: &Planes, land: &[f32], step: f32) -> Self {
+        let sky: Vec<usize> = (0..planes[0].len()).filter(|&i| is_sky(land, i)).collect();
+        let n = sky.len();
         let noise = |i: usize| luminance([0, 1, 2].map(|c| sigma[c][i] * sigma[c][i])).sqrt();
-        let mut light: Vec<f32> = (0..n).map(|i| luminance([planes[0][i], planes[1][i], planes[2][i]])).collect();
+        let mut light: Vec<f32> = sky.iter().map(|&i| luminance([planes[0][i], planes[1][i], planes[2][i]])).collect();
         let k = (n as f64 * 0.9999) as usize;
         let white = if n == 0 { 1.0 } else { *light.select_nth_unstable_by(k.min(n - 1), f32::total_cmp).1 };
-        Tone { noise: median(&mut (0..n).step_by((n / 50_000).max(1)).map(noise).collect::<Vec<_>>()), white, step }
+        Tone {
+            noise: median(&mut sky.iter().step_by((n / 50_000).max(1)).map(|&i| noise(i)).collect::<Vec<_>>()),
+            white,
+            step,
+        }
     }
 }
 
 impl Edit {
     /// Takes the stack, because a second copy would not fit in the memory of a phone.
     pub fn new(linear: Linear) -> Self {
-        let sky = [0, 1, 2].map(|c| Surface::fit(&linear.rgb[c], linear.width, linear.height));
+        let sky = [0, 1, 2].map(|c| Surface::fit_sky(&linear.rgb[c], &linear.land, linear.width, linear.height));
         let gain = star_white_balance(&linear);
         let (w, h) = (linear.width, linear.height);
         let noise =
             [0, 1, 2].map(|c| median(&mut linear.variance[c].iter().step_by(31).copied().collect::<Vec<_>>()).sqrt());
-        let flat = Flat::find(&linear.rgb, noise, w, h).map(|flat| {
+        // A landscape in the corners would look like a dark lens.
+        let found = if linear.land.is_empty() { Flat::find(&linear.rgb, noise, w, h) } else { None };
+        let flat = found.map(|flat| {
             let even = [0, 1, 2].map(|c| {
                 let tiles: Vec<_> = Surface::tiles(&linear.rgb[c], w, h)
                     .into_iter()
@@ -184,7 +210,9 @@ impl Edit {
                 linear.source.meta.step() * largest as f32
             })
             .collect();
-        let Linear { width, height, rgb: mut planes, variance: mut sigma, source, finished, .. } = linear;
+        let Linear {
+            width, height, rgb: mut planes, variance: mut sigma, source, finished, land, level, trails, ..
+        } = linear;
         for c in 0..3 {
             planes[c].iter_mut().for_each(|v| *v *= gain[c]);
             sigma[c].iter_mut().for_each(|v| *v = v.sqrt() * gain[c]);
@@ -192,7 +220,7 @@ impl Edit {
         Edit {
             width,
             height,
-            tone: Tone::measure(&planes, &sigma, median(&mut steps.clone())),
+            tone: Tone::measure(&planes, &sigma, &land, median(&mut steps.clone())),
             planes,
             sigma,
             sky: [0, 1, 2].map(|c| sky[c].scaled(gain[c])),
@@ -201,12 +229,24 @@ impl Edit {
             flat,
             scale: 1,
             finished: finished.then_some(gain),
+            land,
+            level: [0, 1, 2].map(|c| level[c] * gain[c]),
+            trails,
         }
     }
 
-    /// Planes 0 to 2 hold the colours, planes 3 to 5 their standard errors.
+    /// Planes 0 to 2 hold the colours, planes 3 to 5 their standard errors, plane 6 the landscape.
     pub fn plane_mut(&mut self, i: usize) -> &mut Vec<f32> {
-        if i < 3 { &mut self.planes[i] } else { &mut self.sigma[i - 3] }
+        match i {
+            0..3 => &mut self.planes[i],
+            3..6 => &mut self.sigma[i - 3],
+            _ => &mut self.land,
+        }
+    }
+
+    /// Seven with a landscape, six without.
+    pub fn plane_count(&self) -> usize {
+        6 + usize::from(!self.land.is_empty())
     }
 
     /// Smaller copy for a fast preview. Averages `factor` x `factor` pixels.
@@ -236,6 +276,9 @@ impl Edit {
             scale: self.scale * factor,
             finished: self.finished,
             tone: self.tone,
+            land: if self.land.is_empty() { Vec::new() } else { shrink(&self.land, false) },
+            level: self.level,
+            trails: self.trails,
         }
     }
 
@@ -260,7 +303,16 @@ impl Edit {
         for ((r, g), b) in noise.iter_mut().zip(green).zip(blue) {
             *r = luminance([*r * *r, g * g, b * b]).sqrt();
         }
+        let land = self.land;
+        let ground =
+            (!land.is_empty()).then(|| Ground::develop(&rgb, &noise, &land, self.level, w, h, look, &self.to_srgb));
         let mut sky = self.sky;
+        // The sky continues behind the landscape, so the next steps see no edge.
+        for i in (0..w * h).filter(|&i| !is_sky(&land, i)) {
+            let at = |p: usize, n: usize| (2 * p + 1) as f64 / n as f64 - 1.0;
+            (0..3).for_each(|c| rgb[c][i] = sky[c].at(at(i % w, w), at(i / w, h)) as f32);
+            noise[i] = 0.0;
+        }
         if let Some((flat, even)) = self.flat.as_ref().filter(|_| look.corners > 0.0) {
             let amount = look.corners.clamp(0.0, 1.0);
             for c in 0..3 {
@@ -277,9 +329,9 @@ impl Edit {
         if let Some(m) = &self.to_srgb {
             each_pixel(&mut rgb, |p| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2]));
         }
-        neutral_sky(&mut rgb);
+        neutral_sky(&mut rgb, &land);
         limit_green(&mut rgb, look.green.clamp(0.0, 1.0));
-        warm(&mut rgb, look.warmth);
+        warm(&mut rgb, &land, look.warmth);
         if look.linear {
             // The gradient removal took the sky away. Without it, the first black point has
             // nothing to cut. Many stacks come with their sky at zero, and then half of its noise
@@ -288,16 +340,24 @@ impl Edit {
             let level = if self.finished.is_some() { level } else { level.max(5.0 * self.tone.noise) };
             let show = if self.finished.is_some() { display } else { |v| v };
             each_pixel(&mut rgb, |p| p.map(|v| show((v + level).clamp(0.0, 1.0))));
+            if let Some(ground) = ground {
+                ground.join(&mut rgb, &land);
+            }
             return rgb;
         }
-        stretch(&mut rgb, look.stretch, self.tone);
+        stretch(&mut rgb, &land, look.stretch, self.tone);
         let pixels = |full: usize| (full as f32 / self.scale as f32).round().max(1.0) as usize;
-        dim_stars(&mut rgb, w, h, look.starlight, pixels(7));
-        shape_stars(&mut rgb, w, h, 1.6 * (1.0 - look.stars.clamp(0.0, 1.0)));
+        if !self.trails {
+            dim_stars(&mut rgb, w, h, look.starlight, pixels(7));
+            shape_stars(&mut rgb, w, h, 1.6 * (1.0 - look.stars.clamp(0.0, 1.0)));
+        }
         structure(&mut rgb, w, h, look, self.scale);
         darken_sky(&mut rgb, look);
         saturate(&mut rgb, look.colour);
         natural_stars(&mut rgb, w, h);
+        if let Some(ground) = ground {
+            ground.join(&mut rgb, &land);
+        }
         rgb
     }
 
@@ -316,6 +376,14 @@ impl Edit {
         }
         let (w, h, look) = (self.width, self.height, Look::default());
         cut(&rgb, w, h, &look)
+    }
+
+    pub fn has_land(&self) -> bool {
+        !self.land.is_empty()
+    }
+
+    pub fn has_trails(&self) -> bool {
+        self.trails
     }
 
     /// The lens loss is known, so the corner correction has an effect.
@@ -392,6 +460,7 @@ fn star_white_balance(l: &Linear) -> [f32; 3] {
             let i = y * w + x;
             let v = l.rgb[1][i];
             let peak = v > limit
+                && is_sky(&l.land, i)
                 && (0..3).all(|c| l.rgb[c][i] < 0.6)
                 && v >= l.rgb[1][i - 1]
                 && v > l.rgb[1][i + 1]
@@ -420,11 +489,15 @@ fn star_white_balance(l: &Linear) -> [f32; 3] {
     [gain(&mut ratios[0], l.source.wb[0]), 1.0, gain(&mut ratios[1], l.source.wb[2])]
 }
 
+/// Some values of the sky, without the landscape.
+fn sky_sample(land: &[f32], n: usize, value: impl Fn(usize) -> f32) -> Vec<f32> {
+    (0..n).step_by((n / 200_000).max(1)).filter(|&i| is_sky(land, i)).map(value).collect()
+}
+
 /// Gives the darker part of the sky the same level in all channels.
-fn neutral_sky(rgb: &mut Planes) {
-    let step = (rgb[0].len() / 200_000).max(1);
+fn neutral_sky(rgb: &mut Planes, land: &[f32]) {
     let level = |p: &Vec<f32>| {
-        let mut v: Vec<f32> = p.iter().step_by(step).copied().collect();
+        let mut v = sky_sample(land, p.len(), |i| p[i]);
         let k = v.len() * 3 / 10;
         if v.is_empty() { 0.0 } else { *v.select_nth_unstable_by(k, f32::total_cmp).1 }
     };
@@ -440,14 +513,13 @@ fn limit_green(rgb: &mut Planes, amount: f32) {
 }
 
 /// Changes the light above the sky. The sky itself stays neutral.
-fn warm(rgb: &mut Planes, warmth: f32) {
+fn warm(rgb: &mut Planes, land: &[f32], warmth: f32) {
     let t = warmth.clamp(0.0, 1.0) - 0.5;
     if t == 0.0 {
         return;
     }
-    let step = (rgb[0].len() / 200_000).max(1);
     for (p, k) in rgb.iter_mut().zip([t.exp2(), 1.0, (-t).exp2()]) {
-        let sky = median(&mut p.iter().step_by(step).copied().collect::<Vec<_>>());
+        let sky = median(&mut sky_sample(land, p.len(), |i| p[i]));
         p.iter_mut().for_each(|v| *v = sky + (*v - sky) * k);
     }
 }
@@ -471,6 +543,103 @@ fn saturate(rgb: &mut Planes, colour: f32) {
         }
         out
     });
+}
+
+// ----------------------------------------------------------------------------- landscape
+
+/// The landscape gets its own brightness curve, because it shows true light and not the
+/// difference from the sky.
+struct Ground(Planes);
+
+impl Ground {
+    #[allow(clippy::too_many_arguments)]
+    fn develop(
+        planes: &Planes,
+        noise: &[f32],
+        land: &[f32],
+        level: [f32; 3],
+        w: usize,
+        h: usize,
+        look: &Look,
+        to_srgb: &Option<[[f32; 3]; 3]>,
+    ) -> Ground {
+        // Pixels at the border contain light of the sky. They take the colour of the ground next to
+        // them, so the border gets no bright line.
+        let clear = |i: usize| land[i] > 0.9;
+        let mut known: Vec<bool> = (0..w * h).map(clear).collect();
+        let inside: Vec<usize> = (0..w * h).filter(|&i| known[i]).collect();
+        let few = (inside.len() / 100_000).max(1);
+        let typical = [0, 1, 2]
+            .map(|c| median(&mut inside.iter().step_by(few).map(|&i| planes[c][i] + level[c]).collect::<Vec<_>>()));
+        let mut rgb: Planes = [0, 1, 2].map(|c| {
+            (0..w * h).map(|i| if known[i] { planes[c][i] + level[c] } else { typical[c] }).collect::<Vec<f32>>()
+        });
+        for _ in 0..24 {
+            let mut fresh = Vec::new();
+            for i in (0..w * h).filter(|&i| !known[i] && land[i] >= TRACE) {
+                let (x, y) = (i % w, i / w);
+                let (mut sum, mut n) = ([0f32; 3], 0f32);
+                for j in y.saturating_sub(1)..(y + 2).min(h) {
+                    for k in (j * w + x.saturating_sub(1)..j * w + (x + 2).min(w)).filter(|&k| known[k]) {
+                        (0..3).for_each(|c| sum[c] += rgb[c][k]);
+                        n += 1.0;
+                    }
+                }
+                if n > 0.0 {
+                    fresh.push((i, sum.map(|s| s / n)));
+                }
+            }
+            if fresh.is_empty() {
+                break;
+            }
+            for (i, v) in fresh {
+                (0..3).for_each(|c| rgb[c][i] = v[c]);
+                known[i] = true;
+            }
+        }
+        let own: Vec<f32> = noise.iter().enumerate().map(|(i, v)| if clear(i) { *v } else { 0.0 }).collect();
+        denoise(&mut rgb, &own, w, h, look.noise, &[]);
+        if let Some(m) = to_srgb {
+            each_pixel(&mut rgb, |p| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2]));
+        }
+
+        if look.linear {
+            return Ground(rgb);
+        }
+        let sample = |v: &[f32]| median(&mut inside.iter().step_by(few).map(|&i| v[i]).collect::<Vec<_>>());
+        let light: Vec<f32> = (0..w * h).map(|i| luminance([rgb[0][i], rgb[1][i], rgb[2][i]])).collect();
+        let (middle, grain) = (sample(&light).max(1e-7), sample(noise));
+        let amount = look.land.clamp(0.0, 1.0);
+        // Brightness of the typical ground, as far as the noise permits it.
+        let target = 0.02 + 0.2 * amount * (middle / (middle + 4.0 * grain));
+        let curve = |x: f32, k: f32| (x * k).asinh() / k.asinh();
+        let (mut low, mut high) = (0f32, 14f32);
+        for _ in 0..40 {
+            let k = (low + high) / 2.0;
+            if curve(middle.min(1.0), k.exp()) < target { low = k } else { high = k }
+        }
+        // Ground that is brighter than the target becomes darker without a curve.
+        let k = low.exp();
+        let dim = (target / curve(middle.min(1.0), k)).min(1.0);
+        each_pixel(&mut rgb, |p| {
+            let l = luminance(p);
+            if l <= 1e-7 {
+                return [0.0; 3];
+            }
+            let factor = dim * curve(l, k) / l;
+            p.map(|v| (v * factor).max(0.0))
+        });
+        saturate(&mut rgb, 0.7 * look.colour);
+        Ground(rgb)
+    }
+
+    fn join(self, sky: &mut Planes, land: &[f32]) {
+        for (sky, ground) in sky.iter_mut().zip(self.0) {
+            for ((s, g), a) in sky.iter_mut().zip(ground).zip(land) {
+                *s += a * (g - *s);
+            }
+        }
+    }
 }
 
 // --------------------------------------------------------------------------------- noise
@@ -574,12 +743,14 @@ pub(crate) fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32, w: usize, 
     let mut next = vec![0f32; w * h];
     let mut line = Vec::new();
     plane.fill(0.0);
-    let mut typical: Vec<f32> = (0..w * h).step_by(17).map(&noise).collect();
+    // Places behind a landscape have no noise.
+    let mut typical: Vec<f32> = (0..w * h).step_by(17).map(&noise).filter(|v| *v > 0.0).collect();
     let typical = median(&mut typical).max(1e-12);
     for scale in 0..SCALES {
         blur(&smooth, &mut next, &mut line, w, h, 1 << scale);
         // Measured noise of this scale. Covers any correlation between pixels.
-        let mut sample: Vec<f32> = (0..w * h).step_by(13).map(|i| (smooth[i] - next[i]).abs()).collect();
+        let mut sample: Vec<f32> =
+            (0..w * h).step_by(13).filter(|&i| noise(i) > 0.0).map(|i| (smooth[i] - next[i]).abs()).collect();
         let level = median(&mut sample) * 1.4826 / typical;
         for i in 0..w * h {
             let d = smooth[i] - next[i];
@@ -642,10 +813,9 @@ const LIGHT_FLOOR: f32 = 0.1;
 ///
 /// The stack noise limits how far the curve may amplify. A cleaned sky looks perfectly
 /// even, but differences far below the noise mean nothing.
-fn stretch(rgb: &mut Planes, amount: f32, tone: Tone) {
-    let n = rgb[0].len();
+fn stretch(rgb: &mut Planes, land: &[f32], amount: f32, tone: Tone) {
     let light = |rgb: &Planes, i: usize| luminance([rgb[0][i], rgb[1][i], rgb[2][i]]);
-    let mut sample: Vec<f32> = (0..n).step_by((n / 200_000).max(1)).map(|i| light(rgb, i)).collect();
+    let mut sample = sky_sample(land, rgb[0].len(), |i| light(rgb, i));
     if sample.is_empty() {
         return;
     }
