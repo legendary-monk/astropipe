@@ -12,7 +12,7 @@
 //! astrometry.net (Lang et al. 2010), with a simpler formula.
 
 use super::catalogue::{Light, Sphere, distance2};
-use crate::geometry::{Camera, IDENTITY, M3, V3, apply, apply_inverse, dot, multiply, rotation, solve as equations, unit};
+use crate::geometry::{Camera, M3, V3, apply, apply_inverse, dot, multiply, rotation, solve as equations, unit};
 
 /// Number of stars that a field of average size shows of the triangle stars, and of the test stars.
 const CORNERS: usize = 20;
@@ -157,7 +157,9 @@ impl Grid {
             .flat_map(move |(z, y)| x.clone().map(move |x| self.first[(z * self.side + y) * self.side + x]))
             .flat_map(move |first| {
                 let known = |i: &u32| *i != Self::NONE;
-                std::iter::successors(Some(first).filter(known), move |i| Some(self.points[*i as usize].1).filter(known))
+                std::iter::successors(Some(first).filter(known), move |i| {
+                    Some(self.points[*i as usize].1).filter(known)
+                })
             })
             .map(move |i| {
                 let p = self.points[i as usize].0;
@@ -237,7 +239,7 @@ fn frame(a: V3, b: V3) -> M3 {
     [m, d, cross(m, d)]
 }
 
-fn cross(a: V3, b: V3) -> V3 {
+pub(super) fn cross(a: V3, b: V3) -> V3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
@@ -317,7 +319,12 @@ impl Solver<'_> {
                 let table = tables.entry(band as i32).or_insert_with(|| {
                     let middle = BAND.powf(band);
                     let near = known.near.map(|v| (v, 0.09 + size));
-                    Table::new(self.stars, middle, if exact { 0.004 } else { 0.005 + 0.004 * size.min(1.0) } * middle, near)
+                    Table::new(
+                        self.stars,
+                        middle,
+                        if exact { 0.004 } else { 0.005 + 0.004 * size.min(1.0) } * middle,
+                        near,
+                    )
                 });
                 let done = self.guess(camera, size, table, part.clone(), exact, tried, &mut |fit| {
                     let firm = fit.rms < FIRM * (self.size[0] * self.size[1]).sqrt();
@@ -389,7 +396,8 @@ impl Solver<'_> {
                 }
                 *tried += 1;
                 // The table gives the focal length more exactly than the steps.
-                let zoomed = Camera { f: if exact { camera.f } else { camera.f * (t.long / s.long) as f64 }, ..*camera };
+                let zoomed =
+                    Camera { f: if exact { camera.f } else { camera.f * (t.long / s.long) as f64 }, ..*camera };
                 let ray = |i: usize| {
                     if exact { rays[i] } else { zoomed.ray([self.spots[i][0], self.spots[i][1]]) }
                 };
@@ -577,7 +585,9 @@ impl Draft {
         let corner = square(&self.camera);
         let (usual, spread) = match exact {
             Some(c) => (*c, [1.0, 1.0, 1.0, 0.001, 0.001, 0.001, 0.0003, 0.0003]),
-            None => (start, [1.0, 1.0, 1.0, 1.0, 0.04 * bend / corner, 0.02 * bend / (corner * corner), centre, centre]),
+            None => {
+                (start, [1.0, 1.0, 1.0, 1.0, 0.04 * bend / corner, 0.02 * bend / (corner * corner), centre, centre])
+            }
         };
         for _ in 0..4 {
             let error = |d: &Draft, p: &(V3, [f64; 2])| {
@@ -640,14 +650,3 @@ impl Draft {
         Some(rms)
     }
 }
-
-/// A rotation that brings a direction to the middle of the picture, with north up.
-pub fn look_at(centre: V3) -> M3 {
-    let east = [-centre[1], centre[0], 0.0];
-    if dot(east, east) < 1e-18 {
-        return IDENTITY;
-    }
-    let right = unit(east).map(|c| -c);
-    [right, cross(centre, right), centre]
-}
-

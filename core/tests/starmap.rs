@@ -4,8 +4,13 @@
 
 use std::time::Instant;
 
+use astro_core::frame::Source;
+use astro_core::linear::{Linear, Rect};
 use astro_core::starmap::catalogue::{self, Light};
+use astro_core::starmap::detect::Plate;
+use astro_core::starmap::hints::Hints;
 use astro_core::starmap::solve::{Known, Outcome, Solver, Spot};
+use astro_core::starmap::{self, Problem, Solution, planets};
 use astro_synth::rng::Rng;
 
 struct Sky {
@@ -25,7 +30,14 @@ impl Sky {
             })
             .collect();
         // Stars in the whole sky brighter than each magnitude, from the Tycho-2 counts.
-        let real = [(8.0, 42_000.0), (8.5, 72_000.0), (9.0, 121_000.0), (9.5, 200_000.0), (10.0, 330_000.0), (10.5, 540_000.0)];
+        let real = [
+            (8.0, 42_000.0),
+            (8.5, 72_000.0),
+            (9.0, 121_000.0),
+            (9.5, 200_000.0),
+            (10.0, 330_000.0),
+            (10.5, 540_000.0),
+        ];
         let known = stars.clone();
         for pair in real.windows(2) {
             let [(from, a), (to, b)] = [pair[0], pair[1]];
@@ -187,7 +199,13 @@ fn rate(name: &str, view: &View, count: usize, deep: bool, seed: u64) -> (f64, u
             wrong += 1;
             println!(
                 "  wrong: error {error:.0} px, {} of {} stars, rms {:.1}, chance {:.0}, mirrored {}, {:?} for f {:.0}",
-                fit.pairs.len(), fit.tested, fit.rms, fit.chance, fit.mirrored, fit.camera, truth.focal,
+                fit.pairs.len(),
+                fit.tested,
+                fit.rms,
+                fit.chance,
+                fit.mirrored,
+                fit.camera,
+                truth.focal,
             );
         }
     }
@@ -249,6 +267,101 @@ fn finds_the_place_of_a_photo() {
         let (right, wrong) = rate("test", &view, 10, false, 5);
         assert!(right >= least as f64 / 10.0 && wrong == 0);
     }
+}
+
+/// Orion over a landscape as a finished picture: noise, a gradient, and round stars.
+fn orion(view: &View, truth: &Truth, sky: &Sky, rng: &mut Rng) -> Linear {
+    let [w, h] = view.size.map(|v| v as usize);
+    let mut out = Linear::new(&Rect { x: 0, y: 0, width: w, height: h }, 10, Source::default());
+    let ground = h * 3 / 4;
+    out.land = (0..w * h).map(|i| if i / w >= ground { 1.0 } else { 0.0 }).collect();
+    for plane in &mut out.rgb {
+        *plane = (0..w * h).map(|i| 0.02 * (i / w) as f32 / h as f32 + 0.001 * rng.normal() as f32).collect();
+        for s in sky.stars.iter().take_while(|s| s[2] < 7.0) {
+            let Some(p) = view.place(truth, s[0], s[1]).filter(|p| p[1] < ground as f64 - 8.0) else { continue };
+            let flux = 0.3 * 10f64.powf(-0.4 * (s[2] - 4.0));
+            let [x, y] = p.map(|v| v.round() as i64);
+            for j in y - 6..=y + 6 {
+                for i in x - 6..=x + 6 {
+                    if (0..w as i64).contains(&i) && (0..h as i64).contains(&j) {
+                        let d = (i as f64 - p[0]).powi(2) + (j as f64 - p[1]).powi(2);
+                        plane[j as usize * w + i as usize] += (flux * (-d / 3.0).exp()).min(1.0) as f32;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn draws_orion_at_the_right_place() {
+    let mut rng = Rng::new(4);
+    let sky = Sky::new(&catalogue::load(None).unwrap(), &mut rng);
+    let view = View { size: [1500.0, 1000.0], diagonal: 60.0, ..PHONE };
+    let half = 1802.78 / 2.0;
+    let truth = Truth { ra: 1.45, dec: -0.1, angle: 0.3, focal: half / 30f64.to_radians().tan() };
+    let picture = orion(&view, &truth, &sky, &mut rng);
+    let (spots, ground) = Plate::of(&picture).stars();
+    assert!(spots.iter().all(|s| s[1] < 751.0));
+    let found = starmap::find(&spots, [1500, 1000], None, &Hints::default(), ground, None);
+    let solution = found.unwrap_or_else(|e| panic!("{e}"));
+    // The answer survives a file.
+    let solution: Solution = serde_json::from_str(&serde_json::to_string(&solution).unwrap()).unwrap();
+    // The angle of the test turns the picture, so the sky turns the other way.
+    assert!((solution.angle.abs() - 0.3f64.to_degrees()).abs() < 0.2, "{}", solution.angle);
+    let [ra, dec] = [truth.ra, truth.dec].map(f64::to_degrees);
+    assert!((solution.centre[0] - ra).abs() < 0.05 && (solution.centre[1] - dec).abs() < 0.05);
+
+    let chart = solution.chart();
+    let star = |name: &str| chart.stars.iter().find(|s| s.name == name);
+    let rigel = star("Rigel").unwrap();
+    let place = view.place(&truth, 78.6345f64.to_radians(), -8.2016f64.to_radians()).unwrap();
+    assert!((rigel.x as f64 - place[0]).hypot(rigel.y as f64 - place[1]) < 1.5, "{rigel:?} {place:?}");
+    assert!(star("Vega").is_none());
+    let orion = chart.constellations.iter().find(|c| c.id == "Ori").unwrap();
+    assert_eq!((orion.latin.as_str(), orion.english.as_str()), ("Orion", "Orion"));
+    assert!(orion.part > 0.6 && orion.lines.len() > 12);
+    let nebula = chart.objects.iter().find(|o| o.id == "M42").unwrap();
+    assert!((nebula.size[0] * solution.scale as f32 / 3960.0 - 1.0).abs() < 0.1, "{nebula:?} {}", solution.scale);
+    // Nothing is drawn outside of the picture or over the landscape.
+    let lines = chart.constellations.iter().flat_map(|c| &c.lines).chain(chart.grid.iter().map(|g| &g.points));
+    for [x, y] in lines.chain(chart.circles.iter().map(|g| &g.points)).flatten() {
+        assert!((-0.5..1499.6).contains(x) && (-0.5..775.0).contains(y), "{x} {y}");
+    }
+    let labels: Vec<&str> = chart.grid.iter().map(|g| g.label.as_str()).collect();
+    assert!(labels.contains(&"5h") && labels.contains(&"−10°"), "{labels:?}");
+}
+
+#[test]
+fn names_a_planet_only_when_it_is_there() {
+    let mut rng = Rng::new(9);
+    let sky = Sky::new(&catalogue::load(None).unwrap(), &mut rng);
+    let time = "2023:11:03 22:00:00";
+    let jupiter = planets::planets(planets::days(time).unwrap()).into_iter().find(|p| p.0 == "Jupiter").unwrap().1;
+    let [ra, dec] = catalogue::position(jupiter).map(f64::to_radians);
+    let truth = Truth { ra: ra + 0.1, dec, angle: 0.0, focal: 2500.0 / 37.5f64.to_radians().tan() };
+    let mut spots = PHONE.photo(&sky, &truth, &mut rng);
+    let hints = Hints { time: Some(time.into()), ..Hints::default() };
+    let solve = |spots: &[Spot]| starmap::find(spots, [4000, 3000], None, &hints, None, None).ok().unwrap().planets;
+    let before = solve(&spots);
+    assert!(before.is_empty(), "{before:?}");
+    let [x, y] = PHONE.place(&truth, ra, dec).unwrap();
+    spots.insert(0, [x, y, 1e5]);
+    let after = solve(&spots);
+    assert!(after.len() == 1 && after[0].name == "Jupiter" && (after[0].x as f64 - x).abs() < 0.1);
+}
+
+#[test]
+fn says_what_is_wrong() {
+    let solve = |spots: &[Spot], focal| {
+        let hints = Hints { focal, ..Hints::default() };
+        starmap::find(spots, [4000, 3000], None, &hints, None, None).err().unwrap()
+    };
+    let spots = nonsense(0, PHONE.size, &mut Rng::new(1));
+    assert_eq!(solve(&spots[..5], None), Problem::FewStars);
+    assert_eq!(solve(&spots, Some(50.0)), Problem::TooSmall);
+    assert_eq!(solve(&spots, Some(0.8)), Problem::NeedsDeep);
 }
 
 #[test]
