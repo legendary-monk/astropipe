@@ -32,7 +32,7 @@ The pictures have 12 megapixels. "Easy" has 0.4 px of noise, 10 % of the stars m
 
 These lines had no wrong answer. A picture that is cut 15 % off its middle gave 2 of 200 answers with the right place but edges that were 240 and 350 px off.
 
-400 fields that do not exist (random stars, clumps, rows of lamps) gave no answer.
+400 fields that do not exist (random stars, clumps, rows of lamps) gave no answer, and 50 more gave none with the faint stars.
 
 ## Limits
 
