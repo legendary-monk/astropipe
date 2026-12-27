@@ -38,6 +38,12 @@ impl Layer {
     pub fn new(effect: Effect) -> Self {
         Layer { on: true, opacity: 1.0, blend: Blend::Normal, mask: Mask::default(), effect }
     }
+
+    /// The painted area, if it marks a nebula and not the place of the layer.
+    fn marked(&self, g: &Grid) -> Option<Vec<f32>> {
+        let marks = matches!(self.effect, Effect::Gradient { keep: true, .. });
+        if marks { painted(&self.mask.strokes, g) } else { None }
+    }
 }
 
 /// How the result of a layer joins the picture below.
@@ -128,8 +134,14 @@ pub enum Effect {
     Mixer { rows: [[f32; 3]; 3] },
     /// One colour from the brightness. Highlights go to white.
     Mono { mix: [f32; 3], colour: [f32; 3], negative: bool },
-    /// Makes the sky even. `fine` follows small patches, `tint_only` keeps the brightness.
-    Gradient { fine: f32, tint_only: bool },
+    /// Makes the sky even. `fine` follows small patches, `tint_only` keeps the brightness. With
+    /// `keep`, the painted area is not the place of the layer, but a nebula that is no sky.
+    Gradient {
+        fine: f32,
+        tint_only: bool,
+        #[serde(default)]
+        keep: bool,
+    },
     /// `blotch` removes wide patches of false colour.
     Noise { light: f32, colour: f32, blotch: f32 },
     /// Removes stripes along the rows and the columns.
@@ -169,7 +181,8 @@ pub(crate) fn apply(layers: &[Layer], rgb: &mut Planes, w: usize, h: usize, scal
     let grid = Grid::new(w, h, scale);
     for layer in layers.iter().filter(|l| l.on && l.opacity > 0.0) {
         let opacity = layer.opacity.clamp(0.0, 1.0);
-        let mask = mask(&layer.mask, rgb, &grid);
+        let nebula = layer.marked(&grid);
+        let mask = if nebula.is_some() { None } else { mask(&layer.mask, rgb, &grid) };
         let weight = |i: usize| opacity * mask.as_ref().map_or(1.0, |m| m[i]);
         if let Some(f) = layer.effect.pixel() {
             let mut i = 0;
@@ -179,11 +192,11 @@ pub(crate) fn apply(layers: &[Layer], rgb: &mut Planes, w: usize, h: usize, scal
                 if k > 0.0 { join(layer.blend, p, f(p), k) } else { p }
             });
         } else if opacity == 1.0 && mask.is_none() && layer.blend == Blend::Normal {
-            layer.effect.area(rgb, &grid);
+            layer.effect.area(rgb, &grid, nebula.as_deref());
             each_pixel(rgb, |p| p.map(|v| v.clamp(0.0, 1.0)));
         } else {
             let old = rgb.clone();
-            layer.effect.area(rgb, &grid);
+            layer.effect.area(rgb, &grid, nebula.as_deref());
             let mut i = 0;
             each_pixel(rgb, |q| {
                 let p = [old[0][i], old[1][i], old[2][i]];
@@ -197,7 +210,11 @@ pub(crate) fn apply(layers: &[Layer], rgb: &mut Planes, w: usize, h: usize, scal
 
 /// Share of the layer at each pixel. `None` stands for everywhere.
 pub(crate) fn mask_of(layer: &Layer, rgb: &Planes, w: usize, h: usize, scale: usize) -> Option<Vec<f32>> {
-    mask(&layer.mask, rgb, &Grid::new(w, h, scale))
+    let grid = Grid::new(w, h, scale);
+    match layer.marked(&grid) {
+        Some(nebula) => Some(grid.grow(&nebula)),
+        None => mask(&layer.mask, rgb, &grid),
+    }
 }
 
 fn join(blend: Blend, p: [f32; 3], q: [f32; 3], k: f32) -> [f32; 3] {
@@ -350,6 +367,36 @@ impl Grid {
     }
 }
 
+/// Makes a picture before its stretch as bright as after one, and back without a loss. The tools
+/// find stars and nebulae only in a picture with normal brightness.
+struct Lift(f32);
+
+impl Lift {
+    /// `None` for a picture that needs no help.
+    fn of(light: &[f32]) -> Option<Self> {
+        let mut sample: Vec<f32> =
+            light.iter().step_by((light.len() / 50_000).max(1)).copied().filter(|v| *v > 0.0).collect();
+        if sample.is_empty() {
+            return None;
+        }
+        sample.sort_by(f32::total_cmp);
+        let at = |q: f32| sample[((sample.len() - 1) as f32 * q) as usize];
+        // A stretched picture can have a black sky too, but then its nebula is bright.
+        let dark = smooth(0.06, 0.03, at(0.5)) * smooth(0.25, 0.12, at(0.97));
+        let sky = at(0.5).max(1e-4);
+        let to = sky + (0.2 - sky) * dark;
+        (dark > 0.0).then(|| Lift(level(sky, [0.0, to, 1.0])))
+    }
+
+    fn up(&self, v: f32) -> f32 {
+        level(v, [0.0, self.0, 1.0])
+    }
+
+    fn down(&self, v: f32) -> f32 {
+        level(v, [0.0, 1.0 - self.0, 1.0])
+    }
+}
+
 // --------------------------------------------------------------------------------- stars
 
 /// Window for normal stars and for very bright ones, in grid cells.
@@ -458,9 +505,7 @@ fn mask(m: &Mask, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
     if m.invert {
         out = Some(out.map_or(vec![0.0; g.cells()], |v| v.into_iter().map(|v| 1.0 - v).collect()));
     }
-    if let Some(first) = m.strokes.first() {
-        let mut painted = vec![f32::from(first.erase); g.cells()];
-        m.strokes.iter().for_each(|s| paint(&mut painted, s, g));
+    if let Some(mut painted) = painted(&m.strokes, g) {
         if let Some(area) = out {
             painted.iter_mut().zip(area).for_each(|(p, a)| *p *= a);
         }
@@ -469,11 +514,21 @@ fn mask(m: &Mask, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
     out.map(|m| g.grow(&m))
 }
 
+/// Everything that the strokes cover. `None` without strokes.
+fn painted(strokes: &[Stroke], g: &Grid) -> Option<Vec<f32>> {
+    let mut out = vec![f32::from(strokes.first()?.erase); g.cells()];
+    strokes.iter().for_each(|s| paint(&mut out, s, g));
+    Some(out)
+}
+
 fn area(area: Area, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
     if area == Area::All {
         return None;
     }
-    let light = g.light(rgb);
+    let mut light = g.light(rgb);
+    if let Some(lift) = Lift::of(&light) {
+        light.iter_mut().for_each(|v| *v = lift.up(*v));
+    }
     if area == Area::Bright {
         let mut out: Vec<f32> = light.iter().map(|v| smooth(0.45, 0.8, *v)).collect();
         if !g.too_small() {
@@ -636,12 +691,25 @@ impl Effect {
     }
 
     /// Effects that look at the surroundings.
-    fn area(&self, rgb: &mut Planes, g: &Grid) {
+    fn area(&self, rgb: &mut Planes, g: &Grid, marked: Option<&[f32]>) {
         if g.too_small() {
             return;
         }
+        // These two subtract light, and that is right only where the light adds up.
+        let adds = matches!(self, Effect::Gradient { .. } | Effect::Banding { .. });
+        let lift = if adds { None } else { Lift::of(&g.light(rgb)) };
+        if let Some(lift) = &lift {
+            each_pixel(rgb, |p| p.map(|v| lift.up(v)));
+        }
+        self.change(rgb, g, marked);
+        if let Some(lift) = &lift {
+            each_pixel(rgb, |p| p.map(|v| lift.down(v)));
+        }
+    }
+
+    fn change(&self, rgb: &mut Planes, g: &Grid, marked: Option<&[f32]>) {
         match *self {
-            Effect::Gradient { fine, tint_only } => gradient(rgb, g, fine.clamp(0.0, 1.0), tint_only),
+            Effect::Gradient { fine, tint_only, .. } => gradient(rgb, g, fine.clamp(0.0, 1.0), tint_only, marked),
             Effect::Noise { light, colour, blotch } => {
                 noise(rgb, g, [light, colour, blotch].map(|v| v.clamp(0.0, 1.0)));
             }
@@ -777,11 +845,24 @@ impl Table {
 
 /// Subtracts the uneven part of the sky. A nebula is brighter than the sky around it, so the
 /// fit ignores what stands above.
-fn gradient(rgb: &mut Planes, g: &Grid, fine: f32, tint_only: bool) {
+fn gradient(rgb: &mut Planes, g: &Grid, fine: f32, tint_only: bool, nebula: Option<&[f32]>) {
+    let mut light = g.light(rgb);
+    // Typical error of a sky level. Before a stretch, everything is much smaller.
+    let error = 0.002 * (median(&mut light) / 0.11).clamp(1e-3, 1.0);
+    let is_sky = |x: f64, y: f64| {
+        let at = |v: f64, n: usize| (((v + 1.0) / 2.0 * n as f64) as usize).min(n - 1);
+        nebula.is_none_or(|m| m[at(y, g.sh) * g.sw + at(x, g.sw)] < 0.3)
+    };
     let mut uneven: [Vec<f32>; 3] = std::array::from_fn(|c| {
         let small = g.reduce(&rgb[c]);
-        let tiles = Surface::tiles(&small, g.sw, g.sh);
-        let sky = Surface::fit_tiles(&tiles, 0.002);
+        let mut tiles = Surface::tiles(&small, g.sw, g.sh);
+        tiles.retain(|t| is_sky(t.0, t.1));
+        // Little sky gives no curved surface.
+        let sky = if tiles.len() < 100 {
+            Surface::fit_plane(&tiles, error as f64)
+        } else {
+            Surface::fit_tiles(&tiles, error as f64)
+        };
         let mean = sky.mean();
         let mut out = Vec::with_capacity(g.cells());
         for y in 0..g.sh {
@@ -793,10 +874,18 @@ fn gradient(rgb: &mut Planes, g: &Grid, fine: f32, tint_only: bool) {
             let calm = local_level(&small, g.sw, g.sh);
             let mut rest: Vec<f32> = calm.iter().zip(&out).map(|(v, s)| v - s - mean as f32).collect();
             let mut size: Vec<f32> = rest.iter().step_by(31).map(|v| v.abs()).collect();
-            let limit = 2.0 * median(&mut size) + 0.002;
+            let limit = 2.0 * median(&mut size) + error;
             rest.iter_mut().for_each(|v| *v = v.clamp(-3.0 * limit, limit));
             let wide = |gap: usize| (gap * g.sw.max(g.sh) / GRID as usize).max(1);
+            if let Some(m) = nebula {
+                rest.iter_mut().zip(m).for_each(|(r, m)| *r *= 1.0 - m);
+            }
             g.blur(&mut rest, &[4, 8, 16, 32].map(wide));
+            if let Some(m) = nebula {
+                let mut open: Vec<f32> = m.iter().map(|m| 1.0 - m).collect();
+                g.blur(&mut open, &[4, 8, 16, 32].map(wide));
+                rest.iter_mut().zip(open).for_each(|(r, o)| *r /= o.max(0.2));
+            }
             out.iter_mut().zip(rest).for_each(|(o, r)| *o += fine * r);
         }
         out
@@ -1074,19 +1163,20 @@ fn stars(rgb: &mut Planes, g: &Grid, [size, light, colour]: [f32; 3]) {
         let above: Vec<f32> = all.iter().zip(&behind).map(|(l, b)| (l - b).max(0.0)).collect();
         // The dimmest neighbour counts too, so a burnt-out disc shrinks from its edge as well.
         let (low, lower) = (lowest(&above, g.sw, g.sh, 1), lowest(&above, g.sw, g.sh, 3));
-        let inner: Vec<f32> =
-            (0..all.len()).map(|i| 0.6 * above[i] + 0.4 * (low[i] + (lower[i] - low[i]) * found.large[i])).collect();
-        let (near, far) = (g.highest(&inner, SMALL), g.highest(&inner, LARGE));
-        let share: Vec<f32> = (0..all.len())
-            .map(|i| (inner[i] / (near[i] + (far[i] - near[i]) * found.large[i]).max(1e-4)).min(1.0))
-            .collect();
-        g.each(rgb, [&behind, &share, &found.mask], |p, [b, share, s]| {
+        let edge: Vec<f32> = (0..all.len()).map(|i| low[i] + (lower[i] - low[i]) * found.large[i]).collect();
+        let peak: Vec<f32> = above.iter().zip(&edge).map(|(a, e)| 0.6 * a + 0.4 * e).collect();
+        let (near, far) = (g.highest(&peak, SMALL), g.highest(&peak, LARGE));
+        let top: Vec<f32> = (0..all.len()).map(|i| (near[i] + (far[i] - near[i]) * found.large[i]).max(1e-4)).collect();
+        g.each(rgb, [&behind, &edge, &top, &found.mask], |p, [b, edge, top, s]| {
             let l = luminance(p);
             let over = l - b;
             if over <= 0.0 || s <= 0.0 {
                 return p;
             }
-            let shaped = b + over * share.max(0.0).powf(4.0 * size);
+            // Each pixel counts by its own brightness. All pixels as bright as the centre of the star
+            // in the preview stay, so the star keeps its peak at every size.
+            let share = ((0.6 * over + 0.4 * edge) / top).clamp(0.0, 1.0);
+            let shaped = b + over * share.powf(4.0 * size);
             p.map(|v| v * (1.0 + (shaped / l - 1.0) * s))
         });
     }

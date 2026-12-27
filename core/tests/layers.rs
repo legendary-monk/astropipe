@@ -92,7 +92,7 @@ fn grain(p: &Picture, (x, y): (usize, usize)) -> f32 {
 /// One example of every effect that looks at its surroundings.
 fn area_effects() -> Vec<Effect> {
     vec![
-        Effect::Gradient { fine: 1.0, tint_only: false },
+        Effect::Gradient { fine: 1.0, tint_only: false, keep: false },
         Effect::Noise { light: 0.5, colour: 0.5, blotch: 0.8 },
         Effect::Banding { rows: 1.0, columns: 1.0 },
         Effect::Halo { size: 0.5, amount: 1.0 },
@@ -288,7 +288,7 @@ fn core_layer_shows_structure_in_a_bright_core() {
 fn gradient_layer_levels_the_sky_and_keeps_the_nebula() {
     let edit = scene(1, |c, x, _| 0.006 * [1.0, 0.7, 0.4][c] * x as f32 / W as f32);
     let look = |layers| Look { background: 0.0, ..with(layers) };
-    let layer = |tint_only| Layer::new(Effect::Gradient { fine: 0.5, tint_only });
+    let layer = |tint_only| Layer::new(Effect::Gradient { fine: 0.5, tint_only, keep: false });
     let (before, after) = (edit.render(&look(vec![])), edit.render(&look(vec![layer(false)])));
     let (left, right) = ((80, 80), (880, 80));
     let slope = |p: &Picture| (grey(patch(p, right, 8)) - grey(patch(p, left, 8))).abs();
@@ -302,6 +302,62 @@ fn gradient_layer_levels_the_sky_and_keeps_the_nebula() {
     let change = |p: &Picture| (tint(p, right) - tint(p, left)).abs();
     assert!(change(&even) < 0.35 * change(&before), "{} to {}", change(&before), change(&even));
     assert!(slope(&even) > 0.6 * slope(&before));
+}
+
+#[test]
+fn a_painted_nebula_keeps_its_light() {
+    // A nebula that fills most of the picture looks like sky to the fit.
+    let edit = scene(1, |c, x, y| {
+        let d2 = ((x as f32 - 480.0) / 330.0).powi(2) + ((y as f32 - 320.0) / 220.0).powi(2);
+        0.01 * [1.0, 0.5, 0.6][c] * (-d2 * d2).exp() + 0.004 * x as f32 / W as f32
+    });
+    let look = |layers| Look { background: 0.0, ..with(layers) };
+    let outline = [[0.05, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]].to_vec();
+    let paint = Stroke { r: 0.01, erase: false, fill: true, strength: 1.0, points: outline };
+    let layer = |keep| Layer {
+        mask: Mask { strokes: if keep { vec![paint.clone()] } else { vec![] }, ..Mask::default() },
+        ..Layer::new(Effect::Gradient { fine: 1.0, tint_only: false, keep })
+    };
+    let stands = |p: &Picture| grey(patch(p, (480, 320), 8)) - grey(patch(p, (480, 12), 8));
+    let slope = |p: &Picture| (grey(patch(p, (940, 320), 8)) - grey(patch(p, (20, 320), 8))).abs();
+    let [before, plain, kept] =
+        [vec![], vec![layer(false)], vec![layer(true)]].map(|layers| edit.render(&look(layers)));
+    println!("nebula {} {} {}", stands(&before), stands(&plain), stands(&kept));
+    println!("slope {} {} {}", slope(&before), slope(&plain), slope(&kept));
+    assert!(stands(&kept) > 0.9 * stands(&before) && stands(&kept) > 1.1 * stands(&plain));
+    assert!(slope(&kept) < 0.35 * slope(&before));
+}
+
+#[test]
+fn tools_work_before_the_stretch_too() {
+    let edit = plain(1);
+    let hand = || Layer::new(Effect::Hyperbolic { amount: 6.0, focus: 2.0, centre: 0.004, low: 0.0, high: 1.0 });
+    let look = |layers| Look { linear: true, ..with(layers) };
+    let tool = |effect| edit.render(&look(vec![Layer::new(effect), hand()]));
+    let before = edit.render(&look(vec![hand()]));
+    let star = |p: &Picture| grey(patch(p, STAR, 1)) - grey(patch(p, SKY, 8));
+    let gone = tool(Effect::Stars { size: 0.0, light: 0.0, colour: 0.0 });
+    println!("star {} to {}", star(&before), star(&gone));
+    assert!(star(&before) > 0.2 && star(&gone) < 0.25 * star(&before));
+    // An even sky stays as it is.
+    let even = tool(Effect::Gradient { fine: 1.0, tint_only: false, keep: false });
+    for at in [SKY, (80, 80), (880, 80), (880, 560)] {
+        let (a, b) = (grey(patch(&before, at, 8)), grey(patch(&even, at, 8)));
+        assert!((a - b).abs() < 0.02, "{at:?}: {a} to {b}");
+    }
+}
+
+#[test]
+fn smaller_stars_keep_their_peak_in_the_saved_picture() {
+    // A narrow star away from the centre of its grid cell, as most stars are in a large photo.
+    let edit = scene(3, |_, x, y| 0.02 * (-((x as f32 - 718.5).powi(2) + (y as f32 - 718.5).powi(2)) / 5.0).exp());
+    let look = |size| with(vec![Layer::new(Effect::Stars { size, light: 1.0, colour: 0.0 })]);
+    let (before, after) = (edit.render(&look(0.0)), edit.render(&look(1.0)));
+    let top = |p: &Picture| (0..4).map(|i| grey(patch(p, (718 + i % 2, 718 + i / 2), 0))).sum::<f32>() / 4.0;
+    let disc = |p: &Picture| grey(patch(p, (718, 718), 5)) - grey(patch(p, (3 * SKY.0, 3 * SKY.1), 20));
+    println!("peak {} to {}, disc {} to {}", top(&before), top(&after), disc(&before), disc(&after));
+    assert!(top(&after) > 0.85 * top(&before));
+    assert!(disc(&after) < 0.6 * disc(&before));
 }
 
 #[test]

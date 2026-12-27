@@ -10,7 +10,7 @@ export type Effect =
   | { kind: "colour"; saturation: number; vibrance: number; hue: number; warmth: number; tint: number }
   | { kind: "mixer"; rows: [number, number, number][] }
   | { kind: "mono"; mix: [number, number, number]; colour: [number, number, number]; negative: boolean }
-  | { kind: "gradient"; fine: number; tint_only: boolean }
+  | { kind: "gradient"; fine: number; tint_only: boolean; keep: boolean }
   | { kind: "noise"; light: number; colour: number; blotch: number }
   | { kind: "banding"; rows: number; columns: number }
   | { kind: "halo"; size: number; amount: number }
@@ -84,10 +84,10 @@ export const KINDS: Record<Kind, Info> = {
     switches: [{ key: "negative", label: "Negative" }],
   },
   gradient: {
-    label: "Gradient removal", help: "Makes the sky even. Nebulae stay.",
-    start: () => ({ kind: "gradient", fine: 0.3, tint_only: false }),
+    label: "Gradient removal", help: "Makes the sky even. If a large nebula gets darker, turn on the last switch and paint over the nebula.",
+    start: () => ({ kind: "gradient", fine: 0.3, tint_only: false, keep: false }),
     fields: [{ key: "fine", label: "Follow small patches", help: "High values can flatten faint nebulae." }],
-    switches: [{ key: "tint_only", label: "Colour only, keep the brightness" }],
+    switches: [{ key: "tint_only", label: "Colour only, keep the brightness" }, { key: "keep", label: "Painted area is a nebula, keep its light" }],
   },
   noise: {
     label: "Noise reduction", help: "Stars stay sharp.",
@@ -176,11 +176,11 @@ const spikes = (name: string, length: number, width: number, count: number) => (
  *  a black border. */
 export const ACTIONS: { group: string; items: [string, () => Layer[] | number][] }[] = [
   { group: "Gradients", items: [
-    ["Soft colour gradient removal", () => [layer({ kind: "gradient", fine: 0, tint_only: true }, "Soft gradient")]],
-    ["Hard colour gradient removal", () => [layer({ kind: "gradient", fine: 1, tint_only: true }, "Hard gradient")]],
-    ["Light pollution removal", () => [layer({ kind: "gradient", fine: 0.3, tint_only: false }, "Light pollution")]],
+    ["Soft colour gradient removal", () => [layer({ kind: "gradient", fine: 0, tint_only: true, keep: false }, "Soft gradient")]],
+    ["Hard colour gradient removal", () => [layer({ kind: "gradient", fine: 1, tint_only: true, keep: false }, "Hard gradient")]],
+    ["Light pollution removal", () => [layer({ kind: "gradient", fine: 0.3, tint_only: false, keep: false }, "Light pollution")]],
     ["Strong light pollution removal", () => [
-      layer({ kind: "gradient", fine: 1, tint_only: false }, "Light pollution"),
+      layer({ kind: "gradient", fine: 1, tint_only: false, keep: false }, "Light pollution"),
       layer(all([[0, 0], [0.12, 0.08], [0.4, 0.4], [1, 1]]), "Darker sky", { area: "sky", blend: "light" }),
     ]],
   ] },
