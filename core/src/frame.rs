@@ -23,6 +23,9 @@ pub struct Meta {
     /// The file held a finished picture, not sensor data. A hot pixel then covers its neighbours.
     #[serde(default)]
     pub developed: bool,
+    /// The file did not tell if its values are light or display values, so this was a guess.
+    #[serde(default)]
+    pub unsure: bool,
 }
 
 impl Meta {

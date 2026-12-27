@@ -597,7 +597,7 @@ impl Edit {
         // A star without its light has no halo.
         let amount = look.glow.clamp(0.0, 1.0) * look.starlight.clamp(0.0, 1.0);
         let from = [0, 1].map(|k| self.place()[k] * self.scale);
-        self.lamps.add(rgb, self.width, self.scale, from, amount, halo.unit, |p| halo.colour(p));
+        self.lamps.add(rgb, self.width, (from, self.scale), amount, halo.unit, |p| halo.colour(p));
     }
 
     /// The same for a picture that has its brightness curve. Halos are spread light, so they need the light

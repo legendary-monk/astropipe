@@ -11,6 +11,7 @@ pub mod flat;
 pub mod frame;
 pub mod geometry;
 pub mod glow;
+mod icc;
 pub mod import;
 pub mod landscape;
 pub mod layers;

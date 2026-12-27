@@ -1,9 +1,12 @@
+use std::io::Cursor;
+
 use astro_core::edit::{Edit, Look, Picture};
 use astro_core::export;
 use astro_core::frame::Source;
 use astro_core::landscape::compose::Field;
 use astro_core::linear::Linear;
 use astro_synth::rng::Rng;
+use image::{ImageDecoder, ImageReader};
 
 const W: usize = 640;
 const H: usize = 480;
@@ -172,12 +175,21 @@ fn small_and_empty_images_do_not_crash() {
 fn exports_have_the_right_size() {
     let l = stack(0.0, 0.0);
     let p = Edit::new(l.clone()).render(&Look::default());
-    assert_eq!(export::tiff(&p).len(), 8 + 2 + 132 + 4 + 12 + W * H * 6);
+    let tiff = export::tiff(&p);
+    assert!(tiff.ends_with(&p.rgb.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()));
+    assert_eq!(export::tiff32(&l).len(), 8 + 2 + 132 + 4 + 12 + W * H * 12);
     let fits = export::fits(&l);
     assert_eq!(fits.len() % 2880, 0);
     assert!(fits.starts_with(b"SIMPLE  =                    T"));
     let jpeg = export::jpeg(&p).unwrap();
     assert_eq!(&jpeg[..3], [0xFF, 0xD8, 0xFF]);
+    // Both finished files carry the same colour profile.
+    let profile = |file: Vec<u8>| {
+        let reader = ImageReader::new(Cursor::new(file)).with_guessed_format().unwrap();
+        reader.into_decoder().unwrap().icc_profile().unwrap().expect("a colour profile")
+    };
+    let [a, b] = [tiff, jpeg].map(profile);
+    assert!(a == b && &a[36..40] == b"acsp" && a[..4] == (a.len() as u32).to_be_bytes());
 }
 
 /// A dark hill below a sky with a strong glow at the horizon. `wrong` moves the border of the mask.

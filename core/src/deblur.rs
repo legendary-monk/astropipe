@@ -39,6 +39,18 @@ pub enum Blocked {
     Sharp,
 }
 
+/// The text is written for the end user.
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Blocked::Trails => "The stars are lines, so their shape cannot be measured.",
+            Blocked::Developed => "This picture was developed before. Deblurring needs a RAW photo or a linear stack.",
+            Blocked::FewStars => "There are too few clear stars to measure their shape.",
+            Blocked::Sharp => "The stars are already as small as the pixels can show.",
+        })
+    }
+}
+
 /// What the stars show, for the user. Widths are full widths at half brightness in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Measured {
