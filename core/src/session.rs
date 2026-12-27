@@ -319,26 +319,35 @@ impl Job {
 
 /// Removes the known blur of the sampling kernel: `out = v + (v - k * v)`. The kernel is the
 /// quadratic B-spline of [`crate::stack`], so this step adds no detail that the frames do not have.
+/// Next to a bright star the result stays at the level of the pixels around it. Otherwise the star
+/// would get a dark ring, which shows after a strong stretch.
 fn sharpen(out: &mut Linear) {
     /// Value of the kernel one pixel away from its middle.
     const SIDE: f32 = 0.125;
     /// Growth of the variance of a single pixel.
     const NOISE: f32 = 1.5;
+    /// A darker correction than this, in noise units, comes from a star.
+    const STAR: f32 = 3.0;
     let (w, h) = (out.width, out.height);
     let k = [SIDE, 1.0 - 2.0 * SIDE, SIDE];
+    let near = |i: usize| [i - w - 1, i - w, i - w + 1, i - 1, i, i + 1, i + w - 1, i + w, i + w + 1];
+    let inner = || (1..h.saturating_sub(1)).flat_map(|y| (1..w.saturating_sub(1)).map(move |x| y * w + x));
     for c in 0..3 {
         let v = &out.rgb[c];
+        let mut change = vec![0f32; v.len()];
+        for i in inner() {
+            let row = |r: &[f32]| k[0] * r[0] + k[1] * r[1] + k[2] * r[2];
+            let soft = k[0] * row(&v[i - w - 1..]) + k[1] * row(&v[i - 1..]) + k[2] * row(&v[i + w - 1..]);
+            if soft.is_finite() {
+                change[i] = v[i] - soft;
+            }
+        }
+        let star = |i: usize| change[i] < -STAR * out.variance[c][i].sqrt();
         let mut sharp = v.clone();
-        for y in 1..h.saturating_sub(1) {
-            for x in 1..w.saturating_sub(1) {
-                let row = |j: usize| {
-                    let r = &v[(y + j - 1) * w + x - 1..][..3];
-                    k[0] * r[0] + k[1] * r[1] + k[2] * r[2]
-                };
-                let soft = k[0] * row(0) + k[1] * row(1) + k[2] * row(2);
-                if soft.is_finite() {
-                    sharp[y * w + x] += v[y * w + x] - soft;
-                }
+        for i in inner() {
+            sharp[i] += change[i];
+            if change[i] < 0.0 && near(i).into_iter().any(star) {
+                sharp[i] = sharp[i].max(near(i).into_iter().map(|j| v[j]).fold(f32::INFINITY, f32::min));
             }
         }
         out.rgb[c] = sharp;

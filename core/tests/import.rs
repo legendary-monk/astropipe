@@ -44,13 +44,27 @@ fn repairs_dark_corners_in_every_format() {
     ];
     for (name, bytes) in files {
         let edit = Edit::new(import::open(bytes).unwrap_or_else(|e| panic!("{name}: {e}")));
-        assert!(edit.has_flat(), "{name}");
+        assert!(edit.has_flat() && edit.trusts_flat(), "{name}");
         let p = edit.render(&Look { corners: 1.0, ..Look::default() });
         let c = patch(&p, 5, 5);
         let tint = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
         println!("{name}: spread {:.3}, before {:.3}, tint {tint:.3}", spread(&p), spread(&edit.original()));
         assert!(spread(&p) < 0.03 && tint < 0.03, "{name}");
     }
+}
+
+/// A nebula in the centre is brighter than the corners, but not because of the lens.
+#[test]
+fn a_central_nebula_is_not_a_lens() {
+    let mut raw = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    let (w, h) = (raw.width, raw.height);
+    for (c, p) in raw.rgb.iter_mut().enumerate() {
+        for (i, v) in p.iter_mut().enumerate() {
+            let r = ((i % w) as f32 - w as f32 / 2.0).hypot((i / w) as f32 - h as f32 / 2.0);
+            *v = 0.03 + 0.05 * [1.0, 0.4, 0.5][c] * (-r / 120.0).exp() + (i * 7919 % 101) as f32 * 1e-5;
+        }
+    }
+    assert!(!Edit::new(raw).trusts_flat());
 }
 
 #[test]
@@ -60,6 +74,30 @@ fn an_opened_picture_looks_unchanged_before_editing() {
     let back = Edit::new(import::open(export::tiff(&photo)).unwrap()).original();
     let worst = photo.rgb.iter().zip(&back.rgb).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     assert!(worst < 20, "{worst} of 65535");
+}
+
+/// Many stacking programs save 16-bit TIFF. The start by hand shows its values as other editors do.
+#[test]
+fn the_start_by_hand_shows_the_recorded_values() {
+    let raw = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    let photo = Edit::new(raw).render(&Look::default());
+    let look = Look { linear: true, background: 0.0, noise: 0.0, green: 0.0, ..Look::default() };
+    let back = Edit::new(import::open(export::tiff(&photo)).unwrap()).render(&look);
+    let mean = |p: &Picture| p.rgb.iter().map(|v| *v as f64).sum::<f64>() / p.rgb.len() as f64 / 65535.0;
+    let (a, b) = (mean(&photo), mean(&back));
+    assert!((a - b).abs() < 0.25 * a, "{a} to {b}");
+}
+
+#[test]
+fn the_start_by_hand_keeps_the_noise_of_a_sky_at_zero() {
+    let mut stack = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    for p in stack.rgb.iter_mut() {
+        let sky = p.iter().sum::<f32>() / p.len() as f32;
+        p.iter_mut().for_each(|v| *v -= sky);
+    }
+    let shown = Edit::new(stack).render(&Look { linear: true, ..Look::default() });
+    let black = shown.rgb.iter().filter(|v| **v == 0).count() as f64 / shown.rgb.len() as f64;
+    assert!(black < 0.01, "{black} of the picture is black");
 }
 
 #[test]

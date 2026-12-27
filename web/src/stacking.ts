@@ -2,6 +2,7 @@
 import { DEFAULTS } from "./store";
 import type { Photo, Settings } from "./store";
 import type { Calibrator } from "./session";
+import { element as make } from "./dom";
 
 type Choice<K extends keyof Settings> = { value: Settings[K]; label: string; help?: string };
 
@@ -22,7 +23,7 @@ const EXPERT: { key: "rejection" | "soft" | "equal" | "comet"; label: string; he
   { key: "equal", label: "Weight of each photo", help: "Quality means noise, clear sky and star width.", choices: [
     { value: false, label: "By quality" }, { value: true, label: "All equal" },
   ] },
-  { key: "comet", label: "Star trails", help: "Only for star trails.", choices: [
+  { key: "comet", label: "Comet effect", help: "Only for star trails.", choices: [
     { value: false, label: "Even brightness" }, { value: true, label: "Brighter towards the end" },
   ] },
 ];
@@ -33,20 +34,13 @@ const KINDS: { kind: Calibrator["kind"]; label: string; help: string }[] = [
   { kind: "bias", label: "Bias photos", help: "Lens covered, shortest exposure time" },
 ];
 
-const make = <K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, unknown> = {}, ...children: (Node | string)[]) => {
-  const e = document.createElement(tag);
-  Object.assign(e, props);
-  e.append(...children);
-  return e;
-};
-
 /** The form with all choices. */
 export class Options {
   private settings: Settings = { ...DEFAULTS };
   readonly calibrators: Calibrator[] = [];
 
   /** `id` makes the names of the controls unique. */
-  constructor(private box: HTMLElement, private id: string, private calibration: boolean) {
+  constructor(readonly box: HTMLElement, private id: string, private calibration: boolean) {
     this.draw();
   }
 
@@ -102,7 +96,7 @@ const BY_YOU = "Left out by you";
 export class PhotoList {
   private out = new Set<number>();
 
-  constructor(private box: HTMLElement) {}
+  constructor(readonly box: HTMLElement) {}
 
   show(photos: Photo[]) {
     this.out = new Set(photos.flatMap((p, i) => (p.out === BY_YOU ? [i] : [])));

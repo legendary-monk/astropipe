@@ -4,7 +4,7 @@
 use astro_core::analyse::Analysis;
 use astro_core::calibrate::{Calibration, Kind};
 use astro_core::defects::Defects;
-use astro_core::edit::{Edit, Look};
+use astro_core::edit::{Edit, Look, Preview};
 use astro_core::frame::Frame;
 use astro_core::landscape::Cues;
 use astro_core::linear::{Linear, Rect};
@@ -440,13 +440,9 @@ impl Darkroom {
         Darkroom(self.0.reduced(factor))
     }
 
-    /// Width, height and histogram as 32-bit numbers, then the preview pixels as 8-bit RGBA.
-    pub fn render(&self, look: &str) -> Outcome<Vec<u8>> {
-        let p = self.0.render(&parse::<Look>(look)?);
-        let mut out = Vec::with_capacity(8 + p.histogram.len() * 4 + p.width * p.height * 4);
-        out.extend([p.width as u32, p.height as u32].iter().chain(&p.histogram).flat_map(|v| v.to_le_bytes()));
-        out.extend(p.rgba8());
-        Ok(out)
+    /// For repeated rendering while the user edits.
+    pub fn preview(self) -> Easel {
+        Easel(Preview::new(self.0))
     }
 
     /// The picture before editing, as JPEG.
@@ -466,11 +462,54 @@ impl Darkroom {
         self.0.has_flat()
     }
 
+    pub fn trusts_flat(&self) -> bool {
+        self.0.trusts_flat()
+    }
+
     pub fn jpeg(self, look: &str) -> Outcome<Vec<u8>> {
         export::jpeg(&self.0.develop(&parse(look)?)).map_err(fail)
     }
 
     pub fn tiff(self, look: &str) -> Outcome<Vec<u8>> {
         Ok(export::tiff(&self.0.develop(&parse(look)?)))
+    }
+}
+
+/// The small copy that the user sees while editing.
+#[wasm_bindgen]
+pub struct Easel(Preview);
+
+#[wasm_bindgen]
+impl Easel {
+    /// As 32-bit numbers: width, height, border, the histogram of the picture, and the histogram
+    /// below the chosen layer. Then the pixels as 8-bit RGBA.
+    pub fn render(&mut self, look: &str, layer: Option<usize>) -> Outcome<Vec<u8>> {
+        let shown = self.0.render(&parse::<Look>(look)?, layer);
+        let p = shown.picture;
+        let numbers = [p.width as u32, p.height as u32, p.border as u32];
+        let mut out = Vec::with_capacity(12 + shown.histogram.len() * 8 + p.width * p.height * 4);
+        out.extend(numbers.iter().chain(&shown.histogram).chain(&shown.below).flat_map(|v| v.to_le_bytes()));
+        out.extend(p.rgba8());
+        Ok(out)
+    }
+
+    /// Small pictures before the layers and after each one. As 32-bit numbers: width, height. Then
+    /// the pixels of all pictures as 8-bit RGBA.
+    pub fn stages(&mut self, look: &str) -> Outcome<Vec<u8>> {
+        let all = self.0.stages(&parse::<Look>(look)?);
+        let size = all.first().map_or([0; 2], |p| [p.width as u32, p.height as u32]);
+        let mut out: Vec<u8> = size.iter().flat_map(|v| v.to_le_bytes()).collect();
+        all.iter().for_each(|p| out.extend(p.rgba8()));
+        Ok(out)
+    }
+
+    /// Share of a layer at each visible pixel, from 0 to 255.
+    pub fn mask(&mut self, look: &str, layer: usize) -> Outcome<Vec<u8>> {
+        Ok(self.0.mask(&parse::<Look>(look)?, layer))
+    }
+
+    /// Average colour that a layer receives around a position in the uncut picture.
+    pub fn sample(&mut self, look: &str, layer: usize, x: f32, y: f32) -> Outcome<Vec<f32>> {
+        Ok(self.0.sample(&parse::<Look>(look)?, layer, x, y).to_vec())
     }
 }

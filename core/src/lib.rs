@@ -11,6 +11,7 @@ pub mod frame;
 pub mod geometry;
 pub mod import;
 pub mod landscape;
+pub mod layers;
 pub mod linear;
 pub mod noise;
 pub mod register;

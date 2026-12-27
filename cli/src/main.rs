@@ -176,6 +176,14 @@ fn files(input: PathBuf) -> Result<Vec<PathBuf>, String> {
             || ["txt", "xmp", "json", "html", "log", "md"].iter().any(|e| end == *e)
     };
     let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && !other(p)).collect();
+    // Cameras often save a JPEG copy of each RAW photo.
+    let finished = |p: &PathBuf| {
+        let end = p.extension().unwrap_or_default().to_ascii_lowercase();
+        ["jpg", "jpeg", "png", "tif", "tiff"].iter().any(|e| end == *e)
+    };
+    if !found.iter().all(finished) {
+        found.retain(|p| !finished(p));
+    }
     found.sort();
     Ok(found)
 }

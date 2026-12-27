@@ -44,6 +44,15 @@ impl Flat {
         Some(Flat(profiles, centre))
     }
 
+    /// The loss looks like that of a lens. A lens loses more and more light up to the corners. Next
+    /// to a large nebula in the centre, the outer half is even instead.
+    pub fn is_lens(&self) -> bool {
+        (0..3).all(|c| {
+            let loss = |r: f64| 1.0 - self.0[c].at(r) / self.1[c];
+            loss(0.95) > 0.03 && loss(0.5) < 0.82 * loss(0.95)
+        })
+    }
+
     /// Factor that restores the light of a pixel. `amount` 0 changes nothing, 1 is complete.
     pub fn gain(&self, c: usize, r: f64, amount: f32) -> f32 {
         let share = (self.0[c].at(r) / self.1[c]).clamp(0.12, 4.0);

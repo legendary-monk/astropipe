@@ -1,13 +1,13 @@
 // Runs the WebAssembly core. The same worker file serves two jobs: measuring and stacking
 // photos (several workers), and editing the finished stack (one worker).
-import init, { Calibrator, Darkroom, Engine, Inbox, Master, Raw, Table, covered_area, memory_bytes } from "./pkg/astro_wasm.js";
+import init, { Calibrator, Darkroom, Easel, Engine, Inbox, Master, Raw, Table, covered_area, memory_bytes } from "./pkg/astro_wasm.js";
 import type { InitOutput, Span } from "./pkg/astro_wasm.js";
 import type { Reply, Request } from "./rpc";
 
 let wasm: InitOutput;
 let engine: Engine;
 let jobText = "";
-let room: Darkroom | undefined;
+let easel: Easel | undefined;
 
 /** Bytes inside WebAssembly memory. Valid until the next call into the module. */
 function view(s: Span): Uint8Array<ArrayBuffer> {
@@ -65,7 +65,7 @@ async function save(dir: string, name: string, count: number, part: (i: number) 
       // In steps, because the browser copies each block before it writes.
       for (let from = 0; from < bytes.length; from += 2 * CHUNK) {
         const block = bytes.subarray(from, from + 2 * CHUNK);
-        if (file.write(block, { at: at + from }) !== block.length) throw new Error("The phone storage is full.");
+        if (file.write(block, { at: at + from }) !== block.length) throw new Error("The storage of this device is full.");
       }
       at += bytes.length;
     }
@@ -239,11 +239,19 @@ const api = {
 
   // -------------------------------------------------------------------- editing
   async openPreview(dir: string, header: string) {
-    room = Darkroom.from_header(header);
-    await restore(dir, "preview.bin", room.count(), (i) => view(room!.plane(i)));
-    return { corners: room.has_flat(), land: room.has_land(), trails: room.has_trails() };
+    const room = Darkroom.from_header(header);
+    await restore(dir, "preview.bin", room.count(), (i) => view(room.plane(i)));
+    const facts = {
+      width: room.width(), height: room.height(), corners: room.has_flat(), lens: room.trusts_flat(),
+      land: room.has_land(), trails: room.has_trails(),
+    };
+    easel = room.preview();
+    return facts;
   },
-  render: (look: string): ArrayBuffer => room!.render(look).buffer as ArrayBuffer,
+  render: (look: string, layer?: number): ArrayBuffer => easel!.render(look, layer).buffer as ArrayBuffer,
+  stages: (look: string): ArrayBuffer => easel!.stages(look).buffer as ArrayBuffer,
+  mask: (look: string, layer: number): ArrayBuffer => easel!.mask(look, layer).buffer as ArrayBuffer,
+  sample: (look: string, layer: number, x: number, y: number): number[] => [...easel!.sample(look, layer, x, y)],
   /** Full-size file. Needs a fresh worker, because the memory of a worker never shrinks. */
   async develop(dir: string, header: string, kind: "jpeg" | "tiff" | "fits" | "tiff32", look: string): Promise<ArrayBuffer> {
     const master = Master.from_header(header);
