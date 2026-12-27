@@ -472,24 +472,28 @@ impl Kernels {
 /// Side of a tile. Tiles without stars or nebulae are left out.
 const TILE: usize = 64;
 /// Most steps for one tile.
-const STEPS: usize = 14;
+const STEPS: usize = 9;
 /// A step is a little longer than that of the plain method. This saves time.
-const LONG: f32 = 1.6;
+const LONG: f32 = 1.9;
 /// Changes below this many times the noise do not count.
 const DOUBT: f32 = 2.8;
 
 /// The method needs positive values. Its zero lies this many times the noise below the sky.
 const BELOW: f32 = 6.0;
 
+/// Left and top edge, width and the change of each pixel.
+type Patch = (usize, usize, usize, Planes);
+
 /// The difference that the full slider position makes, for the tiles with stars or nebulae.
 pub struct Change {
     w: usize,
-    tiles: Vec<(usize, usize, usize, Planes)>,
+    tiles: Vec<Patch>,
 }
 
 impl Change {
     /// `amount` goes from 0 to 1.
     pub fn apply(&self, rgb: &mut Planes, amount: f32) {
+        let amount = amount.clamp(0.0, 1.0);
         for (x, y, tw, change) in &self.tiles {
             for (plane, change) in rgb.iter_mut().zip(change) {
                 for (row, change) in change.chunks(*tw).enumerate() {
@@ -682,7 +686,7 @@ impl<B: Fn(usize) -> bool + Sync> Work<'_, B> {
         })
     }
 
-    fn tile(&self, tx: usize, ty: usize) -> Option<(usize, usize, usize, Planes)> {
+    fn tile(&self, tx: usize, ty: usize) -> Option<Patch> {
         let (side, r, m) = (self.side(), self.kernels.r, self.margin());
         let t = self.read(tx, ty);
         // Only light clearly above the sky can become sharper.

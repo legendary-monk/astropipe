@@ -4,14 +4,13 @@ pub mod analyse;
 pub mod calibrate;
 pub mod deblur;
 pub mod decode;
-
 pub mod defects;
 pub mod edit;
 pub mod export;
 pub mod flat;
 pub mod frame;
 pub mod geometry;
-
+pub mod glow;
 pub mod import;
 pub mod landscape;
 pub mod layers;
