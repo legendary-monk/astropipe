@@ -89,10 +89,10 @@ impl std::fmt::Display for Problem {
     }
 }
 
-/// The camera of a session in the pixels of its finished picture. `origin` is [`crate::linear::Linear::origin`],
-/// and `zoom` is the number of pixels of the picture for one of the camera.
+/// The camera of a session in the pixels of its finished picture. `zoom` is the number of pixels of the
+/// picture for one of the camera. `origin` is [`crate::linear::Linear::origin`], in pixels of the picture.
 pub fn placed(camera: &Camera, origin: [usize; 2], zoom: f64) -> Camera {
-    let at = |c: f64, o: usize| (c + 0.5 - o as f64) * zoom - 0.5;
+    let at = |c: f64, o: usize| (c + 0.5) * zoom - 0.5 - o as f64;
     Camera { f: camera.f * zoom, cx: at(camera.cx, origin[0]), cy: at(camera.cy, origin[1]), ..*camera }
 }
 

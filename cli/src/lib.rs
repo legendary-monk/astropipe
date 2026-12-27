@@ -1,6 +1,6 @@
 //! Runs a full session on a computer. The web app does the same with browser workers.
 
-use astro_core::analyse::{Analysis, analyse};
+use astro_core::analyse::{Analysis, Star, analyse};
 use astro_core::calibrate::{Calibration, Kind, Master};
 use astro_core::frame::Frame;
 use astro_core::import::photo;
@@ -8,6 +8,9 @@ use astro_core::linear::Linear;
 use astro_core::register::Plan;
 use astro_core::session::{Job, Mode, Piece, Settings, Survey};
 use astro_core::stack::Pass;
+use astro_core::starmap::detect::Plate;
+use astro_core::starmap::hints::Hints;
+use astro_core::starmap::{self, Problem, Solution, catalogue};
 use rayon::prelude::*;
 
 /// Supplies the bytes of one photo. Called several times per photo.
@@ -24,6 +27,8 @@ pub struct Session {
     pub plan: Plan,
     /// What the automatic mode has found.
     pub mode: Mode,
+    /// Stars of the photo that sets the geometry.
+    pub reference: Vec<Star>,
 }
 
 /// Joins calibration photos. Each entry holds the kind and the bytes of one file.
@@ -129,5 +134,29 @@ pub fn run(
     for piece in pieces {
         planes.iter_mut().zip(piece.planes(&job, &area).1).for_each(|(plane, part)| plane.extend(part));
     }
-    Ok(Session { linear: job.finish(&area, planes), mode: job.mode, plan: job.plan })
+    let reference = std::mem::take(&mut measured[job.plan.reference].stars);
+    Ok(Session { linear: job.finish(&area, planes), mode: job.mode, reference, plan: job.plan })
+}
+
+/// Finds where the stack points on the sky. `first` holds the bytes of one photo of the session.
+pub fn sky(session: &Session, first: &[u8]) -> Result<Solution, String> {
+    let linear = &session.linear;
+    let (mut spots, ground) = Plate::of(linear).stars();
+    if linear.trails {
+        // The stack shows lines, but one photo shows stars.
+        let size = [linear.width as f64, linear.height as f64];
+        let sky = |s: &&Star| ground.as_ref().is_none_or(|g| !g.hides(s.x as f64 / size[0], s.y as f64 / size[1]));
+        spots = session.reference.iter().filter(sky).map(|s| [s.x as f64, s.y as f64, s.flux as f64]).collect();
+    }
+    let camera = starmap::placed(&session.plan.camera, linear.origin, 1.0);
+    let mut hints = Hints::read(first);
+    // The position in the header belongs to a photo, not to the stack.
+    hints.solved = None;
+    hints.time = hints.time.or_else(|| session.plan.source.meta.taken_at.clone());
+    let find = |deep| starmap::find(&spots, [linear.width, linear.height], Some(camera), &hints, ground.clone(), deep);
+    match find(None) {
+        Err(Problem::NeedsDeep) => find(Some(catalogue::DEEP)),
+        found => found,
+    }
+    .map_err(|e| e.to_string())
 }

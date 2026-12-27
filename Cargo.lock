@@ -81,6 +81,7 @@ dependencies = [
  "astro-core",
  "astro-synth",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

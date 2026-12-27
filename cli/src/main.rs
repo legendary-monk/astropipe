@@ -6,7 +6,9 @@ use astro_core::calibrate::Kind;
 use astro_core::edit::{Edit, Look};
 use astro_core::export;
 use astro_core::session::{Mode, Rejection};
-use astro_pipe::{Options, calibration, run};
+use astro_core::starmap::Solution;
+use astro_core::starmap::chart::Chart;
+use astro_pipe::{Options, calibration, run, sky};
 
 const USAGE: &str = "\
 Usage: astro-pipe INPUT... [OPTIONS]
@@ -32,7 +34,11 @@ Editing:
   --colour V         0 to 1, default 0.5
   --noise V          0 to 1, default 0.5
   --stars V          0 to 1, default 0.5
-  --land V           brightness of the landscape, 0 to 1, default 0.5";
+  --land V           brightness of the landscape, 0 to 1, default 0.5
+
+Star map:
+  --map              find the place on the sky and write NAME-map.json: the position, constellations,
+                     named stars, nebulae and a grid in pixels";
 
 fn main() {
     if let Err(e) = start() {
@@ -47,6 +53,7 @@ fn start() -> Result<(), String> {
     let mut look = Look::default();
     let mut options = Options::default();
     let mut calibrators = Vec::new();
+    let mut map = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -91,6 +98,10 @@ fn start() -> Result<(), String> {
             }
             "--comet" => {
                 options.settings.comet = true;
+                continue;
+            }
+            "--map" => {
+                map = true;
                 continue;
             }
             "--dark" | "--bias" | "--flat" => {
@@ -148,6 +159,20 @@ fn start() -> Result<(), String> {
         }
     }
 
+    if map {
+        // A stack without a map is still a good stack.
+        match sky(&session, &read(&files[session.plan.reference])?) {
+            Ok(found) => {
+                let chart = found.chart();
+                let path = with_end(&name, "-map.json");
+                let text = serde_json::json!({ "solution": found, "chart": chart }).to_string();
+                std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+                describe(&found, &chart);
+            }
+            Err(e) => eprintln!("No star map. {e}"),
+        }
+    }
+
     let began = Instant::now();
     let fits = export::fits(&session.linear);
     let linear = export::tiff32(&session.linear);
@@ -173,6 +198,28 @@ fn start() -> Result<(), String> {
     files.and(picture)?;
     eprintln!("Edited in {:.1} s: {}.jpg, .tif, .fits, -linear.tif", began.elapsed().as_secs_f32(), name.display());
     Ok(())
+}
+
+fn describe(s: &Solution, chart: &Chart) {
+    let [ra, dec] = s.centre;
+    let minutes = (ra * 4.0).round() as i32;
+    eprintln!(
+        "Star map: centre {} h {:02} min, {dec:+.2} degrees, field {:.1} x {:.1} degrees, {:.1} arcsec per pixel{}",
+        minutes / 60 % 24,
+        minutes % 60,
+        s.field[0],
+        s.field[1],
+        s.scale,
+        if s.mirrored { ", mirrored" } else { "" },
+    );
+    eprintln!("  {} of {} stars match, error {:.2} pixels", s.matched, s.tested, s.rms);
+    let shown = chart.constellations.iter().filter(|c| c.part > 0.2);
+    let names: Vec<String> = shown.map(|c| format!("{} ({:.0} %)", c.latin, 100.0 * c.part)).collect();
+    eprintln!("  Constellations: {}", names.join(", "));
+    let planets: Vec<&str> = chart.planets.iter().map(|p| p.name.as_str()).collect();
+    if !planets.is_empty() {
+        eprintln!("  Planets: {}", planets.join(", "));
+    }
 }
 
 fn with_end(name: &Path, end: &str) -> PathBuf {

@@ -1,8 +1,9 @@
 // Runs the WebAssembly core. The same worker file serves two jobs: measuring and stacking
 // photos (several workers), and editing the finished stack (one worker).
-import init, { Calibrator, Darkroom, Easel, Engine, Inbox, Master, Raw, Table, covered_area, memory_bytes } from "./pkg/astro_wasm.js";
+import init, { Calibrator, Darkroom, Easel, Engine, Inbox, Master, Raw, SkyFinder, Table, covered_area, memory_bytes, sky_chart, sky_hints } from "./pkg/astro_wasm.js";
 import type { InitOutput, Span } from "./pkg/astro_wasm.js";
 import type { Reply, Request } from "./rpc";
+import type { SkyChart, SkySolution } from "./starmap";
 
 let wasm: InitOutput;
 let engine: Engine;
@@ -99,6 +100,17 @@ async function restore(dir: string, name: string, count: number, part: (i: numbe
     }
   } finally {
     file.close();
+  }
+}
+
+/** A small text file, or nothing when it does not exist. */
+async function text(dir: string, name: string): Promise<string | undefined> {
+  try {
+    const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir);
+    return await (await (await folder.getFileHandle(name)).getFile()).text();
+  } catch (e) {
+    if ((e as Error).name === "NotFoundError") return undefined;
+    throw e;
   }
 }
 
@@ -229,6 +241,8 @@ const api = {
 
   /** Opens one picture and saves it like a finished stack. */
   async importPicture(dir: string, file: Blob, side: number): Promise<Finished & { frames: number }> {
+    const hints = sky_hints(new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer()));
+    await save(dir, "hints.json", 1, () => new TextEncoder().encode(hints));
     const inbox = new Inbox(file.size);
     view(inbox.span()).set(new Uint8Array(await file.arrayBuffer()));
     const { out, header, small } = await keep(dir, Master.open(inbox), side);
@@ -259,6 +273,46 @@ const api = {
     const bytes = kind === "fits" || kind === "tiff32" ? master[kind]() : master.edit()[kind](look);
     return bytes.buffer as ArrayBuffer;
   },
+
+  // ------------------------------------------------------------------- star map
+  /** Finds out where the picture points on the sky and saves the answer next to it. `header` is the
+   *  master header. `measured` is the folder of the measurement, for star trails. Needs a fresh worker,
+   *  because it reads the full picture. */
+  async findSky(dir: string, header: string, measured?: string): Promise<SkySolution> {
+    const old = await text(dir, "sky.json");
+    if (old) return JSON.parse(old) as SkySolution;
+    const { width, height, planes = 6, trails } = JSON.parse(header) as { width: number; height: number; planes?: number; trails?: boolean };
+    const plan = await text(dir, "plan.json");
+    const job = plan ? (JSON.parse(plan) as { plan: { camera: object; reference: number; out?: { zoom: number } } }).plan : undefined;
+    const finder = new SkyFinder(header);
+    const file = await open(dir, "master.bin");
+    try {
+      for (const i of [0, 1, 2, 6].filter((i) => i < planes)) {
+        const plane = view(finder.plane());
+        if (file.read(plane, { at: i * width * height * 4 }) !== plane.length) throw new Error("A saved file is incomplete.");
+        finder.add(i);
+      }
+    } finally {
+      file.close();
+    }
+    const list = trails && job && measured ? await text(measured, "analyses.json") : undefined;
+    finder.detect(list && JSON.stringify((JSON.parse(list) as unknown[])[job!.reference]));
+    const hints = (await text(dir, "hints.json")) ?? "{}";
+    const find = (deep?: Uint8Array) =>
+      JSON.parse(finder.find(job && JSON.stringify(job.camera), job?.out?.zoom ?? 1, hints, deep)) as { solution?: SkySolution; problem?: string; text?: string };
+    let found = find();
+    if (found.problem === "needs_deep") {
+      const more = await fetch(new URL("./pkg/stars-deep.bin", import.meta.url));
+      if (more.ok) found = find(new Uint8Array(await more.arrayBuffer()));
+    }
+    finder.free();
+    if (!found.solution) throw new Error(found.text);
+    const bytes = new TextEncoder().encode(JSON.stringify(found.solution));
+    await save(dir, "sky.json", 1, () => bytes);
+    return found.solution;
+  },
+  /** Everything that the star map draws. */
+  skyChart: (solution: SkySolution): SkyChart => JSON.parse(sky_chart(JSON.stringify(solution))) as SkyChart,
   memory: (): number => memory_bytes(),
 };
 
