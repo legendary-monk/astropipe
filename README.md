@@ -106,4 +106,4 @@ npm run dev --prefix web    # local web app
 cargo run --release -p astro-pipe -- FOLDER_OR_FILES... -o result
 ```
 
-Writes `result.jpg`, `result.tif` (16-bit), `result.fits` and `result-linear.tif` (linear stack, 32-bit). `--help` lists the options.
+Writes `result.jpg`, `result.tif` (16-bit), `result.fits` and `result-linear.tif` (linear stack, 32-bit). `--help` lists the options. `--map` finds the place on the sky and writes `result-map.json` with constellations, stars and nebulae ([docs/starmap.md](docs/starmap.md)).
