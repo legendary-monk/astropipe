@@ -164,7 +164,7 @@ impl View {
 }
 
 /// Solves random fields. Returns the parts that are right and wrong, and the longest time.
-fn rate(name: &str, view: &View, count: usize, deep: bool, seed: u64) -> (f64, usize) {
+fn rate(name: &str, view: &View, count: usize, deep: bool, seed: u64, hint: bool) -> (f64, usize) {
     let mut rng = Rng::new(seed);
     let full = catalogue::load(Some(catalogue::DEEP)).unwrap();
     let sky = Sky::new(&full, &mut rng);
@@ -176,7 +176,9 @@ fn rate(name: &str, view: &View, count: usize, deep: bool, seed: u64) -> (f64, u
         let spots = view.photo(&sky, &truth, &mut rng);
         let began = Instant::now();
         let solver = Solver { stars: &stars, deep, size: view.size, spots: &spots };
-        let found = solver.run(&Known::default());
+        // The focal length of a file is a rounded number.
+        let focal = hint.then(|| truth.focal * (1.0 + 0.04 * (rng.uniform() - 0.5)));
+        let found = solver.run(&Known { focal, ..Known::default() });
         times.push(began.elapsed().as_secs_f64());
         let Outcome::Found(fit) = found else { continue };
         // The largest error over the picture, for real positions of the sky.
@@ -264,7 +266,7 @@ fn finds_the_place_of_a_photo() {
         (View { diagonal: 75.0, mirrored: true, ..HARD }, 9),
         (View { diagonal: 28.0, size: [3000.0, 4000.0], ..PHONE }, 10),
     ] {
-        let (right, wrong) = rate("test", &view, 10, false, 5);
+        let (right, wrong) = rate("test", &view, 10, false, 5, false);
         assert!(right >= least as f64 / 10.0 && wrong == 0);
     }
 }
@@ -374,15 +376,17 @@ fn finds_nothing_where_no_sky_is() {
 #[ignore]
 fn table() {
     let n: usize = std::env::var("N").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    // Beginnings of names, for a part of the table.
     let pick = std::env::var("ONLY").unwrap_or_default();
     let run = |name: &str, view: View, deep: bool| {
-        if name.contains(&pick) {
-            rate(name, &view, n, deep, 11);
+        if pick.split('|').any(|p| name.starts_with(p)) {
+            rate(name, &view, if deep { n / 2 } else { n }, deep, 2027, name.contains("focal"));
         }
     };
     for diagonal in [120.0, 100.0, 75.0, 50.0, 30.0, 20.0, 12.0] {
         run(&format!("clean {diagonal}"), View { diagonal, ..PHONE }, false);
         run(&format!("hard {diagonal}"), View { diagonal, ..HARD }, false);
+        run(&format!("hard, focal {diagonal}"), View { diagonal, ..HARD }, false);
     }
     for diagonal in [12.0, 8.0, 6.0, 5.0] {
         run(&format!("deep clean {diagonal}"), View { diagonal, ..PHONE }, true);
@@ -397,8 +401,8 @@ fn table() {
     run("few 20", View { most: 40, diagonal: 20.0, ..PHONE }, false);
     run("lamps 75", View { land: 0.7, ..PHONE }, false);
     run("bad list 75", View { wrong: 1.0, missing: 0.4, ..PHONE }, false);
-    if "nonsense".contains(&pick) {
-        false_answers(3 * n, false, 7);
-        false_answers(n, true, 8);
+    if pick.split('|').any(|p| "nonsense".starts_with(p)) {
+        false_answers(2 * n, false, 7);
+        false_answers(n / 4, true, 8);
     }
 }

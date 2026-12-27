@@ -145,7 +145,7 @@ mod tests {
         for (name, ra, dec, mag) in known {
             let v = direction(ra, dec);
             let s = stars.iter().max_by(|a, b| dot(a.at(), v).total_cmp(&dot(b.at(), v))).unwrap();
-            assert!(dot(s.at(), v) > 1.0 - 1e-8 && (s.mag - mag).abs() < 0.04, "{name} {}", s.mag);
+            assert!(distance2(s.at(), v) < 1e-9 && (s.mag - mag).abs() < 0.04, "{name} {}", s.mag);
         }
     }
 

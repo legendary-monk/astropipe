@@ -17,6 +17,8 @@ use crate::geometry::{Camera, M3, V3, apply, apply_inverse, dot, multiply, rotat
 /// Number of stars that a field of average size shows of the triangle stars, and of the test stars.
 const CORNERS: usize = 20;
 const TESTS: usize = 60;
+/// More of both, for a known focal length. It takes too long for all focal lengths.
+const DEEPER: f64 = 1.5;
 /// The same for the stars of the picture. Fewer, because the brightest ones are most certain.
 const SPOTS: usize = 16;
 /// Radius of a circle with the area of the field.
@@ -28,7 +30,7 @@ const STEP: f64 = 1.045;
 /// Each table of triangles serves fields whose sizes differ by this much.
 const BAND: f64 = 1.4;
 /// Triangles tried for one focal length.
-const TRIANGLES: usize = 500;
+const TRIANGLES: usize = 600;
 /// An answer with a smaller error than this part of the picture is final. A larger error can mean that the
 /// refinement of a wide field stopped at stars next to the true ones, so other triangles get a chance.
 const FIRM: f64 = 0.0006;
@@ -171,14 +173,14 @@ impl Grid {
 
 impl Table {
     /// `field` is the size of the field in radians: the root of its area.
-    fn new(stars: &[Light], field: f64, tolerance: f64, near: Option<(V3, f64)>) -> Table {
+    fn new(stars: &[Light], field: f64, tolerance: f64, near: Option<(V3, f64)>, depth: f64) -> Table {
         let radius = 2.0 * (CIRCLE * field / 2.0).min(1.0).sin();
         let inside = |v: V3| near.is_none_or(|(c, r)| distance2(c, v) < r * r);
         // Far more than the selection needs, also where the sky has few stars.
-        let enough = (5.0 * TESTS as f64 * 4.0 * std::f64::consts::PI / (field * field)) as usize;
+        let enough = (5.0 * depth * TESTS as f64 * 4.0 * std::f64::consts::PI / (field * field)) as usize;
         let lights = || stars.iter().take(enough).map(Light::at).enumerate().filter(|(_, v)| inside(*v));
-        let tests = select(lights(), radius, TESTS);
-        let corners = select(tests.iter().map(|&i| (i, stars[i].at())), radius, CORNERS);
+        let tests = select(lights(), radius, (depth * TESTS as f64) as usize);
+        let corners = select(tests.iter().map(|&i| (i, stars[i].at())), radius, (depth * CORNERS as f64) as usize);
         let corners: Vec<Light> = corners.into_iter().map(|i| stars[i]).collect();
         let mut out = Table {
             tests: Sphere::new(tests.iter().map(|&i| (i, stars[i].at())), tolerance),
@@ -279,7 +281,7 @@ impl Solver<'_> {
         let mut tried = 0;
         let lens = Camera { f: 1.0, cx: self.size[0] / 2.0 - 0.5, cy: self.size[1] / 2.0 - 0.5, k1: 0.0, k2: 0.0 };
         if let Some(c) = known.camera {
-            let found = self.scan(&[c], known, true, &mut tried);
+            let found = self.scan(&[c], known, true, DEEPER, &mut tried);
             if let Some(fit) = found {
                 return Outcome::Found(Box::new(fit));
             }
@@ -300,14 +302,19 @@ impl Solver<'_> {
             // The main catalogue has about one star in a square degree.
             lenses.retain(|c| field(c, self.size).to_degrees() > 6.0);
         }
-        match self.scan(&lenses, known, false, &mut tried) {
+        let mut fit = self.scan(&lenses, known, false, 1.0, &mut tried);
+        if fit.is_none() && known.focal.is_some() {
+            lenses.retain(|c| (c.f / first).ln().abs() < 0.12);
+            fit = self.scan(&lenses, known, false, DEEPER, &mut tried);
+        }
+        match fit {
             Some(fit) => Outcome::Found(Box::new(fit)),
             None => Outcome::Nothing(!self.deep),
         }
     }
 
     /// Tries all cameras. The exact camera of a session allows small tolerances.
-    fn scan(&self, cameras: &[Camera], known: &Known, exact: bool, tried: &mut usize) -> Option<Fit> {
+    fn scan(&self, cameras: &[Camera], known: &Known, exact: bool, depth: f64, tried: &mut usize) -> Option<Fit> {
         let mut tables: std::collections::HashMap<i32, Table> = Default::default();
         let mut best: Option<Fit> = None;
         let mut again = 0;
@@ -324,6 +331,7 @@ impl Solver<'_> {
                         middle,
                         if exact { 0.004 } else { 0.005 + 0.004 * size.min(1.0) } * middle,
                         near,
+                        depth,
                     )
                 });
                 let done = self.guess(camera, size, table, part.clone(), exact, tried, &mut |fit| {
