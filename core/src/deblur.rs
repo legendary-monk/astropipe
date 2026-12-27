@@ -512,6 +512,7 @@ struct Work<'a, B> {
     burnt: B,
     w: usize,
     h: usize,
+    place: [usize; 4],
     kernels: Kernels,
     /// Sky level in blocks of [`CELL`] pixels.
     level: Planes,
@@ -531,23 +532,25 @@ struct Tile {
 }
 
 impl Shape {
-    /// `scale` is the number of pixels of the full picture per pixel. See [`Self::measure`] for the rest.
+    /// `place` is the position of the first pixel in the whole picture, and its size. `scale` is the number of
+    /// pixels of the full picture per pixel. See [`Self::measure`] for the rest.
     pub fn sharpen(
         &self,
         rgb: &Planes,
         sigma: &Planes,
         burnt: impl Fn(usize) -> bool + Sync,
         w: usize,
-        h: usize,
+        place: [usize; 4],
         scale: usize,
     ) -> Change {
+        let h = rgb[0].len() / w.max(1);
         let mut level: Planes = Default::default();
         let cols = w.div_ceil(CELL);
         for c in 0..3 {
             level[c] = open_levels(&rgb[c], &burnt, w, h);
         }
         let kernels = Kernels::new(self, scale);
-        let mut work = Work { rgb, sigma, burnt, w, h, kernels, level, cols, calm: [1.0; 3] };
+        let mut work = Work { rgb, sigma, burnt, w, h, place, kernels, level, cols, calm: [1.0; 3] };
         let (across, down) = (w.div_ceil(TILE), h.div_ceil(TILE));
         // The quietest tiles show the noise of a step. This covers any relation between the pixels.
         let sample = (across * down / 200).max(1);
@@ -627,8 +630,9 @@ impl<B: Fn(usize) -> bool + Sync> Work<'_, B> {
     /// Pixels outside of the picture repeat its edge.
     fn read(&self, tx: usize, ty: usize) -> Tile {
         let (side, m, w, h) = (self.side(), self.margin(), self.w, self.h);
-        let middle = |t: usize, n: usize| ((t * TILE + TILE / 2) as f32 / n as f32).min(1.0);
-        let kernels = self.kernels.at(middle(tx, w), middle(ty, h));
+        let [left, top, wide, high] = self.place;
+        let middle = |t: usize, from: usize, n: usize| (from + t * TILE + TILE / 2) as f32 / n as f32;
+        let kernels = self.kernels.at(middle(tx, left, wide), middle(ty, top, high));
         let rows = self.level[0].len() / self.cols;
         let place = |p: usize, n: usize| {
             let t = ((p as f32 + 0.5) / CELL as f32 - 0.5).clamp(0.0, (n - 1) as f32);
