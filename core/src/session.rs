@@ -16,7 +16,7 @@ use crate::landscape::ground::{Ground, View};
 use crate::landscape::trails::{Finish, Light};
 use crate::landscape::{Cues, Problem, SkyMask, Stroke, Tripod, demosaic, mask, relevel};
 use crate::linear::{Linear, Rect, covered_area};
-use crate::register::{Plan, Reject, plan};
+use crate::register::{Kind, Plan, Reject, plan};
 use crate::skymap::cell_size;
 use crate::stack::{CLIP, FEW, Pass, Strip};
 use crate::streaks::{self, Streak};
@@ -63,11 +63,19 @@ pub struct Settings {
     pub strokes: Vec<Stroke>,
 }
 
-/// Sums over all measured photos.
-#[derive(Default)]
-pub struct Survey {
+/// Sums over all measured photos of one size and colour layout.
+#[derive(Clone, Default)]
+pub struct Sums {
+    pub kind: Kind,
     pub sensor: SensorStats,
     pub cues: Cues,
+}
+
+/// Sums over all measured photos. A photo of another size has its own sums, because only the sums of
+/// the photos in the stack must count.
+#[derive(Default)]
+pub struct Survey {
+    pub parts: Vec<Sums>,
 }
 
 impl Survey {
@@ -80,20 +88,30 @@ impl Survey {
 
     /// The part of [`Survey::add`] that needs the sums.
     pub fn join(&mut self, frame: &Frame, residual: &Residual, i: usize, count: usize) {
-        self.sensor.add(residual);
-        if self.cues.cols == 0 {
-            self.cues = Cues::new(frame.width, frame.height);
-        }
-        self.cues.add(frame, i, count);
+        let kind = (frame.width, frame.height, frame.source.pattern);
+        let k = self.parts.iter().position(|p| p.kind == kind).unwrap_or_else(|| {
+            let cues = Cues::new(frame.width, frame.height);
+            self.parts.push(Sums { kind, sensor: SensorStats::default(), cues });
+            self.parts.len() - 1
+        });
+        self.parts[k].sensor.add(residual);
+        self.parts[k].cues.add(frame, i, count);
     }
 
-    pub fn merge(&mut self, other: &Survey) {
-        self.sensor.merge(&other.sensor);
-        if self.cues.cols == 0 {
-            self.cues = other.cues.clone();
-        } else {
-            self.cues.merge(&other.cues);
+    pub fn merge(&mut self, other: Survey) {
+        for part in other.parts {
+            if let Some(own) = self.parts.iter_mut().find(|p| p.kind == part.kind) {
+                own.sensor.merge(&part.sensor);
+                own.cues.merge(&part.cues);
+            } else {
+                self.parts.push(part);
+            }
         }
+    }
+
+    /// The sums of the most common kind, by the same rule as [`crate::register::plan`].
+    pub fn common(self) -> Sums {
+        self.parts.into_iter().max_by_key(|p| (p.sensor.frames, p.kind)).unwrap_or_default()
     }
 }
 
@@ -116,6 +134,8 @@ pub struct Job {
     /// Missing in [`Mode::Sky`].
     pub land: Option<Land>,
     pub streaks: Vec<Vec<Streak>>,
+    /// Mean sky brightness of the session in camera coordinates. Missing in [`Mode::Sky`].
+    pub level: Option<[Field; 3]>,
 }
 
 /// Rounds to whole pieces of the coverage map and of the sky model.
@@ -146,8 +166,10 @@ impl Job {
         if settings.equal {
             plan.frames.iter_mut().flatten().for_each(|p| p.weight = 1.0);
         }
-        let mut job = Job { plan, mode: Mode::Sky, settings: settings.clone(), land: None, streaks: Vec::new() };
-        if settings.mode != Mode::Sky && cues.cols > 0 {
+        let mut job =
+            Job { plan, mode: Mode::Sky, settings: settings.clone(), land: None, streaks: Vec::new(), level: None };
+        let fits = cues.cols > 0 && Cues::new(job.plan.width, job.plan.height).same_grid(cues);
+        if settings.mode != Mode::Sky && fits {
             let tripod = Tripod::new(&job.plan);
             let mask = Problem::new(cues, &chosen, &job.plan, &tripod).solve(&settings.strokes);
             let sure = mask.has_ground() && (mask.confidence >= mask::TRUST || settings.mode != Mode::Auto);
@@ -166,6 +188,7 @@ impl Job {
             let found: Vec<Vec<Streak>> = chosen.iter().map(|a| a.streaks.clone()).collect();
             streaks::vet(&found, &job.plan)
         };
+        job.level = job.land.as_ref().map(|_| compose::mean_level(&job.plan));
         Ok(job)
     }
 
@@ -177,6 +200,9 @@ impl Job {
     pub fn defects(&self, sensor: SensorStats) -> Defects {
         let (plan, developed) = (&self.plan, self.plan.source.meta.developed);
         let reach = if developed { BLOB } else { 2 };
+        if sensor.width != plan.width || sensor.sum.len() != plan.width * plan.height {
+            return Defects::default();
+        }
         let mut defects = sensor.finish(plan.moving(), plan.certainty(), plan.rounded(), reach);
         if developed {
             // Lamps and still stars look the same as these spots.
@@ -266,7 +292,8 @@ impl Job {
         let variance =
             [0, 1, 2].map(|c| rgb[c].iter().zip(&weight).map(|(v, n)| grain[c].variance(*v, 0.9) / n).collect());
         let alpha = compose::matte(&land.mask, &rgb, w, h);
-        (rgb, alpha, compose::mean_level(plan), variance)
+        let level = self.level.clone().unwrap_or_else(|| compose::mean_level(plan));
+        (rgb, alpha, level, variance)
     }
 
     fn finish_landscape(&self, out: &mut Linear, land: &Land, ground: [Vec<f32>; 2]) {
@@ -361,8 +388,6 @@ pub struct Piece {
     pub y1: usize,
     sky: Option<Strip>,
     ground: Option<Ground>,
-    /// Mean sky brightness of the session.
-    mean: Option<[Field; 3]>,
 }
 
 impl Piece {
@@ -373,7 +398,6 @@ impl Piece {
             y1,
             sky: (!trails).then(|| Strip::new(&job.plan, y0, y1)),
             ground: job.land.as_ref().map(|_| Ground::new(&job.plan, y0, y1, trails)),
-            mean: job.land.as_ref().map(|_| compose::mean_level(&job.plan)),
         }
     }
 
@@ -398,7 +422,7 @@ impl Piece {
     pub fn visit_ground(&mut self, job: &Job, frame: &Frame, i: usize, pass: Pass) {
         let plan = &job.plan;
         let Ok(place) = &plan.frames[i] else { return };
-        if let (Some(ground), Some(land), Some(mean)) = (&mut self.ground, &job.land, &self.mean)
+        if let (Some(ground), Some(land), Some(mean)) = (&mut self.ground, &job.land, &job.level)
             && let Some(extra) = compose::excess(plan, i, mean)
         {
             let rank = plan.rank[i];

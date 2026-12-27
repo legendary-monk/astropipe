@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyse::median;
 use crate::frame::Frame;
+use crate::register::Kind as Layout;
 use crate::skymap::SkyMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +123,8 @@ pub struct Calibration {
     dark: Option<(Option<f32>, Option<u32>)>,
     /// Light loss of the flat on a coarse grid.
     share: SkyMap,
+    /// Width, height and colour layout.
+    layout: Layout,
 }
 
 impl Calibration {
@@ -134,7 +137,7 @@ impl Calibration {
             return Err("The calibration photos have different sizes.".into());
         }
         let (width, height, pattern) = kind(first);
-        let mut out = Self::default();
+        let mut out = Self { layout: kind(first), ..Self::default() };
         if dark.count > 0 {
             out.dark = Some((dark.exposure_s, dark.iso));
             out.offset = dark.finish();
@@ -154,10 +157,13 @@ impl Calibration {
         self.offset.is_empty() && self.gain.is_empty()
     }
 
+    fn fits(&self, frame: &Frame) -> bool {
+        self.layout == (frame.width, frame.height, frame.source.pattern)
+    }
+
     /// Reason why the dark frames do not fit to a photo.
     pub fn mismatch(&self, frame: &Frame) -> Option<&'static str> {
-        let size = self.offset.len().max(self.gain.len());
-        if size > 0 && size != frame.data.len() {
+        if !self.is_empty() && !self.fits(frame) {
             return Some("The calibration photos have a different size.");
         }
         let (exposure, iso) = self.dark?;
@@ -177,6 +183,9 @@ impl Calibration {
 
     /// Corrects a photo in place. Does nothing when the size is different.
     pub fn apply(&self, frame: &mut Frame) {
+        if !self.fits(frame) {
+            return;
+        }
         if self.offset.len() == frame.data.len() {
             // Saturated in the photo means saturated, also after the dark is subtracted.
             frame.data.iter_mut().zip(&self.offset).for_each(|(v, o)| *v = if *v >= 0.999 { *v } else { *v - o });
@@ -202,6 +211,7 @@ impl Calibration {
             gain: self.gain.len(),
             dark: self.dark,
             share: self.share.clone(),
+            layout: self.layout,
         });
         let head = head.unwrap_or_default();
         let mut out = Vec::with_capacity(4 + head.len() + 4 * (self.offset.len() + self.gain.len()));
@@ -223,6 +233,7 @@ impl Calibration {
             gain,
             dark: head.dark,
             share: head.share,
+            layout: head.layout,
         })
     }
 }
@@ -233,6 +244,7 @@ struct Head {
     gain: usize,
     dark: Option<(Option<f32>, Option<u32>)>,
     share: SkyMap,
+    layout: Layout,
 }
 
 /// Light loss per colour in cells of about 1/16 of the width.

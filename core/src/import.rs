@@ -48,6 +48,8 @@ pub fn photo(bytes: Vec<u8>) -> Result<Frame, String> {
     match image::guess_format(&bytes).ok() {
         Some(ImageFormat::Jpeg | ImageFormat::Png) => picture(&bytes).map(mosaic),
         Some(ImageFormat::Tiff) if !is_raw(&bytes) => picture(&bytes).map(mosaic),
+        // Some editors add the marks of a RAW file to finished pictures.
+        Some(ImageFormat::Tiff) => decode(bytes.clone()).or_else(|e| picture(&bytes).map(mosaic).map_err(|_| e)),
         _ => decode(bytes),
     }
 }
@@ -346,9 +348,13 @@ impl<'a> Fits<'a> {
         let row = |y: usize| if flip { h - 1 - y } else { y };
         let mut data: Vec<f32> = (0..w * h).map(|i| self.value(zero, scale, row(i / w) * w + i % w)).collect();
         let top = data.iter().copied().filter(|v| v.is_finite()).fold(0f32, f32::max);
-        let white = [1.0, 255.0, 4095.0, 16383.0, 65535.0].into_iter().find(|f| top <= *f).unwrap_or(top);
-        // Cameras with 12 or 14 bits usually fill 16 bits, and only a bright star shows it.
-        let white = if self.bits == 16 { 65535.0 } else { white };
+        // The same for all photos of a session. The brightest pixel of a photo tells little: cameras with
+        // 12 or 14 bits usually fill 16 bits, and only a bright star shows it.
+        let white = match self.bits {
+            8 => 255.0,
+            _ if self.bits < 0 && top <= 1.5 => 1.0,
+            _ => f32::max(65535.0, top),
+        };
         data.iter_mut().for_each(|v| *v /= white);
         let text = |k: &str| self.cards.get(k).cloned();
         let meta = Meta {

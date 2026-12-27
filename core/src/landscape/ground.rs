@@ -62,7 +62,7 @@ impl Ground {
             if p < 0 {
                 p & 1
             } else if p >= n {
-                n - 2 + (p & 1)
+                n - 2 + ((p - n) & 1)
             } else {
                 p
             }

@@ -3,12 +3,12 @@
 
 use astro_core::analyse::Analysis;
 use astro_core::calibrate::{Calibration, Kind};
-use astro_core::defects::Defects;
+use astro_core::defects::{Defects, SensorStats};
 use astro_core::edit::{Edit, Look, Preview};
 use astro_core::frame::Frame;
 use astro_core::landscape::Cues;
 use astro_core::linear::{Linear, Rect};
-use astro_core::session::{Job, Piece, Settings, Survey};
+use astro_core::session::{Job, Piece, Settings, Sums, Survey};
 use astro_core::stack::Pass;
 use astro_core::{calibrate, export, import};
 use wasm_bindgen::prelude::*;
@@ -176,33 +176,43 @@ impl Engine {
         json(&self.survey.add(&raw.0, i, count))
     }
 
-    pub fn stats_frames(&self) -> u32 {
-        self.survey.sensor.frames
+    /// Number of different photo sizes. Each one has its own sums.
+    pub fn stats_parts(&self) -> usize {
+        self.survey.parts.len()
     }
 
-    pub fn stats_width(&self) -> usize {
-        self.survey.sensor.width
+    /// Number of photos, width, height and the four colours of the pattern.
+    pub fn stats_head(&self, part: usize) -> Vec<u32> {
+        let Sums { kind: (w, h, pattern), sensor, .. } = &self.survey.parts[part];
+        [sensor.frames, *w as u32, *h as u32].into_iter().chain(pattern.map(u32::from)).collect()
     }
 
-    pub fn stats_sum(&mut self) -> Span {
-        span(&mut self.survey.sensor.sum)
+    pub fn stats_sum(&mut self, part: usize) -> Span {
+        span(&mut self.survey.parts[part].sensor.sum)
     }
 
     /// Coarse picture of the session, for the search of a landscape.
-    pub fn stats_cues(&self) -> Vec<f32> {
-        self.survey.cues.to_values()
+    pub fn stats_cues(&self, part: usize) -> Vec<f32> {
+        self.survey.parts[part].cues.to_values()
     }
 
     pub fn clear_stats(&mut self) {
         self.survey = Survey::default();
     }
 
-    /// Adds the sums of another worker, or saved sums.
-    pub fn merge_stats(&mut self, width: usize, frames: u32, sum: Vec<f32>, cues: &[f32]) -> Outcome<()> {
-        let mut other = Survey::default();
-        (other.sensor.width, other.sensor.frames, other.sensor.sum) = (width, frames, sum);
-        other.cues = Cues::from_values(cues).ok_or_else(|| fail("The saved measurement is damaged"))?;
-        self.survey.merge(&other);
+    /// Keeps only the sums of the most common size, which is the size of the stack.
+    pub fn settle_stats(&mut self) {
+        self.survey.parts = vec![std::mem::take(&mut self.survey).common()];
+    }
+
+    /// Adds the sums of another worker, or saved sums. `head` is from [`Engine::stats_head`].
+    pub fn merge_stats(&mut self, head: &[u32], sum: Vec<f32>, cues: &[f32]) -> Outcome<()> {
+        let damaged = || fail("The saved measurement is damaged");
+        let &[frames, w, h, a, b, c, d] = head else { return Err(damaged()) };
+        let sensor = SensorStats { width: w as usize, sum, frames };
+        let cues = Cues::from_values(cues).ok_or_else(damaged)?;
+        let kind = (w as usize, h as usize, [a, b, c, d].map(|c| c as u8));
+        self.survey.merge(Survey { parts: vec![Sums { kind, sensor, cues }] });
         Ok(())
     }
 
@@ -210,13 +220,14 @@ impl Engine {
     pub fn plan(&self, analyses: &str, settings: &str) -> Outcome<String> {
         let frames: Vec<Option<Analysis>> = parse(analyses)?;
         let frames: Vec<Analysis> = frames.into_iter().map(Option::unwrap_or_default).collect();
-        json(&Job::new(&frames, &self.survey.cues, &parse::<Settings>(settings)?).map_err(fail)?)
+        let cues = self.survey.parts.first().map(|p| &p.cues).ok_or_else(|| fail("The session has no sums"))?;
+        json(&Job::new(&frames, cues, &parse::<Settings>(settings)?).map_err(fail)?)
     }
 
     /// Turns the merged statistics into the defect map.
     pub fn find_defects(&mut self, job: &str) -> Outcome<Vec<u8>> {
         let job: Job = parse(job)?;
-        Ok(job.defects(std::mem::take(&mut self.survey).sensor).to_bytes())
+        Ok(job.defects(std::mem::take(&mut self.survey).common().sensor).to_bytes())
     }
 
     /// Prepares stacking. `pieces` are the numbers of the image pieces for this worker.

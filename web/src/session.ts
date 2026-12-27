@@ -67,18 +67,19 @@ export class Runner {
       const session = await this.plan(measured, settings);
       await this.run(session, new Map(files.map((f, i) => [i, f])));
     } finally {
+      delete this.state.measuring;
       this.crew.forEach((w) => w.close());
     }
   }
 
   /** Stacks measured photos again with other settings. */
-  async again(measured: Measured, files: Map<number, File>, settings: Settings) {
+  async again(measured: Measured, files: Map<number, File>, settings: Settings, from: string) {
     try {
       this.hire(false);
       this.units = { done: 0, total: 2 * measured.files.length, start: performance.now() };
       await this.crew[0]!.call("loadStats", measured.dir);
       if (measured.calibrated) await this.calibrate(measured.dir);
-      await this.run(await this.plan(measured, settings), files);
+      await this.run(await this.plan(measured, settings, from), files);
     } finally {
       this.crew.forEach((w) => w.close());
     }
@@ -123,6 +124,8 @@ export class Runner {
   private async measure(files: File[], calibrators: Calibrator[]): Promise<Measured> {
     const began = performance.now();
     const dir = `measured-${Date.now()}`;
+    this.state.measuring = dir;
+    await saveState(this.state);
     if (calibrators.length) {
       this.report("calibrate", 0, 1, []);
       await this.crew[0]!.call("calibrate", dir, calibrators.map(({ kind, file }) => ({ kind, file, name: file.name })));
@@ -155,16 +158,16 @@ export class Runner {
 
     const [chief, ...others] = this.crew;
     for (const w of others) {
-      const s = await w.call("takeStats");
-      if (s.frames) await chief!.call("mergeStats", s.width, s.frames, s.sum, s.cues);
+      for (const s of await w.call("takeStats")) await chief!.call("mergeStats", s.head, s.sum, s.cues);
     }
     await writeFile(dir, "analyses.json", `[${analyses.join()}]`);
     await chief!.call("saveStats", dir);
-    return { dir, files: files.map(({ name, size }) => ({ name, size })), rejected, calibrated: calibrators.length > 0 };
+    const mismatch = (await Promise.all(this.crew.map((w) => w.call("mismatch")))).find((v) => v);
+    return { dir, mismatch, files: files.map(({ name, size }) => ({ name, size })), rejected, calibrated: calibrators.length > 0 };
   }
 
   /** Aligns the photos and decides how to stack them. The first worker must hold the sums. */
-  private async plan(measured: Measured, settings: Settings): Promise<Session> {
+  private async plan(measured: Measured, settings: Settings, from?: string): Promise<Session> {
     const aligning = performance.now();
     const rejected = [...measured.rejected];
     this.report("align", 0, 1, rejected);
@@ -201,15 +204,16 @@ export class Runner {
     const dir = `run-${Date.now()}`;
     await writeFile(dir, "plan.json", text);
     await writeFile(dir, "defects.bin", defects);
-    const notes = (await Promise.all(this.crew.map((w) => w.call("mismatch")))).filter((v) => v);
     const summary: Session["summary"] = { selected: measured.files.length, used: used.length, exposure, rejected, seconds: 0, mode };
-    if (notes[0]) summary.note = `Calibration not used: ${notes[0]}`;
+    if (measured.mismatch) summary.note = `Calibration not used: ${measured.mismatch}`;
+    else if (settings.mode === "sky" && settings.strokes.some((p) => !p.sky)) summary.note = "The result is Sky, so the painted landscape was not used.";
     else if (settings.mode === "landscape" && mode === "sky") summary.note = "No landscape found. The sky was stacked alone.";
     const session: Session = {
-      version: VERSION, dir, files: used, reference: plan.reference, prune: false, done: 0, slot: null, running: true, summary, settings, measured, photos,
+      version: VERSION, dir, files: used, reference: plan.reference, prune: false, done: 0, slot: null, running: true, summary, settings, measured, photos, from,
     };
     summary.seconds = this.lap();
     this.state.session = session;
+    delete this.state.measuring;
     await saveState(this.state);
     await tidy(this.state);
     return session;
@@ -243,11 +247,13 @@ export class Runner {
     const n = session.files.length;
     this.units = { done: this.units.done, total: this.units.done + 2 * n - (session.prune ? n : 0) - session.done, start: this.units.start || performance.now() };
     const stacking = performance.now();
+    // The session keeps the position of the last checkpoint, because a stop can come at any time.
+    let { prune, done: at } = session;
     for (;;) {
-      const finished = await this.pass(session, files, checkpoints);
-      if (finished && session.prune) break;
-      if (finished) [session.prune, session.done] = [true, 0];
-      else await this.checkpoint(session, share);
+      at = await this.pass(session, prune, at, files, checkpoints);
+      if (at < n) await this.checkpoint(session, prune, at, share);
+      else if (prune) break;
+      else [prune, at] = [true, 0];
     }
     this.clock("stackSeconds", stacking);
 
@@ -272,16 +278,15 @@ export class Runner {
 
     session.summary.seconds += this.lap();
     const { x, y } = JSON.parse(area) as { x: number; y: number };
-    this.state.result = { ...done, dir: session.dir, area: { x, y }, summary: session.summary, settings: session.settings, measured: session.measured, photos: session.photos };
+    this.state.result = { ...done, dir: session.dir, area: { x, y }, summary: session.summary, settings: session.settings, measured: session.measured, photos: session.photos, from: session.from };
     delete this.state.session;
     await saveState(this.state);
     await removeFiles(session.dir, (name) => /^(cells|part|defects|plan)/.test(name));
     await tidy(this.state);
   }
 
-  /** Stacks until the pass is complete (true) or a checkpoint is due (false). */
-  private async pass(session: Session, files: Map<number, File>, checkpoints: boolean): Promise<boolean> {
-    const { prune } = session;
+  /** Stacks until the pass is complete or a checkpoint is due. Returns the number of stacked photos. */
+  private async pass(session: Session, prune: boolean, from: number, files: Map<number, File>, checkpoints: boolean): Promise<number> {
     const n = session.files.length;
     const due = performance.now() + (checkpoints ? settings.checkpointSeconds * 1000 : Infinity);
     // Frames in memory at the same time. One more than the workers keeps all of them busy.
@@ -290,9 +295,13 @@ export class Runner {
     const take = () => (free.length ? Promise.resolve(free.pop()!) : new Promise<ArrayBuffer | null>((r) => queue.push(r)));
     const give = (b: ArrayBuffer) => (queue.length ? queue.shift()!(b) : void free.push(b));
 
-    let next = session.done, done = session.done;
+    // A photo that fails on its way through the workers never returns its memory, so nobody may wait for it.
+    let fail!: (e: Error) => void;
+    const failed = new Promise<never>((_, reject) => (fail = reject));
+
+    let next = from, done = from;
     this.report(prune ? "clean" : "stack", done, n, session.summary.rejected);
-    await Promise.all(this.crew.map(async (worker, k) => {
+    await Promise.race([failed, Promise.all(this.crew.map(async (worker, k) => {
       const relays: Promise<void>[] = [];
       while (next < n && performance.now() < due) {
         const { index, name } = session.files[next++]!;
@@ -307,26 +316,27 @@ export class Runner {
           }
           throw e;
         }
-        relays.push((async () => {
+        const relay = (async () => {
           for (const [j, other] of this.crew.entries()) {
             if (j !== k) pixels = await other.call("visit", index, prune, pixels);
           }
           give(pixels);
           this.units.done++;
           this.report(prune ? "clean" : "stack", ++done, n, session.summary.rejected);
-        })());
+        })();
+        relay.catch(fail);
+        relays.push(relay);
       }
       await Promise.all(relays);
-    }));
-    session.done = next;
-    return next >= n;
+    }))]);
+    return next;
   }
 
-  private async checkpoint(session: Session, share: number[][]) {
+  private async checkpoint(session: Session, prune: boolean, done: number, share: number[][]) {
     const slot = session.slot === "a" ? "b" : "a";
-    await Promise.all(this.crew.map((w, k) => w.call("saveCells", session.dir, slot, share[k]!, session.prune)));
+    await Promise.all(this.crew.map((w, k) => w.call("saveCells", session.dir, slot, share[k]!, prune)));
     const old = session.slot;
-    session.slot = slot;
+    Object.assign(session, { slot, prune, done });
     session.summary.seconds += this.lap();
     await saveState(this.state);
     if (old) await removeFiles(session.dir, (name) => name.startsWith(`cells-${old}`));

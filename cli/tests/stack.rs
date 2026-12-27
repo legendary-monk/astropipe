@@ -324,7 +324,7 @@ fn pieces_and_pauses_leave_no_mark() {
     let frames: Vec<_> = (0..14).map(|i| astro_core::decode::decode(frame_dng(&scene, i)).unwrap()).collect();
     let measured: Vec<_> = frames.iter().enumerate().map(|(i, f)| survey.add(f, i, 14)).collect();
     for mode in [Mode::Landscape, Mode::Trails] {
-        let job = Job::new(&measured, &survey.cues, &Settings { mode, ..Settings::default() }).unwrap();
+        let job = Job::new(&measured, &survey.parts[0].cues, &Settings { mode, ..Settings::default() }).unwrap();
         assert_eq!(job.mode, mode);
         let area = Rect { x: 0, y: 0, width: 1024, height: 768 };
         let result = |count: usize, pause: Option<Pass>| {
@@ -353,5 +353,46 @@ fn pieces_and_pauses_leave_no_mark() {
         assert!(whole == result(5, None), "pieces change the result");
         assert!(whole == result(3, Some(Pass::Add)), "a pause between the passes changes the result");
         assert!(whole == result(2, Some(Pass::Prune)), "a pause after the passes changes the result");
+    }
+}
+
+/// Two to four photos show little movement of the sky. The lens must not collapse to a point.
+#[test]
+fn a_few_photos_are_enough() {
+    for (count, seed) in (2..5).flat_map(|n| (0..6).map(move |s| (n, s))) {
+        let mut scene = Scene::phone(1200, 900, 1500, 100 + seed);
+        scene.satellite_rate = 0.0;
+        let s = stack(&scene, count, Options::default());
+        assert_eq!(s.plan.accepted(), count, "{count} photos, seed {seed}: {:?}", s.plan.frames);
+    }
+}
+
+/// With so few photos the horizon must not count as a satellite, which would remove it.
+#[test]
+fn the_horizon_is_no_satellite() {
+    let mut scene = Scene::phone(1200, 900, 1500, 46).with_ground();
+    scene.satellite_rate = 0.0;
+    for count in [1, 2, 3, 4] {
+        let s = stack(&scene, count, Options::default());
+        println!("{count} photos: {:?}, {} x {}", s.mode, s.linear.width, s.linear.height);
+        assert!(s.linear.height > 860, "{count} photos: height {}", s.linear.height);
+    }
+}
+
+/// One photo of another size, at any place, changes nothing for the others.
+#[test]
+fn another_size_does_no_harm() {
+    let scene = Scene::phone(800, 600, 1500, 46).with_ground();
+    let stray = [Scene::phone(600, 400, 900, 3), Scene::phone(600, 800, 1500, 3)];
+    let good = stack(&scene, 12, Options::default());
+    for (stray, place) in stray.iter().zip([0, 5]) {
+        let load = |i: usize| match i.cmp(&place) {
+            std::cmp::Ordering::Equal => Ok(frame_dng(stray, 0)),
+            order => Ok(frame_dng(&scene, if order.is_gt() { i - 1 } else { i })),
+        };
+        let s = run(13, &load, &Options::default(), &|_, _| {}).unwrap();
+        assert_eq!((s.plan.accepted(), s.mode), (12, good.mode));
+        assert_eq!((s.linear.width, s.linear.height), (good.linear.width, good.linear.height));
+        assert!((noise(&s.linear.rgb[1], s.linear.width) / noise(&good.linear.rgb[1], 800) - 1.0).abs() < 0.03);
     }
 }

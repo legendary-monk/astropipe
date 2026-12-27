@@ -32,6 +32,7 @@ body { font: 400 1.0625rem/1.5 "Jost Variable", system-ui, sans-serif; font-vari
 button, input, select { color: inherit; font: inherit; }
 button { padding: 0; border: 0; background: none; cursor: pointer; touch-action: manipulation; }
 button:disabled { cursor: default; }
+label:has(+ input:disabled) { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--lamp); outline-offset: 1px; }
 /* Visually hidden, still reachable by keyboard and screen reader. */
 input[type="file"] { position: absolute; width: 1px; height: 1px; opacity: 0; }

@@ -832,8 +832,8 @@ export class Studio {
       return;
     }
     if (typing || e.altKey) return;
-    // A focused button keeps its own Enter.
-    const free = !(e.target as HTMLElement).closest("button");
+    // A focused button or list keeps its own Enter.
+    const free = !(e.target as HTMLElement).closest("button, summary, a");
     const { model } = this;
     if (key === "enter" && free) {
       if (this.tool !== "hand") return run(() => this.use("hand"));

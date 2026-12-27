@@ -26,7 +26,7 @@ The editor is designed for a tablet and a desktop browser. It also works on a ph
 
 No settings are necessary. Expert options: outlier rejection, star width, weights, dark, flat and bias photos, a list with the measured values of each photo, and another stack without a new measurement.
 
-Method and measurements: [docs/stacking.md](docs/stacking.md). Comparison with Siril, DeepSkyStacker, ASTAP and an emulation of Sequator: [bench/README.md](bench/README.md).
+Method and measurements: [docs/stacking.md](docs/stacking.md). Comparison with Siril, DeepSkyStacker, ASTAP and Sequator: [bench/README.md](bench/README.md).
 
 ### Stretch in passes
 

@@ -417,7 +417,12 @@ pub fn vet(found: &[Vec<Streak>], plan: &Plan) -> Vec<Vec<Streak>> {
         Some(q.map(|v| v as f32))
     };
     let frames = found.len();
-    let least = (frames / 20).max(2);
+    // Two photos cannot show what repeats.
+    let others = plan.frames.iter().flatten().count().saturating_sub(1);
+    if others < 2 {
+        return vec![Vec::new(); frames];
+    }
+    let least = (frames / 20).max(2).min(others / 2);
     let shape = |i: usize, t: &Streak, sky: bool| {
         let (a, b) = (place(i, t.from, sky)?, place(i, t.to, sky)?);
         let d = [(b[0] - a[0]) / 2.0, (b[1] - a[1]) / 2.0];

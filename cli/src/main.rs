@@ -57,6 +57,9 @@ fn start() -> Result<(), String> {
             }
             "-o" => {
                 name = value()?.into();
+                if name.extension().is_some_and(|e| ["jpg", "tif", "fits"].iter().any(|k| e == *k)) {
+                    name.set_extension("");
+                }
                 continue;
             }
             "--mode" => {
@@ -150,18 +153,30 @@ fn start() -> Result<(), String> {
     let linear = export::tiff32(&session.linear);
     let picture = Edit::new(session.linear).develop(&look);
     let save = |extension: &str, bytes: Vec<u8>| {
-        let path = name.with_extension(extension);
+        // Not `with_extension`, which would cut a name such as "night.v2".
+        let path = with_end(&name, &format!(".{extension}"));
         std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     };
     save("jpg", export::jpeg(&picture)?)?;
     save("tif", export::tiff(&picture))?;
     save("fits", fits)?;
-    let mut path = name.clone().into_os_string();
-    path.push("-linear.tif");
+    let path = with_end(&name, "-linear.tif");
     std::fs::write(&path, linear).map_err(|e| format!("{}: {e}", path.display()))?;
     eprintln!("Edited in {:.1} s: {}.jpg, .tif, .fits, -linear.tif", began.elapsed().as_secs_f32(), name.display());
     Ok(())
 }
+
+fn with_end(name: &Path, end: &str) -> PathBuf {
+    let mut path = name.as_os_str().to_owned();
+    path.push(end);
+    path.into()
+}
+
+/// Formats of cameras.
+const RAW: [&str; 28] = [
+    "3fr", "ari", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "fit", "fits", "fts", "iiq", "kdc", "mef",
+    "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "srw", "x3f",
+];
 
 /// The file itself, or all files of a folder in the order of their names.
 fn files(input: PathBuf) -> Result<Vec<PathBuf>, String> {
@@ -181,7 +196,12 @@ fn files(input: PathBuf) -> Result<Vec<PathBuf>, String> {
         let end = p.extension().unwrap_or_default().to_ascii_lowercase();
         ["jpg", "jpeg", "png", "tif", "tiff"].iter().any(|e| end == *e)
     };
-    if !found.iter().all(finished) {
+    // A stray file must not hide the photos, so only a known format of a camera counts.
+    let raw = |p: &PathBuf| {
+        let end = p.extension().unwrap_or_default().to_ascii_lowercase();
+        RAW.iter().any(|e| end == *e)
+    };
+    if found.iter().any(raw) {
         found.retain(|p| !finished(p));
     }
     found.sort();

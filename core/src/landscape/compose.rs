@@ -3,6 +3,8 @@
 //! The visible edge comes from one source only, the ground stack. It shows the real edge with the
 //! real blur, and next to it the real sky without stars. The sky stack fades in a few pixels above.
 
+use serde::{Deserialize, Serialize};
+
 use crate::analyse::median;
 use crate::register::Plan;
 
@@ -17,7 +19,7 @@ fn smooth(t: f32) -> f32 {
 }
 
 /// Values on a grid of blocks, read with linear interpolation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Field {
     size: usize,
     cols: usize,
@@ -64,11 +66,20 @@ fn frame_level(plan: &Plan, i: usize) -> Option<[Vec<f32>; 3]> {
 
 /// Mean sky brightness of the session in camera coordinates.
 pub fn mean_level(plan: &Plan) -> [Field; 3] {
-    let all: Vec<_> = (0..plan.frames.len()).filter_map(|i| frame_level(plan, i)).collect();
-    [0, 1, 2].map(|c| {
-        let mean = |i: usize| all.iter().map(|l| l[c][i]).sum::<f32>() / all.len().max(1) as f32;
-        let n = all.first().map_or(0, |l| l[c].len());
-        Field { size: LEVEL, cols: plan.width.div_ceil(LEVEL), v: (0..n).map(mean).collect() }
+    // One frame at a time, so the memory does not grow with the number of frames.
+    let mut sum: [Vec<f32>; 3] = Default::default();
+    let mut n = 0f32;
+    for level in (0..plan.frames.len()).filter_map(|i| frame_level(plan, i)) {
+        n += 1.0;
+        for (sum, level) in sum.iter_mut().zip(level) {
+            sum.resize(level.len(), 0.0);
+            sum.iter_mut().zip(level).for_each(|(s, v)| *s += v);
+        }
+    }
+    sum.map(|v| Field {
+        size: LEVEL,
+        cols: plan.width.div_ceil(LEVEL),
+        v: v.into_iter().map(|v| v / n.max(1.0)).collect(),
     })
 }
 

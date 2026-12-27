@@ -81,7 +81,7 @@ const picture = $<HTMLInputElement>("picture");
 picture.onchange = () => {
   const file = picture.files?.[0];
   picture.value = "";
-  if (file) void openFile(file);
+  if (file && !opening) void openFile(file);
 };
 
 // A file from the desktop can be dropped anywhere.
@@ -89,10 +89,18 @@ addEventListener("dragover", (e) => e.preventDefault());
 addEventListener("drop", (e) => {
   e.preventDefault();
   const file = e.dataTransfer?.files[0];
-  if (!file || runner || picture.disabled) return;
+  if (!file || runner || opening) return;
   goHome();
   void openFile(file);
 });
+
+/** True while a picture opens. Nothing else can start then, because it would replace the same result. */
+let opening = false;
+
+function setOpening(on: boolean) {
+  opening = on;
+  for (const id of ["picture", "files", "again", "discard", "last"]) $<HTMLInputElement>(id).disabled = on;
+}
 
 /** Opens one picture in the editor. */
 async function openFile(file: File) {
@@ -100,7 +108,7 @@ async function openFile(file: File) {
   const label = document.querySelector<HTMLLabelElement>('label[for="picture"]')!;
   const text = label.textContent;
   label.textContent = "Opening. This can take a minute";
-  picture.disabled = true;
+  setOpening(true);
   const worker = new Remote();
   const dir = `picture-${Date.now()}`;
   let problem = "";
@@ -117,9 +125,9 @@ async function openFile(file: File) {
   } finally {
     worker.close();
     label.textContent = text;
-    picture.disabled = false;
   }
   await tidy(state);
+  setOpening(false);
   if (problem) return goHome(problem);
   await openResult(state.result!);
 }
@@ -157,11 +165,7 @@ function stackAgain(settings: Settings, photos?: File[]): boolean {
   studio?.close();
   studio = undefined;
   void work(async (r) => {
-    await r.again(measured, files, settings);
-    for (const key of ["look", "snapshots"]) {
-      const old = localStorage.getItem(`${key} ${dir}`);
-      if (old) localStorage.setItem(`${key} ${state.result!.dir}`, old);
-    }
+    await r.again(measured, files, settings, dir);
   });
   return true;
 }
@@ -181,6 +185,8 @@ again.onchange = () => {
 };
 
 $("discard").onclick = async () => {
+  // The painted lines of the last picture stay.
+  if (state.session?.from === state.result?.dir && state.result?.settings) state.result.settings.strokes = state.session!.settings.strokes;
   delete state.session;
   await saveState(state);
   await tidy(state);
@@ -251,6 +257,11 @@ async function openResult(r: Result) {
     // A finished picture already has contrast and colour. The full strength would double them.
     if ((JSON.parse(r.master) as { finished?: boolean }).finished) auto = { ...auto, stretch: 0.4, colour: 0.4 };
     const before = await firstPicture(r);
+    // Another stack of the same photos keeps the edits.
+    for (const key of ["look", "snapshots"]) {
+      const old = r.from && localStorage.getItem(`${key} ${r.from}`);
+      if (old && !localStorage.getItem(`${key} ${r.dir}`)) localStorage.setItem(`${key} ${r.dir}`, old);
+    }
     // Settings of pictures that are gone.
     for (const key of Object.keys(localStorage)) {
       if (/^(look|snapshots) /.test(key) && !key.endsWith(` ${r.dir}`)) localStorage.removeItem(key);
@@ -308,8 +319,23 @@ function describe(r: Result) {
 
 // ----------------------------------------------------------------------------------- start
 
+/** Waits until no other tab uses the saved pictures. Two tabs would delete the files of each other. */
+function alone(): Promise<void> {
+  return new Promise((ready) => {
+    const hold = () => (ready(), new Promise<never>(() => {}));
+    void navigator.locks.request("astro-pipe", { ifAvailable: true }, (free) => {
+      if (free) return hold();
+      goHome("This app is open in another tab. Close the other tab to continue here.");
+      setOpening(true);
+      void navigator.locks.request("astro-pipe", () => (setOpening(false), hold()));
+      return undefined;
+    });
+  });
+}
+
 tooltips();
 addEventListener("resize", () => $("home").hidden || drawTrails($<HTMLCanvasElement>("home-trails"), 0.05));
+await alone();
 try {
   state = await loadState();
   goHome();

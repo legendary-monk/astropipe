@@ -211,7 +211,7 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
     // Different exposure times are no cloud.
     let light = |i: usize| {
         let m = &frames[i].source.meta;
-        m.exposure_s.unwrap_or(1.0) * m.iso.unwrap_or(100).max(1) as f32
+        m.exposure_s.filter(|s| *s > 0.0).unwrap_or(1.0) * m.iso.unwrap_or(100).max(1) as f32
     };
     let exposure = |i: usize| light(reference) / light(i).max(1e-9);
     let mut widths: Vec<f32> = good.iter().map(|&i| frames[i].fwhm).collect();
@@ -354,7 +354,7 @@ impl Plan {
 }
 
 /// Frames can only be combined when size and colour layout are equal.
-type Kind = (usize, usize, [u8; 4]);
+pub type Kind = (usize, usize, [u8; 4]);
 
 fn kind(f: &Analysis) -> Kind {
     (f.width, f.height, f.source.pattern)
@@ -374,6 +374,9 @@ fn pick_reference(frames: &[Analysis], good: &[usize]) -> usize {
     let score = |i: usize| frames[i].stars.len() as f32 / frames[i].fwhm.max(0.5);
     *middle.iter().max_by(|&&a, &&b| score(a).total_cmp(&score(b))).unwrap_or(&good[0])
 }
+
+/// Shortest focal length in picture widths. A fisheye lens has about 0.4.
+const SHORTEST: f64 = 0.35;
 
 /// Star pairs seen in two frames.
 type Shared = Vec<([f64; 2], [f64; 2])>;
@@ -417,8 +420,13 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize))
                 n += 1.0;
             }
         }
+        // The error in pixels shrinks with the focal length. Without this limit a short session can end
+        // at a focal length of zero, where everything agrees.
+        let short = (SHORTEST.ln() - p[0]).max(0.0);
         // Weak preference for a plain lens when the data cannot decide.
-        sum / n + 1e-3 * ((p[1] / 0.1).powi(2) + (p[2] / 0.1).powi(2) + (p[3] / 0.01).powi(2) + (p[4] / 0.01).powi(2))
+        sum / n
+            + 10.0 * short * short
+            + 1e-3 * ((p[1] / 0.1).powi(2) + (p[2] / 0.1).powi(2) + (p[3] / 0.01).powi(2) + (p[4] / 0.01).powi(2))
     };
 
     let start = [0.45, 0.6, 0.72, 0.9, 1.3, 2.0, 4.0, 10.0, 30.0]

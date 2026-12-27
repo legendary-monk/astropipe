@@ -48,7 +48,12 @@ impl Cues {
         Cues { cell, cols, rows, sum, frames: [0.0; 3] }
     }
 
-    /// Adds frame `i` of `count`.
+    /// True when both come from photos of the same size.
+    pub fn same_grid(&self, other: &Cues) -> bool {
+        (self.cell, self.cols, self.rows) == (other.cell, other.cols, other.rows)
+    }
+
+    /// Adds frame `i` of `count`. All frames must have the size from [`Cues::new`].
     pub fn add(&mut self, frame: &Frame, i: usize, count: usize) {
         let part = (i * 3 / count.max(1)).min(2);
         self.frames[part] += 1.0;

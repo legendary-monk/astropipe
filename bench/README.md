@@ -1,27 +1,29 @@
 # Comparison with other stacking programs
 
-Date: 2026-12-27. Machine: 4 cores, no other load. Programs ran without a window and with the best settings that we found (`competitors/`). None of them got dark or flat photos.
+Date: 2026-12-27. Machine: 4 cores, no other load. All programs ran with the best settings that we found. None of them got dark or flat photos.
 
-**Sequator was not tested.** It is closed source, runs only on Windows, and its official download was not reachable from the test machine. `sequator-like` is our own emulation from the public manual (`competitors/sequator_like.py`). It shows the method, not the program.
+**Sequator 1.6.2 r2** (official download, 2026-12-27) ran under Wine 9.0 on Linux, as its author suggests for Linux users. It has no command line, so a script worked its window. `sequator_fits.py` takes back the curve and the colour matrix of its TIFF files, which are exact steps, so colours do not count as errors. FITS photos went through `fits_dng.py`, because Sequator cannot read them. Sequator is free for non-commercial use, so this repository does not contain it.
 
 ## What the numbers say
 
+- **Sequator:** our star S/N is 17 to 20 % higher with synthetic photos and 41 % higher with the real M13 night. With "Unify exposure" Sequator also left out 18 M13 photos by itself, so the cloudy photos do not explain the difference. It is faster with a few photos.
 - **Sky, good photos:** astro-pipe and Siril reach the same depth. Our stars are 7 % narrower with 40 frames, and 18 % wider with 12 frames, where we choose less noise.
 - **Sky, real night with clouds:** we are 17 to 19 % better than Siril because the app finds the cloudy photos by itself. **With the same 37 photos Siril is equal** (last rows of the M13 table). An expert who removes the bad photos by hand gets the same result.
-- **Landscape:** half the error in the 4 to 8 pixels next to the horizon and 31 % less error in the ground than the emulation, although the emulation got a perfect mask by hand. The sky noise of single pixels is 11 % higher, because the stars are sharper.
+- **Landscape:** Sequator got the true horizon as a mask, painted with its brush. Our mask is automatic. Ground: our error is 29 % lower. Sky: our star S/N is 19 % higher (19.9 against 16.7) with 12 % narrower stars, but single pixels have 8 % more noise, because the picture is sharper. With "Soft" our sky has 13 % less pixel noise than Sequator. In the pixels next to the horizon both are nearly equal, with a small advantage for Sequator in two of three rings.
 - **Satellites:** all programs remove nearly everything, also with 12 frames. Our residue is the lowest with 12 frames.
-- **Time:** equal to Siril for 40 frames, slower for 12, faster for the 55 M13 frames. Our times include the edited picture.
+- **Time:** Sequator is the fastest with 12 photos and with the simple alignment. We are equal to Siril for 40 frames, slower for 12, faster for the 55 M13 frames. Our times include the edited picture.
 
 ## Real photos: M13, 55 x 30 s, Seestar S50 Pro, 2160x3840
 
 | | Star S/N, green | Star S/N, all colours | Star width centre / corner | Time |
 |---|---|---|---|---|
-| **astro-pipe** (left out 18 photos: clouds) | **165** | **202** | **3.90 / 3.54** | **37 s** |
+| **astro-pipe** (left out 18 photos: clouds) | **165** | **202** | **3.88 / 3.54** | **35 s** |
 | Siril 1.4.6 | 141 | 170 | 3.96 / 3.63 | 79 s |
 | Siril 1.4.6, drizzle | 138 | 170 | 4.04 / 3.64 | 95 s |
 | ASTAP (left out 7) | 124 | 157 | 4.12 / 3.95 | 79 s |
 | DeepSkyStacker 6.3.0 | 78 | 98 | 4.10 / 3.84 | 96 s |
-| sequator-like emulation | 50 | 68 | 3.98 / 3.91 | 122 s |
+| Sequator, select best pixels | 117 | 139 | 3.99 / 3.81 | 42 s |
+| Sequator, also lens correction (complex) and equal exposure (left out 18) | 116 | 146 | 4.07 / 3.88 | 57 s |
 | *Siril, only the 37 photos that astro-pipe chose* | 166 | 200 | 3.94 / 3.69 | 54 s |
 | *Siril drizzle, the same 37 photos* | 157 | 193 | 3.97 / 3.66 | 71 s |
 
@@ -33,12 +35,13 @@ Satellites, hot pixels, sky gradient. S/N is green / all colours.
 
 | | 40 frames: S/N | Width centre / corner | Time | 12 frames: S/N | Width centre / corner | Time |
 |---|---|---|---|---|---|---|
-| **astro-pipe** | 28 / 34 | 2.01 / 2.00 | 22 s | **17 / 20** | 2.55 / 2.58 | 13 s |
+| **astro-pipe** | 28 / 34 | 2.02 / 2.00 | 22 s | **17 / 20** | 2.55 / 2.58 | 13 s |
 | Siril | 27 / 35 | 2.16 / 2.15 | 24 s | 15 / 19 | 2.17 / 2.20 | 6 s |
 | Siril, drizzle | 28 / 35 | 2.17 / 2.15 | 27 s | 15 / 19 | 2.12 / 2.16 | 7 s |
 | DeepSkyStacker | 24 / 29 | 2.28 / 2.44 | 33 s | 15 / 18 | 2.20 / 2.40 | 10 s |
 | ASTAP | 15 / 18 | 3.05 / 3.34 | 60 s | 15 / 18 | 2.61 / 2.72 | 17 s |
-| sequator-like emulation | 26 / 32 | 2.04 / 2.04 | 42 s | 15 / 17 | 2.02 / 2.10 | 12 s |
+| Sequator, select best pixels | 16 / 19 | 2.75 / 3.19 | 20 s | 14 / 16 | 2.26 / 2.45 | 6 s |
+| Sequator, also lens correction (complex) | 24 / 29 | 2.26 / 2.25 | 36 s | 14 / 17 | 2.19 / 2.31 | not measured |
 
 ## Landscape, 40 synthetic photos, 1024x768
 
@@ -46,10 +49,11 @@ RMS error against the exact picture in sensor steps of one photo, by distance fr
 
 | | Sky | 8-24 px | 4-8 px | 1-4 px | Ground |
 |---|---|---|---|---|---|
-| **astro-pipe**, automatic mask | 1.98 | 1.53 | **1.23** | **6.85** | **0.86** |
-| sequator-like, perfect mask | **1.78** | **1.35** | 2.77 | 7.52 | 1.24 |
-| sequator-like, perfect mask, narrow blend | 1.78 | 1.55 | 3.79 | 9.13 | 1.24 |
-| sequator-like, no mask | 1.78 | 1.70 | 4.26 | 13.91 | 1.46 |
+| **astro-pipe**, automatic mask | 1.98 | 1.52 | 1.32 | 1.76 | **0.86** |
+| **astro-pipe**, automatic mask, "Soft" | **1.60** | 1.28 | **1.15** | 1.76 | **0.86** |
+| Sequator, freeze ground, true mask | 1.83 | **1.21** | 1.24 | **1.64** | 1.21 |
+
+An earlier version of this table compared our picture with the horizon of another photo, which is 0.9 pixels away. It showed 6.85 for our 1-4 px ring. `landscape.py` now uses the true horizon of each picture.
 
 ## Satellites: 60 % of the photos have one
 
@@ -64,12 +68,15 @@ Difference between the stacks with and without satellites. "Area" is the part of
 | ASTAP | 0.015 % | 1.0 | 0.009 % | 2.4 * |
 | sequator-like emulation | 0.026 % | 2.0 | 0.000 % | 0.6 |
 
+`sequator-like` is our emulation from the public manual (`competitors/sequator_like.py`), not the program. Sequator itself was not part of this test.
+
 \* The program took another base photo for the second stack. One stack was then resampled, which adds noise to the difference.
 
 ## Limits
 
 - One real session, from a small telescope. No real session with a landscape and no real phone session yet.
 - The generator of the synthetic photos belongs to this project.
+- Sequator ran under Wine, not under Windows. Another program used the machine during its runs with synthetic photos, so these times can be too long.
 - An experienced user can find better settings for each program.
 
 ## Repeat
@@ -89,8 +96,9 @@ python3 bench/residue.py siril=$D/busy.fits,$D/clean.fits
 
 # Landscape
 cargo run --release -p astro-lab --example land -- $D/land
-python3 bench/competitors/sequator_like.py $D/land/frames $D/land/frozen --mask $D/land/sky.pgm
-python3 bench/landscape.py $D/land frozen=$D/land/frozen.fits
+# Stack $D/land/frames with Sequator: "Freeze ground", base image frame0020.dng, sky region painted
+python3 bench/sequator_fits.py $D/land/frames/frame0020.dng sequator.tif sequator.fits
+python3 bench/landscape.py $D/land sequator=sequator.fits
 ```
 
-The scripts need numpy, scipy, astropy and astroalign.
+The scripts need numpy, scipy, astropy, tifffile and astroalign.

@@ -114,18 +114,19 @@ const editor = (page) => {
   };
 };
 
-async function window(options) {
+async function window(options, url = address) {
   const other = await browser.newContext(options);
   const page = await other.newPage();
   page.on("pageerror", (e) => errors.push(String(e)));
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
-  await page.goto(address);
+  await page.goto(url);
   return page;
 }
 
 /** Finds a landscape without a question, on a computer. The user then corrects the horizon. */
 async function landscape(folder, darks) {
-  const page = await window({ viewport: { width: 1440, height: 900 } });
+  // Without a checkpoint, so a stop has nothing to continue from.
+  const page = await window({ viewport: { width: 1440, height: 900 } }, address.replace("0.2", "999"));
   const e = editor(page);
   const list = (dir) => readdirSync(dir).sort().map((n) => join(dir, n));
   const done = async () => {
@@ -141,6 +142,13 @@ async function landscape(folder, darks) {
   }
   await shot(page, "stacking");
   await page.setInputFiles("#files", list(folder));
+  // A second tab waits, because it would delete the files of the first one.
+  await visible(page, "Finding stars");
+  const second = await page.context().newPage();
+  await second.goto(address);
+  await visible(second, "open in another tab");
+  assert(await second.locator("#files").isDisabled());
+  await second.close();
   await done();
   await page.getByRole("button", { name: "Automatic The app" }).click();
   const [ground, sky] = [await e.at(0.5, 0.95), await e.at(0.5, 0.1)];
@@ -156,8 +164,15 @@ async function landscape(folder, darks) {
   await e.drag(page.locator("#border"), [0.3, 0.2], [0.5, 0.2]);
   await shot(page, "horizon");
   await e.tap("Done");
+  await page.getByRole("region", { name: "Stacking" }).getByText("Expert options").focus();
+  await page.keyboard.press("Enter");
+  assert(await page.locator("#again-rejection").isVisible());
+  // A stop in the second pass. The stack starts again from the measurement, and the edits stay.
   await page.locator("#restack").click();
-  await page.locator("#work").waitFor();
+  await visible(page, "Removing satellites");
+  await page.locator("#stop").click();
+  await page.locator("#home").waitFor();
+  await page.setInputFiles("#again", list(folder));
   await done();
   await e.show("base");
   assert.equal(await page.locator("#land").inputValue(), "1");

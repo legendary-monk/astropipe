@@ -38,13 +38,20 @@ fn main() {
     // The other program does not align the ground, so the ground is at the mean position.
     let mean = [0, 1].map(|c| (0..count).map(|i| scene.shift(i)[c]).sum::<f64>() / count as f64);
     save("truth-middle", &exact(&scene, count / 2, mean));
-    let mut mask = format!("P5 {w} {h} 255\n").into_bytes();
-    mask.extend((0..w * h).map(|i| if sky(&scene, mean, i) { 255u8 } else { 0 }));
-    fs::write(format!("{dir}/sky.pgm"), mask).unwrap();
+    let mask = |name: &str, scene: &Scene, shift: [f64; 2]| {
+        let mut file = format!("P5 {w} {h} 255\n").into_bytes();
+        file.extend((0..w * h).map(|i| if sky(scene, shift, i) { 255u8 } else { 0 }));
+        fs::write(format!("{dir}/{name}.pgm"), file).unwrap();
+    };
+    mask("sky", &scene, mean);
 
     let prepared = Prepared::new(scene, count);
     let picture = stack(&prepared, &Settings::default());
     let reference = prepared.plan.reference;
-    save("truth-ours", &exact(&prepared.scene, reference, prepared.scene.shift(reference)));
+    let shift = prepared.scene.shift(reference);
+    println!("horizon of the reference photo: {:.2}, {:.2} px from the mean", shift[0] - mean[0], shift[1] - mean[1]);
+    save("truth-ours", &exact(&prepared.scene, reference, shift));
+    mask("sky-ours", &prepared.scene, shift);
     save("ours", &picture.rgb[1]);
+    save("ours-soft", &stack(&prepared, &Settings { soft: true, ..Settings::default() }).rgb[1]);
 }

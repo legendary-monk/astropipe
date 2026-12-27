@@ -140,25 +140,34 @@ fn photos_of_other_formats_become_frames() {
     let truth = analyse(&raw).0;
 
     // FITS file of an astronomy camera.
-    let mut fits = String::new();
-    let cards = [
-        ("SIMPLE", "T"),
-        ("BITPIX", "16"),
-        ("NAXIS", "2"),
-        ("NAXIS1", "640"),
-        ("NAXIS2", "480"),
-        ("BZERO", "32768"),
-        ("BAYERPAT", "'BGGR    '"),
-        ("EXPTIME", "6.0"),
-    ];
-    cards.iter().for_each(|(k, v)| fits += &format!("{:<80}", format!("{k:<8}= {v:>20}")));
-    fits += &format!("{:<80}", "END");
-    let mut bytes = fits.into_bytes();
-    bytes.resize(2880, b' ');
+    let head = |bits: &str, zero: &str| {
+        let cards = [
+            ("SIMPLE", "T"),
+            ("BITPIX", bits),
+            ("NAXIS", "2"),
+            ("NAXIS1", "640"),
+            ("NAXIS2", "480"),
+            ("BZERO", zero),
+            ("BAYERPAT", "'BGGR    '"),
+            ("EXPTIME", "6.0"),
+        ];
+        let cards = cards.map(|(k, v)| format!("{:<80}", format!("{k:<8}= {v:>20}"))).concat();
+        let mut bytes = (cards + "END").into_bytes();
+        bytes.resize(2880, b' ');
+        bytes
+    };
+    let mut bytes = head("16", "32768");
     let data = scene.render(0, astro_synth::PATTERN);
     bytes.extend(data.iter().flat_map(|v| ((*v as i32 * 60 - 32768) as i16).to_be_bytes()));
     let f = import::photo(bytes).unwrap();
     assert_eq!((f.source.pattern, f.source.meta.exposure_s), (astro_synth::PATTERN, Some(6.0)));
+    // Decimal numbers. The brightest pixel must not change the scale of a photo.
+    for top in [15000.0, 17000.0] {
+        let mut bytes = head("-32", "0");
+        bytes.extend(data.iter().flat_map(|v| f32::min(*v as f32 * 60.0, top).to_be_bytes()));
+        let g = import::photo(bytes).unwrap();
+        assert!((g.data[1000] / f.data[1000] - 1.0).abs() < 1e-3);
+    }
     let a = analyse(&f).0;
     assert!(a.stars.len() * 10 > truth.stars.len() * 9, "{} of {}", a.stars.len(), truth.stars.len());
 

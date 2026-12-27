@@ -54,6 +54,12 @@ fn explains_photos_that_do_not_fit() {
     photo.source.meta.iso = Some(1600);
     photo.source.meta.exposure_s = Some(30.0);
     assert!(c.mismatch(&photo).unwrap().contains("exposure"));
+    // A turned photo has the same number of pixels.
+    let mut turned = Frame { width: H, height: W, ..frame(1, |_| 0.1) };
+    assert!(c.mismatch(&turned).unwrap().contains("size"));
+    let before = turned.data.clone();
+    c.apply(&mut turned);
+    assert_eq!(turned.data, before);
     assert!(Master::default().add(&frame(1, |_| 0.0), Kind::Flat, None).is_err());
 }
 

@@ -93,8 +93,9 @@ pub fn run(
         return Err(fault);
     }
 
-    let job = Job::new(&measured, &survey.cues, &options.settings)?;
-    let defects = job.defects(survey.sensor);
+    let sums = survey.common();
+    let job = Job::new(&measured, &sums.cues, &options.settings)?;
+    let defects = job.defects(sums.sensor);
     let mut pieces = Piece::split(&job, rayon::current_num_threads() * 4);
     let used: Vec<usize> = (0..count).filter(|&i| job.plan.frames[i].is_ok()).collect();
     for pass in [Pass::Add, Pass::Prune] {

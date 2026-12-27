@@ -129,32 +129,32 @@ const api = {
   async measure(file: Blob, i: number, count: number): Promise<string> {
     return engine.measure(await read(file), i, count);
   },
+  /** Sums of this worker. Each photo size has its own ones. */
   takeStats() {
-    const out = {
-      width: engine.stats_width(), frames: engine.stats_frames(), sum: view(engine.stats_sum()).slice().buffer,
-      cues: engine.stats_cues().buffer as ArrayBuffer,
-    };
+    const out = Array.from({ length: engine.stats_parts() }, (_, k) => ({
+      head: engine.stats_head(k), sum: view(engine.stats_sum(k)).slice().buffer, cues: engine.stats_cues(k),
+    }));
     engine.clear_stats();
     return out;
   },
-  mergeStats(width: number, frames: number, sum: ArrayBuffer, cues: ArrayBuffer) {
-    engine.merge_stats(width, frames, new Float32Array(sum), new Float32Array(cues));
+  mergeStats(head: Uint32Array, sum: ArrayBuffer, cues: Float32Array) {
+    engine.merge_stats(head, new Float32Array(sum), cues);
   },
   /** Keeps the measurement, so the photos can be stacked again in another way. */
   async saveStats(dir: string) {
-    const cues = engine.stats_cues();
-    const head = new Float32Array([engine.stats_width(), engine.stats_frames(), cues.length]);
-    const parts = [head, cues].map((v) => new Uint8Array(v.buffer as ArrayBuffer));
-    await save(dir, "sums.bin", 3, (i) => parts[i] ?? view(engine.stats_sum()));
+    engine.settle_stats();
+    const head = engine.stats_head(0), cues = engine.stats_cues(0);
+    const parts = [Uint32Array.of(head.length, cues.length), head, cues].map((v) => new Uint8Array(v.buffer as ArrayBuffer));
+    await save(dir, "sums.bin", 4, (i) => parts[i] ?? view(engine.stats_sum(0)));
   },
   async loadStats(dir: string) {
     const file = await open(dir, "sums.bin");
-    const all = new Float32Array(file.getSize() / 4);
-    file.read(new Uint8Array(all.buffer));
+    const all = new ArrayBuffer(file.getSize());
+    file.read(new Uint8Array(all));
     file.close();
-    const [width, frames, n] = all as unknown as [number, number, number];
+    const [n, m] = new Uint32Array(all, 0, 2) as unknown as [number, number];
     engine.clear_stats();
-    engine.merge_stats(width, frames, all.slice(3 + n), all.subarray(3, 3 + n));
+    engine.merge_stats(new Uint32Array(all, 8, n), new Float32Array(all, 8 + 4 * (n + m)), new Float32Array(all, 8 + 4 * n, m));
   },
   plan: (analyses: string, settings: string): string => engine.plan(analyses, settings),
   findDefects: (job: string): Uint8Array => engine.find_defects(job),

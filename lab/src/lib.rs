@@ -7,7 +7,7 @@ use astro_core::frame::Frame;
 use astro_core::landscape::Cues;
 use astro_core::linear::Rect;
 use astro_core::register::{Placement, Plan};
-use astro_core::session::{Job, Piece, Rejection, Settings, Survey};
+use astro_core::session::{Job, Piece, Rejection, Settings, Sums, Survey};
 use astro_core::stack::Pass;
 use astro_core::streaks;
 use astro_core::surface::Surface;
@@ -78,10 +78,10 @@ impl Prepared {
                 analyses.push(analysis);
             }
         }
-        let cues = survey.cues;
+        let Sums { sensor, cues, .. } = survey.common();
         let job = Job::new(&analyses, &cues, settings).expect("the scene can be aligned");
         let plan = job.plan.clone();
-        let defects = job.defects(survey.sensor);
+        let defects = job.defects(sensor);
         for (frame, place) in frames.iter_mut().zip(&plan.frames) {
             if let Ok(place) = place {
                 defects.correct(frame, place.noise);

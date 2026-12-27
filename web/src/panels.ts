@@ -288,7 +288,7 @@ export function stackPanel(s: Studio): Panel {
   const start = (chosen?: File[]) => {
     const now = { ...options.value, left_out: list.leftOut, strokes: s.border.strokes };
     // Painted ground is a landscape, also when the app did not find one.
-    if (now.strokes.some((p) => !p.sky) && (now.mode === "sky" || now.mode === "auto")) now.mode = "landscape";
+    if (now.strokes.some((p) => !p.sky) && now.mode === "auto") now.mode = "landscape";
     if (s.again(now, chosen)) return;
     // The browser forgets the photos when the page closes.
     if (chosen) say("Select the same photos as before");

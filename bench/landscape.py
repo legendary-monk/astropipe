@@ -14,13 +14,10 @@ from astropy.io import fits
 from scipy import ndimage as nd
 
 root = sys.argv[1]
-sky = np.frombuffer(open(f"{root}/sky.pgm", "rb").read().split(b"255\n", 1)[1], np.uint8)
 raw = lambda name: np.fromfile(f"{root}/{name}.f32", "<f4")
 W = 1024
-sky = sky.reshape(-1, W) > 0
 passed = raw("pass").reshape(-1, W)
-near = np.minimum(nd.distance_transform_edt(sky), 1e9) * sky + nd.distance_transform_edt(~sky) * ~sky
-y, x = np.mgrid[-1 : 1 : sky.shape[0] * 1j, -1 : 1 : W * 1j]
+y, x = np.mgrid[-1 : 1 : passed.shape[0] * 1j, -1 : 1 : W * 1j]
 smooth = np.stack([np.ones_like(x), x, y, x * x, x * y, y * y], -1)
 
 
@@ -28,7 +25,15 @@ smooth = np.stack([np.ones_like(x), x, y, x * x, x * y, y * y], -1)
 RINGS = ((8, 24), (4, 8), (1, 4))
 
 
-def errors(image, truth):
+def region(name):
+    """True sky and the distance from the horizon. The horizon moves a little between the photos, so
+    each picture needs the horizon at its own position."""
+    sky = np.frombuffer(open(f"{root}/{name}.pgm", "rb").read().split(b"255\n", 1)[1], np.uint8).reshape(-1, W) > 0
+    return sky, nd.distance_transform_edt(sky) * sky + nd.distance_transform_edt(~sky) * ~sky
+
+
+def errors(image, truth, mask):
+    sky, near = region(mask)
     image = image / passed
     rest = np.zeros_like(image)
     edge = np.zeros_like(sky)
@@ -50,11 +55,14 @@ def errors(image, truth):
 
 
 print(f"{'':28}{'sky':>8}" + "".join(f"{f'{a}-{b} px':>9}" for a, b in RINGS) + f"{'ground':>8}")
-rows = [("astro-pipe", raw("ours"), raw("truth-ours"))]
+rows = [
+    ("astro-pipe", raw("ours"), raw("truth-ours"), "sky-ours"),
+    ("astro-pipe, soft", raw("ours-soft"), raw("truth-ours"), "sky-ours"),
+]
 for arg in sys.argv[2:]:
     name, path = arg.split("=", 1)
     data = fits.getdata(path).astype(np.float32)
-    rows.append((name, data[1], raw("truth-middle")))
-for name, image, truth in rows:
-    a, *b, c = errors(image.reshape(-1, W).astype(np.float64), truth.reshape(-1, W).astype(np.float64))
+    rows.append((name, data[1], raw("truth-middle"), "sky"))
+for name, image, truth, mask in rows:
+    a, *b, c = errors(image.reshape(-1, W).astype(np.float64), truth.reshape(-1, W).astype(np.float64), mask)
     print(f"{name:28}{a:8.2f}" + "".join(f"{v:9.2f}" for v in b) + f"{c:8.2f}")
