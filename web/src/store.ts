@@ -6,6 +6,8 @@ export type Rejected = { name: string; reason: string };
 
 export type Mode = "auto" | "sky" | "landscape" | "trails";
 export type Stroke = { points: [number, number][]; radius: number; sky: boolean };
+/** Position in one photo, in pixels of that photo. */
+export type Mark = { frame: number; x: number; y: number };
 /** The choices of the user. Names and values as in the core. */
 export type Settings = {
   mode: Mode;
@@ -13,10 +15,17 @@ export type Settings = {
   soft: boolean;
   equal: boolean;
   comet: boolean;
+  /** The photo that sets the geometry. The app selects one without it. */
+  base: number | null;
+  /** Exact limits below and above the centre in standard deviations. */
+  limits: [number, number] | null;
+  size: "half" | "full" | "double";
+  /** A comet: its position in two photos. */
+  follow: { marks: [Mark, Mark]; stars: boolean } | null;
   left_out: number[];
   strokes: Stroke[];
 };
-export const DEFAULTS: Settings = { mode: "auto", rejection: "standard", soft: false, equal: false, comet: false, left_out: [], strokes: [] };
+export const DEFAULTS: Settings = { mode: "auto", rejection: "standard", soft: false, equal: false, comet: false, base: null, limits: null, size: "full", follow: null, left_out: [], strokes: [] };
 
 /** The first step of a session. It stays valid when only the settings change. */
 export type Measured = { dir: string; files: FileId[]; rejected: Rejected[]; calibrated: boolean; /** Why the calibration photos were not used. */ mismatch?: string };

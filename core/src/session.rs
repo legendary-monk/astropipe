@@ -46,6 +46,35 @@ pub enum Rejection {
     Strong,
 }
 
+/// Pixels of the result against the pixels of the sensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Size {
+    /// Half the width and height, with less noise in each pixel.
+    Half,
+    #[default]
+    Full,
+    /// Twice the width and height, for photos whose stars are narrower than two pixels.
+    Double,
+}
+
+/// An object that moves against the stars, such as a comet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Follow {
+    /// The object in two photos, far apart in time.
+    pub marks: [Mark; 2],
+    /// Adds the sharp stars of a normal stack. Otherwise the stars become lines, or disappear.
+    pub stars: bool,
+}
+
+/// Position of an object in one photo, in pixels of that photo.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub frame: usize,
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -57,6 +86,13 @@ pub struct Settings {
     pub equal: bool,
     /// Star trails become brighter from their start to their end.
     pub comet: bool,
+    /// The photo that sets the geometry of the picture. The app selects one without it.
+    pub base: Option<usize>,
+    /// Exact limits below and above the centre in standard deviations. They replace the limit of
+    /// `rejection`.
+    pub limits: Option<[f32; 2]>,
+    pub size: Size,
+    pub follow: Option<Follow>,
     /// Frames that the user does not want.
     pub left_out: Vec<usize>,
     /// Corrections of the border between sky and ground.
