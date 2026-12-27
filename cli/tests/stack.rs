@@ -289,6 +289,11 @@ fn landscape_and_sky_are_both_sharp() {
         .count();
     let ground = error(&scene, &s, &truth, |x, y| y as f64 > scene.horizon(x as f64) + 6.0);
     let sky = error(&scene, &s, &truth, |x, y| (y as f64) < scene.horizon(x as f64) - 20.0);
+    // Next to the horizon the ground stack also shows the sky, from all photos.
+    let height = |x: usize, y: usize| scene.horizon(x as f64) - y as f64;
+    let near = error(&scene, &s, &truth, |x, y| (10.0..25.0).contains(&height(x, y)));
+    println!("error next to the horizon {near:.2}");
+    assert!(near < 0.85 * sky);
     println!("{wrong} pixels on the wrong side, error of the ground {ground:.2}, of the sky {sky:.2}");
     assert!(wrong < 1024 * 768 / 100);
     assert!(ground < 2.0 && sky < 2.5);

@@ -411,7 +411,7 @@ impl Job {
             blend: land.blend,
             match_level: true,
         };
-        let (joined, weight) = compose::compose(&out.rgb, &rgb, &alpha, &land.mask, &cover, offset, shown, &settings);
+        let (joined, weight) = compose::compose(&out.rgb, &rgb, &alpha, &land.mask, &cover, offset, shown, [&out.variance, &variance], &settings);
         for c in 0..3 {
             for (i, v) in out.variance[c].iter_mut().enumerate() {
                 let (k, sky) = (weight[i], if v.is_finite() { *v } else { 0.0 });

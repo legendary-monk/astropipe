@@ -238,6 +238,54 @@ pub struct Settings {
     pub match_level: bool,
 }
 
+/// How much the light of a possible star counts against noise. With 1 the error is lowest, but faint stars at
+/// the horizon lose 4 % of their light. With 4 they lose 1 %, and the error is 3 % higher.
+const KEEP: f32 = 4.0;
+
+/// Variance of a picture after bilinear interpolation of a mosaic, for noise of one.
+const BILINEAR: [f32; 3] = [0.564, 0.282, 0.564];
+
+/// Part of the sky stack that gives the smallest error, for pixels next to the horizon. Where both stacks show
+/// the same light, the one with less noise counts more, and the ground stack has every photo there. Where they
+/// differ, a star is the reason, and the sky stack counts. `strip` marks the pixels to compute; the others get 1.
+fn best_part(sky: &Rgb, low: &Rgb, noise: [&Rgb; 2], strip: &[f32], w: usize) -> Vec<f32> {
+    let n = strip.len();
+    // Difference in units of its noise, and the noise of both in units of the sum.
+    let mut power = vec![0f32; n];
+    let mut share = vec![0f32; n];
+    for i in (0..n).filter(|&i| strip[i] < 1.0) {
+        for c in 0..3 {
+            let (s, g) = (noise[0][c][i], noise[1][c][i] * BILINEAR[c]);
+            let p = (sky[c][i] - low[c][i]).powi(2) / (s + g);
+            if p.is_finite() {
+                power[i] += p / 3.0;
+                share[i] += g / (s + g) / 3.0;
+            }
+        }
+    }
+    let h = n / w;
+    (0..n)
+        .map(|i| {
+            if strip[i] >= 1.0 {
+                return 1.0;
+            }
+            let (x, y) = (i % w, i / w);
+            let (mut sum, mut k) = (0.0, 0.0);
+            for j in y.saturating_sub(1)..(y + 2).min(h) {
+                for i in j * w + x.saturating_sub(1)..j * w + (x + 2).min(w) {
+                    if share[i] > 0.0 {
+                        (sum, k) = (sum + power[i], k + 1.0);
+                    }
+                }
+            }
+            // Light of a star in units of the noise of both.
+            let star = KEEP * (sum / f32::max(k, 1.0) - 1.0).max(0.0);
+            let best = (star + share[i]) / (star + 1.0);
+            best + (1.0 - best) * strip[i]
+        })
+        .collect()
+}
+
 /// `sky` and `ground` share geometry and zero level. `alpha` is the part of sky per pixel, `offset`
 /// the position of the ground in the reference frame. Also returns the part of the sky stack.
 #[allow(clippy::too_many_arguments)]
@@ -249,11 +297,12 @@ pub fn compose(
     cover: &Field,
     offset: [f64; 2],
     out: &Raster,
+    noise: [&Rgb; 2],
     settings: &Settings,
 ) -> (Rgb, Vec<f32>) {
     let m = settings.blend;
     let (w, n) = (out.width, alpha.len());
-    let weight: Vec<f32> = (0..n)
+    let mut weight: Vec<f32> = (0..n)
         .map(|i| {
             let [x, y] = out.place(i);
             let near = smooth((mask.distance(x - offset[0], y - offset[1]) - 0.5 * m) / (m + 1.0));
@@ -277,17 +326,31 @@ pub fn compose(
             (near * open * smooth((part - 0.05) / 0.95)).max(clear * open * alpha[i] * alpha[i])
         })
         .collect();
-    let rgb = [0, 1, 2].map(|c| {
+    let low: Rgb = [0, 1, 2].map(|c| {
         let gap = settings.match_level.then(|| difference(&sky[c], &ground[c], &weight, w));
-        (0..n)
-            .map(|i| {
-                if weight[i] >= 1.0 && sky[c][i].is_finite() {
-                    return sky[c][i];
-                }
-                let low = ground[c][i] + gap.as_ref().map_or(0.0, |g| alpha[i] * g.at(i % w, i / w));
-                if sky[c][i].is_finite() { low + weight[i] * (sky[c][i] - low) } else { low }
-            })
-            .collect()
+        let add = |i: usize| gap.as_ref().map_or(0.0, |g| alpha[i] * g.at(i % w, i / w));
+        (0..n).map(|i| ground[c][i] + add(i)).collect()
+    });
+    // The change to the pure sky stack is wide, so the grain has no visible step.
+    let strip: Vec<f32> = (0..n)
+        .map(|i| {
+            let [x, y] = out.place(i);
+            smooth((mask.distance(x - offset[0], y - offset[1]) - 1.5 * m) / (8.0 * m))
+        })
+        .collect();
+    let best = best_part(sky, &low, noise, &strip, w);
+    weight.iter_mut().zip(best).for_each(|(w, b)| *w *= b);
+    let rgb = [0, 1, 2].map(|c| {
+        let mix = |i: usize| {
+            if weight[i] >= 1.0 && sky[c][i].is_finite() {
+                sky[c][i]
+            } else if sky[c][i].is_finite() {
+                low[c][i] + weight[i] * (sky[c][i] - low[c][i])
+            } else {
+                low[c][i]
+            }
+        };
+        (0..n).map(mix).collect()
     });
     (rgb, weight)
 }
