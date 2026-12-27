@@ -110,7 +110,7 @@ export class PassPanel {
     const go = button({ text: "Apply and next pass", key: "Shift Enter", className: "b go" }, () => s.applyPass(next));
     go.append(element("span", { className: "to" }, icon(next), KINDS[next].label));
     this.box.replaceChildren(
-      row("hd", element("h2", { textContent: label }), element("span", { className: "dim", textContent: passes ? `Pass ${passes + 1}, on the result of pass ${passes}` : "Pass 1, on the picture as opened" }),
+      row("hd", element("h2", { textContent: label }), element("span", { className: "dim", textContent: passes ? `Pass ${passes + 1}, on the result of pass ${passes}` : "Pass 1, on the opened picture" }),
         button({ icon: "close", label: "Close panel", className: "b sq bare close" }, () => s.show(undefined))),
       body,
       row("ft", seen, button({ text: "Cancel", key: "Esc" }, () => s.cancelPass()), button({ text: "Apply", key: "Enter" }, () => s.applyPass()), go),

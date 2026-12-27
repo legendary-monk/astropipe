@@ -148,7 +148,7 @@ export class LiveView implements Watch {
     for (const { id, of, text } of LANES) {
       const values = photos.map((p) => (p && of(p)) || NaN);
       const used = values.filter((_, i) => !photos[i]?.out);
-      lane($(`lane-${id}`), values.map((value, i) => ({ value, tone: tones[i]! })), id === "weight" ? [0, Math.max(1.15, range(used)[1])] : range(used));
+      lane($(`lane-${id}`), values.map((value, i) => ({ value, tone: tones[i]! })), id === "weight" ? [0, Math.max(1.4, range(used)[1])] : range(used));
       $(`now-${id}`).textContent = now && of(now) ? text(now) : "";
     }
     const scale = $("scale"), needle = $("needle");
@@ -185,12 +185,19 @@ export class LiveView implements Watch {
     c.strokeStyle = c.fillStyle = INK.lit;
     c.lineWidth = 2;
     c.beginPath();
-    this.falls.forEach(([k, v]) => c.lineTo(x(k), y(v / one)));
+    // Between two measurements the noise follows a power of the number of photos.
+    this.falls.forEach(([k, v], i) => {
+      const [from, before] = this.falls[i - 1] ?? [k, v], power = k > from ? Math.log(v / before) / Math.log(k / from) : 0;
+      for (let step = 1; step <= 20; step++) {
+        const at = from + ((k - from) * step) / 20;
+        c.lineTo(x(at), y((before / one) * (at / from) ** power));
+      }
+    });
     c.stroke();
     c.beginPath();
     c.arc(x(now[0]), y(now[1] / one), 3.5, 0, 7);
     c.fill();
-    $("noise-now").textContent = `${(one / now[1]).toFixed(1)} times lower`;
+    if (now[0] > 1) $("noise-now").textContent = `${(one / now[1]).toFixed(1)} times lower`;
   }
 
   /** The way of the stars over the sensor, one point for each photo. */

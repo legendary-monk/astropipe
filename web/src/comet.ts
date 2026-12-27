@@ -38,6 +38,7 @@ class Side {
   readonly box = element("figure", { className: "spot" });
   private canvas = element("canvas", { tabIndex: 0 });
   private loupe = element("canvas", { className: "loupe", hidden: true });
+  private glass = row("glass", this.canvas, this.loupe);
   private caption = element("figcaption");
   private preview: Preview | undefined;
   /** Position of the comet in pixels of the image. */
@@ -47,7 +48,7 @@ class Side {
     this.canvas.setAttribute("role", "application");
     this.canvas.ariaLabel = `${name}. Tap the comet, or move the mark with the arrow keys`;
     const step = (by: number) => () => void this.load(this.index + by, by);
-    this.box.append(row("photo", this.canvas, this.loupe), row("row", button({ icon: "up", label: "Earlier photo", className: "b sq earlier" }, step(-1)), this.caption, button({ icon: "down", label: "Later photo", className: "b sq later" }, step(1))));
+    this.box.append(row("photo", this.glass), row("row", button({ icon: "up", label: "Earlier photo", className: "b sq earlier" }, step(-1)), this.caption, button({ icon: "down", label: "Later photo", className: "b sq later" }, step(1))));
     let last: PointerEvent | undefined;
     for (const [target, slow] of [[this.canvas, 1], [this.loupe, ZOOM]] as const) {
       target.onpointerdown = (e) => {
@@ -91,7 +92,9 @@ class Side {
       const preview = await this.read(this.files.get(index)!, index);
       if (this.index !== index) return;
       this.preview = preview;
-      [this.canvas.width, this.canvas.height] = [preview.image.width, preview.image.height];
+      const { width, height } = preview.image;
+      [this.canvas.width, this.canvas.height] = [width, height];
+      this.glass.style.setProperty("--shape", String(width / height));
       this.caption.textContent = [name, clock(time, true)].filter(Boolean).join(", ");
       this.draw();
     } catch (e) {

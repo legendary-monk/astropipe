@@ -73,7 +73,7 @@ async function showLast() {
 const amount = $<HTMLInputElement>("photos-in-example");
 function drawExample() {
   const n = Math.round(2 ** amount.valueAsNumber);
-  amount.style.setProperty("--to", `${(amount.valueAsNumber / 8) * 100}%`);
+  amount.style.setProperty("--to", String(amount.valueAsNumber / 8));
   amount.setAttribute("aria-valuetext", plural(n, "photo"));
   $("example-now").textContent = plural(n, "photo");
   example($("example"), n);
