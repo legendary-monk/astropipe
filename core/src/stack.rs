@@ -128,6 +128,54 @@ pub struct Strip {
     sealed: bool,
 }
 
+/// A small picture for the screen while the stack grows. Each value stands for a block of `step` x
+/// `step` pixels. Large blocks read only half of their rows, so the stack does not wait for it.
+pub struct Glance {
+    pub step: usize,
+    pub width: usize,
+    /// First block row that starts in the strip.
+    pub first: usize,
+    y0: usize,
+    y1: usize,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Block {
+    pub sum: [f32; 3],
+    pub count: [f32; 3],
+    /// Difference between two pixels near each other. NaN when one of them has no light.
+    pub noise: f32,
+}
+
+impl Glance {
+    pub fn new(width: usize, y0: usize, y1: usize, step: usize) -> Self {
+        let (first, end, columns) = (y0.div_ceil(step), y1.div_ceil(step), width.div_ceil(step));
+        let empty = Block { sum: [0.0; 3], count: [0.0; 3], noise: f32::NAN };
+        Glance { step, width: columns, first, y0, y1, blocks: vec![empty; columns * end.saturating_sub(first)] }
+    }
+
+    /// The rows to read, each with its row of blocks. Two rows hold all colours of the sensor.
+    pub fn rows(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let (first, step) = (self.first, self.step);
+        ((first * step).max(self.y0)..self.y1)
+            .filter(move |y| step < 4 || y % step % 4 < 2)
+            .map(move |y| (y, y / step - first))
+    }
+
+    pub fn line(&mut self, line: usize) -> &mut [Block] {
+        &mut self.blocks[line * self.width..][..self.width]
+    }
+
+    /// Red, green, blue and noise of each block.
+    pub fn values(&self) -> Vec<f32> {
+        self.blocks
+            .iter()
+            .flat_map(|b| [b.sum[0] / b.count[0], b.sum[1] / b.count[1], b.sum[2] / b.count[2], b.noise])
+            .collect()
+    }
+}
+
 /// Block size of the coverage map in pixels.
 pub const COVER: usize = 8;
 
@@ -276,6 +324,47 @@ impl Strip {
         }
         self.sealed = second;
         &mut self.cells
+    }
+
+    /// Small picture of the unfinished stack, see [`Glance`]. `share` is the part of the second visit
+    /// that is done. Without it, the first photos of that visit would bring the noise back.
+    pub fn glance(&self, step: usize, share: f32) -> Glance {
+        let mut out = Glance::new(self.width, self.y0, self.y1, step);
+        let green = |c: &Cell| match (self.sealed, c.weight()) {
+            (false, _) => c.0 / c.1,
+            (true, w) if w > 0.0 => c.0 + share * c.1 / w,
+            _ => c.0,
+        };
+        let width = self.width;
+        for (y, line) in out.rows() {
+            let row = self.own(y);
+            for (b, (out, block)) in out.line(line).iter_mut().zip(row.chunks(step)).enumerate() {
+                for c in 0..3 {
+                    // Sums need no division for each pixel.
+                    let (mut v, mut n, mut d, mut w) = (0f32, 0f32, 0f32, 0f32);
+                    for cell in block {
+                        let cell = &cell[c];
+                        if !self.sealed {
+                            v += cell.0;
+                            n += cell.1;
+                        } else if !cell.0.is_nan() {
+                            v += cell.0;
+                            n += 1.0;
+                            d += cell.1;
+                            w += cell.weight();
+                        }
+                    }
+                    out.sum[c] += v + if w > 0.0 { share * d / w * n } else { 0.0 };
+                    out.count[c] += n;
+                }
+                // Pixels at this distance share no sensor pixel, so their difference is noise.
+                const APART: usize = 3;
+                if b * step + APART < width {
+                    out.noise = green(&row[b * step][1]) - green(&row[b * step + APART][1]);
+                }
+            }
+        }
+        out
     }
 
     fn own(&self, y: usize) -> &[[Cell; 3]] {

@@ -74,12 +74,36 @@ impl Raw {
     pub fn new(file: Inbox) -> Outcome<Raw> {
         import::photo(file.0).map(Raw).map_err(fail)
     }
+
+    /// Small picture of the photo as it is: width and height, then red, green and blue. Each value is
+    /// one sensor pixel, the first of its colour in a block of `step` pixels.
+    pub fn glance(&self, step: usize) -> Vec<f32> {
+        let f = &self.0;
+        // An even step meets the same colours in all blocks.
+        let step = step.next_multiple_of(2);
+        let (w, h) = (f.width / step, f.height / step);
+        let place = [0, 1, 2].map(|c| (0..4).find(|p| f.channel_at(p & 1, p >> 1) == c).unwrap_or(0));
+        let mut out = vec![w as f32, h as f32];
+        out.reserve(3 * w * h);
+        for y in 0..h {
+            for x in 0..w {
+                out.extend(place.map(|p| f.data[(y * step + (p >> 1)) * f.width + x * step + (p & 1)]));
+            }
+        }
+        out
+    }
 }
 
 /// Picture area with enough frames. `cover` joins the coverage of all pieces, top to bottom.
 #[wasm_bindgen]
 pub fn covered_area(job: &str, cover: &[f32]) -> Outcome<String> {
     json(&parse::<Job>(job)?.area(cover))
+}
+
+/// Path of the sky: two numbers for each photo, see [`Job::path`]. NaN without a place in the stack.
+#[wasm_bindgen]
+pub fn sky_path(job: &str) -> Outcome<Vec<f64>> {
+    Ok(parse::<Job>(job)?.path().into_iter().flat_map(|p| p.unwrap_or([f64::NAN; 2])).collect())
 }
 
 /// Joins calibration photos of all kinds.
@@ -286,6 +310,16 @@ impl Engine {
     /// Frees the current frame. The decoder needs the room.
     pub fn drop_frame(&mut self) {
         self.frame = None;
+    }
+
+    /// Small picture of a piece while the stack grows: first row and width in blocks of `step` pixels,
+    /// then red, green, blue and noise of each block. `share` is the part of the second pass that is
+    /// done, and nothing in the first.
+    pub fn glance(&self, piece: usize, step: usize, visits: usize, share: Option<f32>) -> Outcome<Vec<f32>> {
+        let small = self.piece(piece)?.glance(self.job()?, step, visits, share.unwrap_or(0.0));
+        let mut out = vec![small.first as f32, small.width as f32];
+        out.extend(small.values());
+        Ok(out)
     }
 
     pub fn cover(&mut self, piece: usize) -> Outcome<Vec<f32>> {
