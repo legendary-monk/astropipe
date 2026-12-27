@@ -227,11 +227,12 @@ export function basePanel(s: Studio): Panel {
     s.update();
     say(layers.length && !look.layers?.length ? `${label}. Undo brings your layers back.` : label);
   };
-  const looks = row("looks", ...LOOKS.map(({ label, help, change }) => {
-    const b = button({ className: "look" }, () => wear(change, label));
+  const card = (label: string, help: string, action: () => void) => {
+    const b = button({ className: "look" }, action);
     b.append(element("b", { textContent: label }), element("small", { textContent: help }));
     return b;
-  }));
+  };
+  const looks = row("looks", ...LOOKS.map(({ label, help, change }) => card(label, help, () => wear(change, label))));
   const mine = element("div", { className: "group" });
   const drawMine = keyed(() => saved("my looks"), () => {
     const keep = button({ icon: "plus", text: "Save this look" }, () => askName(keep, "Save tools and layers", `My look ${saved("my looks").length + 1}`, (label) => {
@@ -249,7 +250,7 @@ export function basePanel(s: Studio): Panel {
   });
   // Without the automatic curve these sliders have nothing to work on. A layer then does the same.
   const instead = element("div", { className: "group" }, element("p", { className: "dim", textContent: "You stretch this picture by hand. Do these as layers after the stretch:" }),
-    row("g2", ...([["stars", "Star size and brightness"], ["nebula", "Nebula and faint detail"], ["core", "Bright cores"], ["colour", "Colour strength"]] as const).map(([kind, text]) => button({ icon: kind, text }, () => s.addLayer(kind)))));
+    row("looks", ...([["stars", "Stars", "Size and brightness"], ["nebula", "Nebula", "Contrast and faint detail"], ["core", "Bright cores", "Hold back the light"], ["colour", "Colour", "Strength and warmth"]] as const).map(([kind, name, help]) => card(name, help, () => s.addLayer(kind)))));
   const sync: (() => void)[] = [];
   const fits = (key: string) => s.has[key as keyof typeof s.has] ?? true;
   const groups = GROUPS.filter((g) => g.tools.some((t) => fits(t.key))).map(({ label, tools }) => element("div", { className: "group" }, element("h3", { textContent: label }), ...tools.map((t) => {

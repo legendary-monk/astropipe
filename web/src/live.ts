@@ -249,7 +249,7 @@ export class LiveView implements Watch {
 
   /** Noise of the picture, against the number of photos and the best possible fall. */
   private fall() {
-    const n = this.order.length || this.photos.filter((p) => !p?.out).length, s = surface($("noise"));
+    const n = this.order.length || this.photos.filter((p) => !p?.out).length, s = surface($("fall"));
     if (!s || n < 2) return;
     const { c, w, h } = s, x = (k: number) => 1 + ((k - 1) / (n - 1)) * (w - 2), y = (v: number) => h - 1.5 - v * (h - 4);
     c.lineWidth = 1;

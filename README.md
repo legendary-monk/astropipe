@@ -24,7 +24,7 @@ The editor is designed for a tablet and a desktop browser. It also works on a ph
 | Sky and landscape | Both sharp, without a hand-made mask. Paint a line to correct the border |
 | Star trails | Lines without gaps above a sharp landscape, with an optional comet effect |
 
-No settings are necessary. Expert options: outlier rejection, star width, weights, dark, flat and bias photos, a list with the measured values of each photo, and another stack without a new measurement.
+No settings are necessary. While the app works, the picture grows on the screen with the measured values of each photo, the fall of the noise and the path of the stars. After it, a table shows star width, roundness, sky, noise, stars and weight of each photo. There you leave photos out, choose the base photo, and stack again without a new measurement. Exact settings: outlier limits, size, star width, weights, and dark, flat and bias photos.
 
 Method and measurements: [docs/stacking.md](docs/stacking.md). Comparison with Siril, DeepSkyStacker, ASTAP and Sequator: [bench/README.md](bench/README.md).
 
