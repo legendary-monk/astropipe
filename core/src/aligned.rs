@@ -25,8 +25,9 @@ pub struct Tone {
     black: f32,
     curve: f32,
     colour: f32,
+    /// Below this brightness, colours fade.
+    dark: f32,
     /// Light and brightness of the sky, when dark ground needs a lift.
-    #[serde(default)]
     lift: Option<[f32; 2]>,
 }
 
@@ -64,6 +65,7 @@ impl Tone {
             black,
             curve: low.exp(),
             colour: 2.0 * colour.clamp(0.0, 1.0),
+            dark: 0.5 * place,
             lift: land.then_some([place, target]),
         }
     }
@@ -77,7 +79,8 @@ impl Tone {
         // A block has at least one pixel of each colour in four.
         let noise = [0, 1, 2].map(|c| typical(&|a| a.noise[c]) * 2.0 / step.max(2) as f32);
         let source = known.first().map(|a| a.source.clone()).unwrap_or_default();
-        Tone::new(sky, noise, &source, false, 0.6, 0.5)
+        // Strong, because the user looks for a faint comet.
+        Tone::new(sky, noise, &source, false, 1.0, 0.5)
     }
 
     /// Values for the screen, from 0 to 1.
@@ -85,10 +88,7 @@ impl Tone {
         let v = [0, 1, 2].map(|c| v[c] * self.gain[c] + self.offset[c]);
         let v = self.to_srgb.map_or(v, |m| [0, 1, 2].map(|r| (0..3).map(|c| m[r][c] * v[c]).sum()));
         let v = v.map(|v| (v - self.black) / (1.0 - self.black));
-        let l = luminance(v);
-        if l <= 1e-6 {
-            return [0.0; 3];
-        }
+        let l = luminance(v).max(0.0);
         // One factor for all colours keeps the hue. Colour in the dark is noise.
         let mut out = bend(l, self.curve);
         if let Some([sky, target]) = self.lift {
@@ -97,7 +97,9 @@ impl Tone {
             out = (out.powi(4) + lifted.powi(4)).sqrt().sqrt();
         }
         let k = self.colour * (0.25 + 0.75 * ((out - 0.06) / 0.2).clamp(0.0, 1.0));
-        v.map(|v| (out + (v / l * out - out) * k).clamp(0.0, 1.0))
+        // Dark pixels are mostly noise. Without the lower limit, their colour would become extreme.
+        let k = k * out / l.max(self.dark);
+        v.map(|v| (out + (v - l) * k).clamp(0.0, 1.0))
     }
 }
 

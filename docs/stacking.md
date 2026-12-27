@@ -110,6 +110,47 @@ Faint stars in this zone lose 1 to 2 % of their light, bright stars none. There 
 | Rejection with noise measured from the samples | With 5 to 8 photos and 10 to 30 % outliers, 4.8 to 12.6 times the error of the ideal stack. Known noise: 1.01 times or less |
 | Neural networks | They add learned content. The app promises that nothing is invented |
 
+## Comet stack
+
+The comet moves against the stars, so one stack cannot show both. The user marks the comet in two photos.
+
+1. The marks become directions on the sky. The comet goes along a great circle with a constant speed, by the middle of each exposure. Without usable capture times, the order of the photos takes their place, and the program says so.
+2. The normal stack is made first. Each photo also gives a small part around the expected place of the comet.
+3. A matched filter over all these parts together corrects both ends of the way. The marks count as a measurement with an error of 4 pixels. Below 6 sigma the marks stay as they are.
+4. The second stack turns each photo with the comet. The stars come from the first stack and are subtracted from each photo. The centres of bright stars are left out when the way is longer than 40 pixels.
+5. With sharp stars: around the comet, the picture is the comet stack plus the stars of the first stack. Far away, it is the first stack without any change.
+
+All numbers are from synthetic scenes of 0.8 megapixels. **No real comet session was tested.**
+
+| Star light left in the comet stack, way 80 px, 30 photos | faint stars (90 to 300) | 300 to 1000 | 1000 to 5000 | above 5000 |
+|---|---|---|---|---|
+| Rejection only | 111 % | 89 % | 44 % | 6 % |
+| With subtraction | 10 % | 4 % | 4 % | 0.2 % |
+
+The level on the line of a star is at most 0.4 sigma above the sky beside it. With rejection only and a way of 15 pixels it was 28 sigma. This is why there are always two stacks.
+
+Marks with an error of 3 pixels on each axis (median 4.6 pixels), ten scenes for each line. Error of the comet after the correction:
+
+| Scene | median | worst | corrected |
+|---|---|---|---|
+| Bright comet, way 80 px | 0.7 px | 0.8 px | 10 of 10 |
+| Phone, way 40 px | 1.0 px | 1.4 px | 10 of 10 |
+| Weak comet | 1.9 px | 3.2 px | 10 of 10 |
+| Way 20 px | 1.3 px | 5.5 px | 8 of 10 |
+| 10 photos, way 30 px | 1.8 px | 5.4 px | 8 of 10 |
+| Very weak comet | 4.9 px | 6.7 px | 0 of 10, the marks stay |
+
+Limits:
+
+- A way below 4 pixels gives an error. Below about 30 pixels, stars that touch the head stay as short lines.
+- Nebulae behind the comet become blurred along the way, everywhere in a stack of the comet alone.
+- The speed must be constant. Star trails cannot follow a comet.
+- Each photo is read four times instead of two, so the stack takes about twice as long. The memory for stacking does not change.
+
+## Aligned photos
+
+Each photo becomes one file with the same position, brightness and look, for a time-lapse. One photo is in memory at a time. The curve comes from the session and not from the photo, so nothing flickers. On 12 synthetic photos with two different exposure times: stars within 0.07 pixels on each axis, star light from 0.95 to 1.03, sky from 0.998 to 1.001 of the mean. With a still ground, the photos keep the small jumps of a lens stabiliser. Satellites stay, because each file is one photo. Parts outside of a moved photo are black.
+
 ## Landscape mask
 
 Overlap with the true mask (IoU) in the experiments: 0.96 to 0.99 for hills, forest, a tower, lit ground and a town. It fails when the ground is as bright as the sky and has no texture. The user then paints a short line on the wrong part, and the graph cut uses the line as a fixed fact.

@@ -106,4 +106,4 @@ npm run dev --prefix web    # local web app
 cargo run --release -p astro-pipe -- FOLDER_OR_FILES... -o result
 ```
 
-Writes `result.jpg`, `result.tif` (16-bit), `result.fits` and `result-linear.tif` (linear stack, 32-bit). `--help` lists the options.
+Writes `result.jpg`, `result.tif` (16-bit), `result.fits` and `result-linear.tif` (linear stack, 32-bit). `--help` lists the options. `--follow PHOTO:X,Y PHOTO:X,Y` follows a comet that you mark in two photos. `--aligned FOLDER` writes each photo with the same position and look, for a time-lapse.
