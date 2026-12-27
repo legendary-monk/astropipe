@@ -55,7 +55,8 @@ pub fn photo(bytes: Vec<u8>) -> Result<Frame, String> {
 /// Keeps one colour per pixel, as a sensor does, because the stacker works on sensor data. The
 /// shifts between the photos bring the other colours back.
 fn mosaic(l: Linear) -> Frame {
-    let source = Source { pattern: [0, 1, 1, 2], ..l.source };
+    let mut source = Source { pattern: [0, 1, 1, 2], ..l.source };
+    source.meta.developed = true;
     let color = |i: usize| source.pattern[((i / l.width) & 1) * 2 + ((i % l.width) & 1)] as usize;
     let data = (0..l.width * l.height).map(|i| l.rgb[color(i)][i]).collect();
     Frame { width: l.width, height: l.height, data, source }

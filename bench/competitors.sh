@@ -158,14 +158,16 @@ install_tools() {
     done
 }
 
-count() { find "$1" -maxdepth 1 -type f | wc -l; }
+# Photos of a folder. Links count, notes do not.
+photos() { find -L "$1" -maxdepth 1 -type f ! -name "*.txt"; }
+count() { photos "$1" | wc -l; }
 
 # Each function takes INPUT WORK_DIR OUTPUT.fits and prints "frames used: N of M".
 
 run_siril_script() {
     local script=$1 input=$2 work=$3 output=$4
     mkdir -p "$work/lights" "$work/home"
-    find "$input" -maxdepth 1 -type f -exec ln -s -t "$work/lights" {} +
+    photos "$input" | xargs -d '\n' ln -s -t "$work/lights"
     HOME=$work/home XDG_CONFIG_HOME=$work/home XDG_DATA_HOME=$work/home \
         "$SIRIL" -d "$work" -s "$here/competitors/$script" >"$work/log" 2>&1 || return 1
     echo "frames used: $(grep -aoE 'Integration of [0-9]+' "$work/log" | tail -1 | grep -oE '[0-9]+') of $(count "$input")"
@@ -179,7 +181,7 @@ run_dss() {
     mkdir -p "$work/home"
     {
         printf 'DSS file list\nCHECKED\tTYPE\tFILE\n'
-        find "$input" -maxdepth 1 -type f | sort | sed 's/^/1\tlight\t/'
+        photos "$input" | sort | sed 's/^/1\tlight\t/'
         grep '^#V5WS#' "$here/competitors/dss.settings"
     } >"$work/list.txt"
     HOME=$work/home QT_QPA_PLATFORM=offscreen \

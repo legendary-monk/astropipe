@@ -77,7 +77,7 @@ export class Runner {
       this.hire(false);
       this.units = { done: 0, total: 2 * measured.files.length, start: performance.now() };
       await this.crew[0]!.call("loadStats", measured.dir);
-      if (measured.calibrated) await Promise.all(this.crew.map((w) => w.call("useCalibration", measured.dir)));
+      if (measured.calibrated) await this.calibrate(measured.dir);
       await this.run(await this.plan(measured, settings), files);
     } finally {
       this.crew.forEach((w) => w.close());
@@ -89,7 +89,7 @@ export class Runner {
     try {
       // The browser may have stopped the page because memory ran out.
       this.hire(session.running);
-      if (session.measured.calibrated) await Promise.all(this.crew.map((w) => w.call("useCalibration", session.measured.dir)));
+      if (session.measured.calibrated) await this.calibrate(session.measured.dir);
       await this.run(session, files);
     } finally {
       this.crew.forEach((w) => w.close());
@@ -114,13 +114,19 @@ export class Runner {
     this.facts[name] = +((performance.now() - since) / 1000).toFixed(1);
   }
 
+  /** Only one worker at a time can open a file itself, so all get it from here. */
+  private async calibrate(dir: string) {
+    const file = await readFile(dir, "calibration.bin");
+    await Promise.all(this.crew.map((w) => w.call("useCalibration", file)));
+  }
+
   private async measure(files: File[], calibrators: Calibrator[]): Promise<Measured> {
     const began = performance.now();
     const dir = `measured-${Date.now()}`;
     if (calibrators.length) {
       this.report("calibrate", 0, 1, []);
       await this.crew[0]!.call("calibrate", dir, calibrators.map(({ kind, file }) => ({ kind, file, name: file.name })));
-      await Promise.all(this.crew.map((w) => w.call("useCalibration", dir)));
+      await this.calibrate(dir);
     }
     const analyses = new Array<string>(files.length).fill("null");
     const rejected: Rejected[] = [];

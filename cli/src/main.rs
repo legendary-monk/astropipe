@@ -169,7 +169,13 @@ fn files(input: PathBuf) -> Result<Vec<PathBuf>, String> {
         return Ok(vec![input]);
     }
     let entries = std::fs::read_dir(&input).map_err(|e| format!("{}: {e}", input.display()))?;
-    let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    // Programs put lists and notes beside the photos.
+    let other = |p: &Path| {
+        let end = p.extension().unwrap_or_default().to_ascii_lowercase();
+        p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
+            || ["txt", "xmp", "json", "html", "log", "md"].iter().any(|e| end == *e)
+    };
+    let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && !other(p)).collect();
     found.sort();
     Ok(found)
 }

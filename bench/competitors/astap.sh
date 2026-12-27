@@ -13,7 +13,7 @@ work=$(realpath "$work")
 [ -z "$(ls -A "$work")" ] || { echo "$work must be empty" >&2; exit 1; }
 mkdir -p "$work/lights" "$work/home/.config/astap"
 # ASTAP writes converted files next to the input, so it gets its own folder of links.
-find "$input" -maxdepth 1 -type f | sort | while read -r f; do ln -s "$f" "$work/lights/"; done
+find -L "$input" -maxdepth 1 -type f ! -name "*.txt" | sort | while read -r f; do ln -s "$f" "$work/lights/"; done
 
 {
     printf '[main]\nwindow_left=1250\nwindow_top=0\nwindow_height=600\nwindow_width=300\n'
@@ -52,6 +52,6 @@ timeout "${ASTAP_TIMEOUT:-3600}" xvfb-run -a -s "-screen 0 1600x1000x24" bash -c
 '
 result=$(ls "$work"/lights/*_stacked.fits)
 # The file name holds "frames x seconds".
-total=$(find "$input" -maxdepth 1 -type f | wc -l)
+total=$(find -L "$input" -maxdepth 1 -type f ! -name "*.txt" | wc -l)
 echo "frames used: $(basename "$result" | grep -oE '[0-9]+x[0-9]+' | tail -1 | cut -dx -f1) of $total"
 cp "$result" "$output"

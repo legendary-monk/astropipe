@@ -4,7 +4,8 @@
 Usage: compare.py NAME=FILE.fits...
 
 All values are independent of brightness scaling, so different programs compare fairly.
-  snr         signal of bright stars (rank 100 to 400) against the noise of empty sky
+  snr         signal of bright stars (rank 100 to 400) against the noise of empty sky, green only
+  all         the same with the best sum of all three colours. Noise that the colours share counts
   fwhm        star width in pixels, centre and corners
   elongation  0 is round, centre and corners
 """
@@ -27,10 +28,10 @@ def background(image):
 
 
 def measure(path):
-    data = fits.getdata(path).astype(np.float32)
-    green = np.nan_to_num(data[1] if data.ndim == 3 else data)
-    green = green[: green.shape[0] // 8 * 8, : green.shape[1] // 8 * 8]
-    green = green - background(green)
+    data = np.nan_to_num(fits.getdata(path).astype(np.float32))
+    data = (data if data.ndim == 3 else data[None])[:, : data.shape[-2] // 8 * 8, : data.shape[-1] // 8 * 8]
+    colours = [c - background(c) for c in data]
+    green = colours[len(colours) // 2]
     h, w = green.shape
     sums = nd.uniform_filter(green, 7) * 49
     peaks = np.argwhere((green == nd.maximum_filter(green, 9)))
@@ -43,6 +44,17 @@ def measure(path):
     # Noise of the same aperture on empty sky. Covers correlation between pixels.
     sky = sums[43:-43:7, 43:-43:7].ravel()
     noise = 1.4826 * np.median(np.abs(sky - np.median(sky)))
+
+    flux, empty = [], []
+    for c in colours:
+        total = nd.uniform_filter(c, 7) * 49
+        flux.append(np.median([total[p] for p in peaks]))
+        empty.append(total[43:-43:7, 43:-43:7].ravel())
+    empty = np.array(empty)
+    empty -= np.median(empty, axis=1, keepdims=True)
+    # Without stars and nebulae.
+    empty = empty[:, (np.abs(empty) < 4.5 * np.median(np.abs(empty), axis=1, keepdims=True)).all(0)]
+    both = np.sqrt(flux @ np.linalg.solve(np.atleast_2d(np.cov(empty)), flux))
 
     grid = np.mgrid[-5:6, -5:6]
     window = np.exp(-(grid**2).sum(0) / (2 * 2.0**2))
@@ -61,11 +73,12 @@ def measure(path):
         row = (2.355 * np.sqrt(short * long), 1 - short / long)
         (centre if r < 0.2 else corner if r > 0.45 else []).append(row)
     centre, corner = np.median(centre, 0), np.median(corner, 0)
-    return np.median([sums[p] for p in peaks]) / noise, centre, corner, (w, h)
+    return np.median([sums[p] for p in peaks]) / noise, both, centre, corner, (w, h)
 
 
-print(f"{'':12}{'snr':>8}{'fwhm centre/corner':>22}{'elongation centre/corner':>27}{'size':>14}")
-for arg in sys.argv[1:]:
-    name, path = arg.split("=", 1)
-    snr, a, b, size = measure(path)
-    print(f"{name:12}{snr:8.0f}{a[0]:14.2f} /{b[0]:6.2f}{a[1]:19.3f} /{b[1]:6.3f}{size[0]:9}x{size[1]}")
+if __name__ == "__main__":
+    print(f"{'':12}{'snr':>8}{'all':>8}{'fwhm centre/corner':>22}{'elongation centre/corner':>27}{'size':>14}")
+    for arg in sys.argv[1:]:
+        name, path = arg.split("=", 1)
+        snr, both, a, b, size = measure(path)
+        print(f"{name:12}{snr:8.0f}{both:8.0f}{a[0]:14.2f} /{b[0]:6.2f}{a[1]:19.3f} /{b[1]:6.3f}{size[0]:9}x{size[1]}")

@@ -1,7 +1,8 @@
 // End-to-end test of the built app on an emulated phone.
 // Usage: node e2e/run.mjs PHOTO_FOLDER REFERENCE.fits [SCREENSHOT_FOLDER]
 // REFERENCE.fits is the stack that the command-line tool makes from the same photos.
-// The environment variable LANDSCAPE can name a folder with photos that show a landscape.
+// The environment variable LANDSCAPE can name a folder with photos that show a landscape, and DARKS a
+// folder with dark photos for them.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -226,10 +227,18 @@ try {
   // A landscape is found without a question. The user can then correct its border.
   if (process.env.LANDSCAPE) {
     const list = readdirSync(process.env.LANDSCAPE).sort().map((n) => join(process.env.LANDSCAPE, n));
+    if (process.env.DARKS) {
+      const darks = readdirSync(process.env.DARKS).map((n) => join(process.env.DARKS, n));
+      await page.locator("#stacking").getByText("Expert options").click();
+      await page.setInputFiles("#first-dark", darks);
+      await visible(page, `Dark photos: ${darks.length}`);
+      await shot(page, "expert");
+    }
     await page.setInputFiles("#files", list);
     await visible(page, `Sky and landscape. Made from ${list.length} of ${list.length}`);
     await idle();
     await shot(page, "landscape");
+    assert.ok(!(await page.locator("#note").isVisible()), "the dark photos fit");
     const found = await pixels();
     await page.getByRole("tab", { name: "Landscape" }).click();
     await page.locator("#land").fill("1");

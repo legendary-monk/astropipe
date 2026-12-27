@@ -187,6 +187,12 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
         }
         links = now;
     }
+    // The picture gets exactly the geometry of the reference frame, so the lens shift of that frame
+    // belongs to the camera. Otherwise the sky moves against the landscape.
+    if let Some(&(Pose { shift: [x, y], .. }, _)) = poses.get(&reference) {
+        (camera.cx, camera.cy) = (camera.cx + x, camera.cy + y);
+        poses.values_mut().for_each(|(p, _)| p.shift = [p.shift[0] - x, p.shift[1] - y]);
+    }
     for &i in &used {
         reject[i] = if poses.contains_key(&i) { None } else { Some(Reject::NoMatch) };
     }

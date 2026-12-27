@@ -121,6 +121,9 @@ pub struct Job {
 /// Rounds to whole pieces of the coverage map and of the sky model.
 const ALIGN: usize = 16;
 
+/// Distance from a hot pixel to pixels without its light, after a camera has developed the photo.
+const BLOB: usize = 6;
+
 impl Job {
     pub fn new(analyses: &[Analysis], cues: &Cues, settings: &Settings) -> Result<Job, String> {
         let mut chosen = analyses.to_vec();
@@ -166,9 +169,29 @@ impl Job {
         Ok(job)
     }
 
+    fn is_ground(&self, x: f32, y: f32) -> bool {
+        self.land.as_ref().is_some_and(|l| l.mask.has_ground() && l.mask.distance(x as f64, y as f64) < l.margin)
+    }
+
     /// Errors of the sensor. The offsets below a landscape would hold its texture.
     pub fn defects(&self, sensor: SensorStats) -> Defects {
-        let mut defects = sensor.finish(self.plan.moving(), self.plan.certainty(), self.plan.rounded());
+        let (plan, developed) = (&self.plan, self.plan.source.meta.developed);
+        let reach = if developed { BLOB } else { 2 };
+        let mut defects = sensor.finish(plan.moving(), plan.certainty(), plan.rounded(), reach);
+        if developed {
+            // Lamps and still stars look the same as these spots.
+            let sky = |i: &u32| !self.is_ground((*i as usize % plan.width) as f32, (*i as usize / plan.width) as f32);
+            defects.hot.retain(|i| plan.drift > BLOB as f32 && sky(i));
+            let near = |i: u32| {
+                let (x, y) = (i as usize % plan.width, i as usize / plan.width);
+                let row =
+                    move |y| (x.saturating_sub(2)..(x + 3).min(plan.width)).map(move |x| (y * plan.width + x) as u32);
+                (y.saturating_sub(2)..(y + 3).min(plan.height)).flat_map(row)
+            };
+            defects.hot = defects.hot.iter().flat_map(|&i| near(i)).collect();
+            defects.hot.sort_unstable();
+            defects.hot.dedup();
+        }
         if let Some(land) = &self.land {
             land.mask.free_offsets(&mut defects.offset, self.plan.width, cell_size(self.plan.width));
         }

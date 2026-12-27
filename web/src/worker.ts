@@ -122,12 +122,8 @@ const api = {
     const bytes = all.finish() as Uint8Array<ArrayBuffer>;
     await save(dir, "calibration.bin", 1, () => bytes);
   },
-  async useCalibration(dir: string) {
-    const file = await open(dir, "calibration.bin");
-    const bytes = new Uint8Array(file.getSize());
-    file.read(bytes);
-    file.close();
-    engine.set_calibration(bytes);
+  async useCalibration(file: Blob) {
+    engine.set_calibration(new Uint8Array(await file.arrayBuffer()));
   },
   mismatch: (): string | undefined => engine.mismatch(),
   async measure(file: Blob, i: number, count: number): Promise<string> {

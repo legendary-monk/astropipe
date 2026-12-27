@@ -17,7 +17,7 @@ Every claim has a tag. The tag says what was opened, not how much the claim is b
 
 Symbols: `y_i` sample of frame i, `s_i` its noise after brightness scaling, `T_i` transparency, `f_i` star FWHM, `N` frames, `k` outliers at one pixel. "Cell" is the state per pixel and channel.
 
-### What the app does today (read in `core/src/stack.rs`, `core/src/register.rs`)
+### What the app did before this study (read in `core/src/stack.rs`, `core/src/register.rs`)
 - State: mean, spread, weight, 3 x f32 per channel, so 36 bytes per pixel: 432 MB at 12 MP, 864 MB at 24 MP.
 - Two passes: `add`, then `prune`. Prune removes a sample when `d^2 > min(0.72 (n-w)/w, 9) * max(spread/n, floor)`.
 - Weight: one number per frame, `1/(noise*scale)^2 * min(1, (median f / f)^2)`.

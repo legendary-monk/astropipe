@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Error of a stacked landscape against the exact picture, in sensor steps of one frame (green).
+
+Usage: landscape.py DIR NAME=FILE.fits...
+
+DIR comes from `cargo run --release -p astro-lab --example land -- DIR`. The files are stacks of
+DIR/frames on the middle frame. Smooth differences of sky and ground are not counted: they are light
+pollution, and an editor removes them.
+"""
+import sys
+
+import numpy as np
+from astropy.io import fits
+from scipy import ndimage as nd
+
+root = sys.argv[1]
+sky = np.frombuffer(open(f"{root}/sky.pgm", "rb").read().split(b"255\n", 1)[1], np.uint8)
+raw = lambda name: np.fromfile(f"{root}/{name}.f32", "<f4")
+W = 1024
+sky = sky.reshape(-1, W) > 0
+passed = raw("pass").reshape(-1, W)
+near = np.minimum(nd.distance_transform_edt(sky), 1e9) * sky + nd.distance_transform_edt(~sky) * ~sky
+y, x = np.mgrid[-1 : 1 : sky.shape[0] * 1j, -1 : 1 : W * 1j]
+smooth = np.stack([np.ones_like(x), x, y, x * x, x * y, y * y], -1)
+
+
+# Distance from the horizon in pixels.
+RINGS = ((8, 24), (4, 8), (1, 4))
+
+
+def errors(image, truth):
+    image = image / passed
+    rest = np.zeros_like(image)
+    edge = np.zeros_like(sky)
+    edge[40:-12, 40:-40] = True
+    # Pixels on the line itself are part sky, part ground. Star cores show the sharpness, which
+    # compare.py measures.
+    good = edge & (near >= 2) & np.isfinite(image) & (truth < 20)
+    for part in (sky, ~sky):
+        # Level, smooth difference and brightness scale, without the border and without outliers.
+        use = part & edge & (near > 30) & (truth < 1500)
+        a = np.concatenate([smooth, truth[..., None]], -1)
+        for _ in range(5):
+            c = np.linalg.lstsq(a[use], image[use], rcond=None)[0]
+            r = (image - a @ c) / c[-1]
+            use &= np.abs(r) < 4 * 1.4826 * np.median(np.abs(r[use]))
+        rest[part] = r[part]
+    rms = lambda m: np.sqrt((rest[m & good] ** 2).mean())
+    return rms(sky & (near > 24)), *(rms((near > a) & (near <= b)) for a, b in RINGS), rms(~sky & (near > 24))
+
+
+print(f"{'':28}{'sky':>8}" + "".join(f"{f'{a}-{b} px':>9}" for a, b in RINGS) + f"{'ground':>8}")
+rows = [("astro-pipe", raw("ours"), raw("truth-ours"))]
+for arg in sys.argv[2:]:
+    name, path = arg.split("=", 1)
+    data = fits.getdata(path).astype(np.float32)
+    rows.append((name, data[1], raw("truth-middle")))
+for name, image, truth in rows:
+    a, *b, c = errors(image.reshape(-1, W).astype(np.float64), truth.reshape(-1, W).astype(np.float64))
+    print(f"{name:28}{a:8.2f}" + "".join(f"{v:9.2f}" for v in b) + f"{c:8.2f}")

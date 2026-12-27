@@ -1,7 +1,0 @@
-requires 1.2.0
-cd lights
-convert light -debayer -out=../process
-cd ../process
-register light
-stack r_light rej 3 3 -norm=addscale -out=../siril
-close
