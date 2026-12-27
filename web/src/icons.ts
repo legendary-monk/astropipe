@@ -50,6 +50,9 @@ const SHAPES = {
   stars: `<path d="m9 5 1.5 4.5L15 11l-4.5 1.5L9 17l-1.5-4.5L3 11l4.5-1.5z"/><path d="M18 5v4m-2-2h4M17 16.5v3m-1.5-1.5h3"/>`,
   spikes: `<path d="M12 2.5v19M2.5 12h19M7.5 7.5l9 9m0-9-9 9"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/>`,
   hyperbolic: `<path d="M4 4v16h16"/><path d="M4.5 19.5c5 0 5.5-1.5 6.5-7s2-8 9-8"/><circle cx="11" cy="12" r="1.7" fill="currentColor"/>`,
+  map: `<path d="M5 17 9 6l7 4 3 8-8-2z"/><g fill="currentColor"><circle cx="5" cy="17" r="1.6"/><circle cx="9" cy="6" r="1.6"/><circle cx="16" cy="10" r="1.6"/><circle cx="19" cy="18" r="1.6"/><circle cx="11" cy="16" r="1.6"/></g>`,
+  comet: `<circle cx="7.5" cy="16.5" r="3" fill="currentColor"/><path d="M9 12.5 19.5 4M11.5 15 20 9.5M6 11 13 4"/>`,
+  table: `<path d="M4 6h4M4 12h4M4 18h4M11 6h9M11 12h6M11 18h8"/>`,
   home: `<path d="M4 11 12 4.5 20 11M6 9.5V19.5h12V9.5"/>`,
   check: `<path d="m5 12.5 4.5 4.5L19 7.5"/>`,
 };

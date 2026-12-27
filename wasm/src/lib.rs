@@ -75,15 +75,16 @@ impl Raw {
         import::photo(file.0).map(Raw).map_err(fail)
     }
 
-    /// Small picture of the photo as it is: width and height, then red, green and blue. Each value is
-    /// one sensor pixel, the first of its colour in a block of `step` pixels.
-    pub fn glance(&self, step: usize) -> Vec<f32> {
+    /// Small picture of the photo as it is: width, height and the size of a block, then red, green and
+    /// blue. Each value is one sensor pixel, the first of its colour in the block. `side` is the
+    /// longest side of the picture.
+    pub fn glance(&self, side: usize) -> Vec<f32> {
         let f = &self.0;
         // An even step meets the same colours in all blocks.
-        let step = step.next_multiple_of(2);
+        let step = f.width.max(f.height).div_ceil(side.max(1)).next_multiple_of(2);
         let (w, h) = (f.width / step, f.height / step);
         let place = [0, 1, 2].map(|c| (0..4).find(|p| f.channel_at(p & 1, p >> 1) == c).unwrap_or(0));
-        let mut out = vec![w as f32, h as f32];
+        let mut out = vec![w as f32, h as f32, step as f32];
         out.reserve(3 * w * h);
         for y in 0..h {
             for x in 0..w {

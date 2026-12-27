@@ -8,6 +8,10 @@ export type Look = {
   corners: number; sky: number; cores: number; detail: number; warmth: number; green: number;
   /** Brightness of the landscape. */
   land: number;
+  /** Strength of the sharpening with the measured star shape. */
+  deblur: number;
+  /** Soft light around bright stars. */
+  glow: number;
   /** Dark as recorded, without the automatic brightness curve. */
   linear: boolean;
   /** From bottom to top. */
@@ -22,7 +26,7 @@ export type Slider = Exclude<keyof Look, "turn" | "crop" | "linear" | "layers">;
 
 export const AUTO: Look = {
   stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1, corners: 0, sky: 0.5,
-  cores: 0, detail: 0, warmth: 0.5, green: 0.8, land: 0.5, linear: false, layers: [], turn: 0, crop: [0, 0, 1, 1], frame: 0,
+  cores: 0, detail: 0, warmth: 0.5, green: 0.8, land: 0.5, deblur: 0, glow: 0, linear: false, layers: [], turn: 0, crop: [0, 0, 1, 1], frame: 0,
 };
 
 /** These tools need the automatic brightness curve. */
@@ -37,6 +41,7 @@ export const GROUPS: { label: string; tools: Tool[] }[] = [
     { key: "corners", label: "Dark corner repair", help: "Replaces flat frames. Starts at 0 when a large nebula fills the centre." },
     { key: "sky", label: "Sky darkness", help: "Deepens the background. Too much hides faint nebulae.", middle: true },
     { key: "noise", label: "Noise reduction", help: "Cleans the sky and leaves the stars sharp." },
+    { key: "deblur", label: "Deblur", help: "Removes blur with the star shape measured in this picture. Invents nothing." },
   ] },
   { label: "Light", tools: [
     { key: "stretch", label: "Faint detail", help: "Lifts dim nebulae out of the dark." },
@@ -51,6 +56,7 @@ export const GROUPS: { label: string; tools: Tool[] }[] = [
   { label: "Stars", tools: [
     { key: "stars", label: "Star size", help: "Smaller stars let a nebula stand out." },
     { key: "starlight", label: "Star brightness", help: "Zero removes the stars." },
+    { key: "glow", label: "Star glow", help: "Soft light around bright stars, as a fog filter gives." },
   ] },
   { label: "Landscape", tools: [
     { key: "land", label: "Landscape brightness", help: "Zero is a dark outline. The sky does not change." },

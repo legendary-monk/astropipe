@@ -1,5 +1,10 @@
 // The panels beside the picture: layers, actions, base settings, history and histogram.
-import { Options, PhotoList } from "./stacking";
+import { markComet } from "./comet";
+import { features } from "./features";
+import { BY_YOU } from "./session";
+import { Options } from "./stacking";
+import { PhotoTable } from "./table";
+import type { Choice } from "./table";
 import { histogram, lost, quantile, surface } from "./charts";
 import { askName, button, choice, draggable, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import { icon } from "./icons";
@@ -276,42 +281,81 @@ export function basePanel(s: Studio): Panel {
 
 /** Everything to stack the same photos again in another way. */
 export function stackPanel(s: Studio): Panel {
-  const { settings, photos } = s.file;
-  const options = new Options(element("div"), "again", false);
+  const { settings, photos = [], reference } = s.file;
+  const choice: Choice = { out: new Set(settings?.left_out), base: settings?.base ?? null };
+  let follow = settings?.follow ?? null;
+  /** What waits until the user has selected the photos. */
+  let next: (files: Map<number, File>) => void = () => {};
+  const same = element("input", { type: "file", multiple: true, id: "same", ariaLabel: "Select the same photos" });
+  same.onchange = () => {
+    const files = s.source.files([...(same.files ?? [])]);
+    same.value = "";
+    if (files) next(files);
+    else say("Select the same photos as before");
+  };
+  // The browser forgets the photos when the page closes.
+  const withFiles = (run: (files: Map<number, File>) => void) => {
+    const files = s.source.files();
+    if (files) return run(files);
+    next = run;
+    same.click();
+  };
+  const start = () => withFiles(() => {
+    const now = { ...options.value, left_out: [...choice.out].sort((a, b) => a - b), base: choice.base, follow, strokes: s.border.strokes };
+    // Painted ground is a landscape, also when the app did not find one.
+    if (now.strokes.some((p) => !p.sky) && now.mode === "auto") now.mode = "landscape";
+    s.source.stack(now);
+  });
+
+  const table = new PhotoTable(photos, choice, reference, () => draw(), start);
+  const count = element("small"), baseText = element("small"), cometText = element("small");
+  const wide = (sign: Icon, title: string, text: HTMLElement, action: () => void) => {
+    const b = button({ icon: sign, className: "b wide-line" }, action);
+    b.append(element("span", {}, element("b", { textContent: title }), text));
+    return b;
+  };
+  const open = wide("table", "Photos", count, () => table.open());
+  open.id = "open-photos";
+  const reset = button({ text: "Let the app choose the base photo" }, () => {
+    choice.base = null;
+    draw();
+  });
+  const comet = wide("comet", "Follow a comet", cometText, () => withFiles((files) => void markComet(photos, files, follow).then((to) => {
+    if (to !== undefined) follow = to;
+    draw();
+  })));
+  comet.id = "comet";
+  const options = new Options(element("div"), "again", false, undefined, [comet]);
   if (settings) options.value = settings;
-  const list = new PhotoList(element("ul", { className: "files", id: "photos" }));
-  list.show(photos ?? []);
+
   const lines = button({ icon: "undo", text: "Remove last line" }, () => {
     s.border.strokes.pop();
     s.update();
   });
-  const start = (chosen?: File[]) => {
-    const now = { ...options.value, left_out: list.leftOut, strokes: s.border.strokes };
-    // Painted ground is a landscape, also when the app did not find one.
-    if (now.strokes.some((p) => !p.sky) && now.mode === "auto") now.mode = "landscape";
-    if (s.again(now, chosen)) return;
-    // The browser forgets the photos when the page closes.
-    if (chosen) say("Select the same photos as before");
-    else same.click();
-  };
-  const same = element("input", { type: "file", multiple: true, id: "same", ariaLabel: "Select the same photos" });
-  same.onchange = () => {
-    const chosen = [...(same.files ?? [])];
-    same.value = "";
-    if (chosen.length) start(chosen);
-  };
-  const go = button({ icon: "stack", text: "Stack again", className: "b go" }, () => start());
+  const go = button({ icon: "stack", text: "Stack again", className: "b go" }, start);
   go.id = "restack";
+  const aligned = button({ icon: "save", text: "Save aligned photos for a time-lapse" }, () => withFiles((files) => {
+    say("Aligning the photos");
+    features.aligned!(files, photos, (done, total) => say(`${done} of ${total} photos saved`)).catch((e: unknown) => say(`Not saved: ${e instanceof Error ? e.message : e}`));
+  }));
+  aligned.hidden = !features.aligned;
+
+  function draw() {
+    lines.disabled = !s.border.strokes.length;
+    count.textContent = `${photos.filter((p, i) => (!p.out || p.out === BY_YOU) && !choice.out.has(i)).length} of ${photos.length} in the stack. Measured values, switches, base photo`;
+    baseText.textContent = choice.base === null ? "" : `Base photo: ${photos[choice.base]?.name}`;
+    reset.hidden = baseText.hidden = choice.base === null;
+    cometText.textContent = follow ? "The comet stays sharp in the next stack" : "Mark it in two photos, and the stack follows it";
+  }
   return {
     box: element("section", { className: "pn", ariaLabel: "Stacking" }, head(s, "Stack again"),
-      row("bd", options.box,
+      row("bd", open, baseText, reset, options.box,
         element("div", { className: "group" }, element("h3", { textContent: "Horizon" }),
           element("p", { className: "dim", textContent: "Is a part of the landscape blurred or missing? Paint a line on it and stack again. One short line is often enough." }),
-          row("row", button({ icon: "paintIn", text: "Sky" , label: "Paint sky" }, () => s.use("sky")), button({ icon: "paintIn", text: "Landscape", label: "Paint landscape" }, () => s.use("land"))), lines),
-        element("details", {}, element("summary", { textContent: "Photos" }),
-          element("p", { className: "dim", textContent: "Width is the star width in pixels. Remove the check mark to leave a photo out." }), list.box)),
+          row("row", button({ icon: "paintIn", text: "Sky", label: "Paint sky" }, () => s.use("sky")), button({ icon: "paintIn", text: "Landscape", label: "Paint landscape" }, () => s.use("land"))), lines),
+        aligned),
       row("ft", same, go)),
-    draw: () => void (lines.disabled = !s.border.strokes.length),
+    draw,
   };
 }
 

@@ -2,21 +2,22 @@ import { Remote, WorkerError } from "./rpc";
 import { PREVIEW, Runner, matchFiles, settings } from "./session";
 import type { Progress, Step } from "./session";
 import { loadState, readFile, saveState, tidy } from "./store";
-import type { Rejected, Result, Settings, State } from "./store";
+import type { Result, Settings, State } from "./store";
 import { Options } from "./stacking";
 import { $, element, tooltips } from "./dom";
 import { Model } from "./model";
 import { Studio } from "./studio";
 import { AUTO } from "./tools";
-import { drawTrails } from "./trails";
+import { example } from "./example";
+import { LiveView, listRejected } from "./live";
 
 const STEPS: Record<Step, string> = {
-  calibrate: "Joining calibration photos",
-  measure: "Finding stars",
-  align: "Aligning",
-  stack: "Stacking",
+  calibrate: "Joining the calibration photos",
+  measure: "Finding the stars",
+  align: "Lining up the photos",
+  stack: "Adding the photos",
   clean: "Removing satellites",
-  finish: "Editing the picture",
+  finish: "Finishing the picture",
 };
 
 // For tests: ?checkpoint=2 saves an unfinished stack every 2 seconds.
@@ -38,17 +39,6 @@ function minutes(m: number): string {
   return m < 90 ? `about ${plural(Math.round(m), "minute")}` : `about ${(m / 60).toFixed(1)} hours`;
 }
 
-function listRejected(id: string, rejected: Rejected[]) {
-  const box = $(id);
-  box.hidden = !rejected.length;
-  box.querySelector("summary")!.textContent = `${plural(rejected.length, "photo")} left out`;
-  box.querySelector("ul")!.replaceChildren(...rejected.map((r) => {
-    const li = document.createElement("li");
-    li.textContent = `${r.name}: ${r.reason}`;
-    return li;
-  }));
-}
-
 // ------------------------------------------------------------------------------------ home
 
 function goHome(problem = "") {
@@ -60,12 +50,35 @@ function goHome(problem = "") {
     const share = Math.round(((s.done + (s.prune ? s.files.length : 0)) / (2 * s.files.length)) * 100);
     $("unfinished-text").textContent = `${plural(s.summary.selected, "photo")}, first ${s.files[0]?.name}. Stacking is ${share}% complete.`;
   }
-  $("last").hidden = !state.result;
   $("problem").hidden = !problem;
   $("problem").textContent = problem;
+  void showLast();
   show("home");
-  drawTrails($<HTMLCanvasElement>("home-trails"), 0.05);
 }
+
+/** The frame of the start page holds the last picture, or a drawn example before the first one. */
+async function showLast() {
+  const r = state.result, img = $<HTMLImageElement>("shown");
+  for (const id of ["example", "try"]) $(id).hidden = !!r;
+  for (const id of ["last", "back"]) $(id).hidden = !r;
+  if (!r) return drawExample();
+  $("last-name").textContent = r.imported ?? `Stack of ${plural(r.summary.used, "photo")}`;
+  $("last-facts").textContent = `${r.width} \u00d7 ${r.height} pixels`;
+  const kept = localStorage.getItem(`shown ${r.dir}`);
+  const file = kept ? undefined : await readFile(r.dir, "before.jpg").catch(() => undefined);
+  if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
+  img.src = kept ?? (file ? URL.createObjectURL(file) : "");
+}
+
+const amount = $<HTMLInputElement>("photos-in-example");
+function drawExample() {
+  const n = Math.round(2 ** amount.valueAsNumber);
+  amount.style.setProperty("--to", `${(amount.valueAsNumber / 8) * 100}%`);
+  amount.setAttribute("aria-valuetext", plural(n, "photo"));
+  $("example-now").textContent = plural(n, "photo");
+  example($("example"), n);
+}
+amount.oninput = drawExample;
 
 const FINISHED = /\.(jpe?g|png|tiff?)$/i;
 const USELESS = /\.(heic|heif|webp|gif|mp4|mov|txt|xmp|json|html?|zip)$/i;
@@ -77,21 +90,50 @@ function choose(all: File[]): File[] {
   return raw.length ? raw : photos;
 }
 
-const picture = $<HTMLInputElement>("picture");
-picture.onchange = () => {
-  const file = picture.files?.[0];
-  picture.value = "";
-  if (file && !opening) void openFile(file);
-};
+/** Several photos make a stack. One picture opens in the editor. */
+function take(all: File[]) {
+  if (!all.length || opening || runner) return;
+  const photos = choose(all);
+  if (!photos.length) return goHome("The app cannot read these files. Set the camera to RAW or JPEG. HEIC does not work.");
+  if (photos.length === 1) return void openFile(photos[0]!);
+  if (photos.length < 3) return goHome("Two photos are too few for a stack. Select at least 3 photos of one night, or one picture to edit it.");
+  void work(async (r) => {
+    await r.start(photos, options.value, options.calibrators);
+    remember(photos);
+  });
+}
 
-// A file from the desktop can be dropped anywhere.
-addEventListener("dragover", (e) => e.preventDefault());
+/** All files of a drop. A folder counts with its content. */
+async function dropped(data: DataTransfer): Promise<File[]> {
+  const entries = [...data.items].map((i) => i.webkitGetAsEntry()).filter((e) => e !== null);
+  if (!entries.some((e) => e.isDirectory)) return [...data.files];
+  const open = async (e: FileSystemEntry): Promise<File[]> => {
+    if (e.isFile) return [await new Promise<File>((done, fail) => (e as FileSystemFileEntry).file(done, fail))];
+    const reader = (e as FileSystemDirectoryEntry).createReader(), found: FileSystemEntry[] = [];
+    // The browser gives the names in parts.
+    for (let more = [e]; more.length; found.push(...more)) more = await new Promise<FileSystemEntry[]>((done, fail) => reader.readEntries(done, fail));
+    return (await Promise.all(found.filter((f) => !f.name.startsWith(".")).map(open))).flat();
+  };
+  return (await Promise.all(entries.map(open))).flat();
+}
+
+// Files from the desktop can be dropped anywhere.
+let hovering = 0;
+addEventListener("dragover", (e) => {
+  e.preventDefault();
+  if (runner || opening) return;
+  document.body.classList.add("dropping");
+  clearTimeout(hovering);
+  hovering = window.setTimeout(() => document.body.classList.remove("dropping"), 200);
+});
 addEventListener("drop", (e) => {
   e.preventDefault();
-  const file = e.dataTransfer?.files[0];
-  if (!file || runner || opening) return;
-  goHome();
-  void openFile(file);
+  if (!e.dataTransfer || runner || opening) return;
+  void dropped(e.dataTransfer).then((all) => {
+    if (!all.length) return;
+    goHome();
+    take(all);
+  });
 });
 
 /** True while a picture opens. Nothing else can start then, because it would replace the same result. */
@@ -99,13 +141,13 @@ let opening = false;
 
 function setOpening(on: boolean) {
   opening = on;
-  for (const id of ["picture", "files", "again", "discard", "last"]) $<HTMLInputElement>(id).disabled = on;
+  for (const id of ["files", "again", "discard", "last", "go-on"]) $<HTMLInputElement>(id).disabled = on;
 }
 
 /** Opens one picture in the editor. */
 async function openFile(file: File) {
   $("problem").hidden = true;
-  const label = document.querySelector<HTMLLabelElement>('label[for="picture"]')!;
+  const label = $("pick");
   const text = label.textContent;
   label.textContent = "Opening. This can take a minute";
   setOpening(true);
@@ -132,7 +174,8 @@ async function openFile(file: File) {
   await openResult(state.result!);
 }
 
-const options = new Options($("options"), "first", true);
+const options = new Options($("options"), "first", true, () => ($("stacking-now").textContent = options.summary));
+$("stacking-now").textContent = options.summary;
 /** Photos of the last stack by their number. They allow a new stack without another selection. */
 let known: { dir: string; files: Map<number, File> } | undefined;
 
@@ -146,28 +189,28 @@ const files = $<HTMLInputElement>("files");
 files.onchange = () => {
   const all = [...(files.files ?? [])];
   files.value = "";
-  if (!all.length) return;
-  const photos = choose(all);
-  if (!photos.length) return goHome("The app cannot read these files. Set the camera to RAW or JPEG. HEIC does not work.");
-  if (photos.length < 3) return goHome("Select at least 3 photos of one session. 30 or more give a clean picture.");
-  void work(async (r) => {
-    await r.start(photos, options.value, options.calibrators);
-    remember(photos);
-  });
+  take(all);
+};
+
+/** What the editor needs to stack the same photos again. */
+const source = {
+  files(selected?: File[]) {
+    const dir = state.result?.measured?.dir;
+    if (selected) remember(selected);
+    return dir && known?.dir === dir ? known.files : undefined;
+  },
+  stack: (settings: Settings) => stackAgain(settings),
 };
 
 /** Another stack of the same photos. The edits stay. */
-function stackAgain(settings: Settings, photos?: File[]): boolean {
-  const { dir, measured } = state.result!;
-  if (photos) remember(photos);
-  if (!measured || known?.dir !== measured.dir) return false;
-  const { files } = known;
+function stackAgain(settings: Settings) {
+  const { dir, measured } = state.result!, files = source.files();
+  if (!measured || !files) return;
   studio?.close();
   studio = undefined;
   void work(async (r) => {
     await r.again(measured, files, settings, dir);
   });
-  return true;
 }
 
 const again = $<HTMLInputElement>("again");
@@ -192,7 +235,7 @@ $("discard").onclick = async () => {
   await tidy(state);
   goHome();
 };
-$("last").onclick = () => void openResult(state.result!);
+for (const id of ["last", "go-on"]) $(id).onclick = () => void openResult(state.result!);
 
 // ------------------------------------------------------------------------------------ work
 
@@ -204,20 +247,21 @@ const stayAwake = async () => {
 document.addEventListener("visibilitychange", stayAwake);
 addEventListener("beforeunload", (e) => runner && e.preventDefault());
 
+const live = new LiveView();
+
 function progress(p: Progress) {
   const before: Record<Step, number> = { calibrate: 0, measure: 0, align: 1, stack: 1, clean: 2, finish: 3 };
   const share = (before[p.step] + (p.total === 1 ? 0 : p.done / p.total)) / 3;
   if ($("step").textContent !== STEPS[p.step]) $("step").textContent = STEPS[p.step];
-  $("count").textContent = p.total > 1 ? `${p.done} of ${p.total} photos` : "Please wait";
+  $("count").textContent = p.total > 1 ? `${p.done} of ${p.total} photos` : "";
   $<HTMLProgressElement>("bar").value = share;
   $("left").textContent = p.minutesLeft === null || p.step === "finish" ? "" : `${minutes(p.minutesLeft).replace(/^./, (c) => c.toUpperCase())} left`;
-  if ($("rejects").querySelectorAll("li").length !== p.rejected.length) listRejected("rejects", p.rejected);
-  drawTrails($<HTMLCanvasElement>("work-trails"), share, p.rejected.slice(0, 40).map((_, i, all) => (i + 0.5) / all.length));
+  listRejected($("rejects"), p.rejected);
 }
 
 async function work(action: (r: Runner) => Promise<void>) {
-  runner = new Runner(state, progress);
-  listRejected("rejects", []);
+  runner = new Runner(state, progress, live);
+  listRejected($("rejects"), []);
   show("work");
   void navigator.storage.persist?.();
   await stayAwake();
@@ -264,13 +308,13 @@ async function openResult(r: Result) {
     }
     // Settings of pictures that are gone.
     for (const key of Object.keys(localStorage)) {
-      if (/^(look|snapshots) /.test(key) && !key.endsWith(` ${r.dir}`)) localStorage.removeItem(key);
+      if (/^(look|snapshots|shown) /.test(key) && !key.endsWith(` ${r.dir}`)) localStorage.removeItem(key);
     }
     show("result");
     studio = new Studio(new Model(r.dir, auto), remote, r, { ...facts, before }, (open) => {
       goHome();
-      if (open) picture.click();
-    }, stackAgain);
+      if (open) files.click();
+    }, source);
   } catch (e) {
     remote.close();
     return goHome(`The last picture could not be opened. ${e instanceof Error ? e.message : e}`);
@@ -296,7 +340,7 @@ function describe(r: Result) {
   $("facts").textContent = `${r.imported ? `${r.imported}, ${r.width} x ${r.height} pixels.` : `${NAMES[s.mode ?? "sky"]}Made from ${s.used} of ${plural(s.selected, "photo")}${exposure}.`} The editor shows a reduced copy. Saved files have the full size.`;
   $("note").hidden = !s.note;
   $("note").textContent = s.note ?? "";
-  listRejected("result-rejects", s.rejected);
+  listRejected($("result-rejects"), s.rejected);
   const facts = localStorage.getItem("report");
   $("tech").hidden = !facts || !!r.imported;
   if (facts) {
@@ -334,7 +378,7 @@ function alone(): Promise<void> {
 }
 
 tooltips();
-addEventListener("resize", () => $("home").hidden || drawTrails($<HTMLCanvasElement>("home-trails"), 0.05));
+document.documentElement.style.setProperty("--shape", localStorage.getItem("shape") ?? "1.5");
 await alone();
 try {
   state = await loadState();

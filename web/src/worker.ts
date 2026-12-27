@@ -1,6 +1,6 @@
 // Runs the WebAssembly core. The same worker file serves two jobs: measuring and stacking
 // photos (several workers), and editing the finished stack (one worker).
-import init, { Calibrator, Darkroom, Easel, Engine, Inbox, Master, Raw, Table, covered_area, memory_bytes } from "./pkg/astro_wasm.js";
+import init, { Calibrator, Darkroom, Easel, Engine, Inbox, Master, Raw, Table, covered_area, memory_bytes, sky_path } from "./pkg/astro_wasm.js";
 import type { InitOutput, Span } from "./pkg/astro_wasm.js";
 import type { Reply, Request } from "./rpc";
 
@@ -8,6 +8,8 @@ let wasm: InitOutput;
 let engine: Engine;
 let jobText = "";
 let easel: Easel | undefined;
+/** Photos in the current pass of this worker, and the pass. */
+let visits = 0, pruning = false;
 
 /** Bytes inside WebAssembly memory. Valid until the next call into the module. */
 function view(s: Span): Uint8Array<ArrayBuffer> {
@@ -104,6 +106,11 @@ async function restore(dir: string, name: string, count: number, part: (i: numbe
 
 export type Finished = { master: string; preview: string; width: number; height: number };
 
+function count(prune: boolean) {
+  if (prune !== pruning) [visits, pruning] = [0, prune];
+  visits++;
+}
+
 const api = {
   // ------------------------------------------------------------------ measuring
   /** Joins calibration photos and saves the result. */
@@ -126,8 +133,17 @@ const api = {
     engine.set_calibration(new Uint8Array(await file.arrayBuffer()));
   },
   mismatch: (): string | undefined => engine.mismatch(),
-  async measure(file: Blob, i: number, count: number): Promise<string> {
-    return engine.measure(await read(file), i, count);
+  /** Also returns a small picture of the photo when `side` says how large. */
+  async measure(file: Blob, i: number, count: number, side?: number): Promise<{ analysis: string; small?: ArrayBuffer }> {
+    const raw = await read(file);
+    const small = side ? raw.glance(side).buffer as ArrayBuffer : undefined;
+    return { analysis: engine.measure(raw, i, count), small };
+  },
+  /** One photo for the screen, see `Raw.glance`. */
+  async show(file: Blob, side: number): Promise<ArrayBuffer> {
+    const raw = await read(file), small = raw.glance(side).buffer as ArrayBuffer;
+    raw.free();
+    return small;
   },
   /** Sums of this worker. Each photo size has its own ones. */
   takeStats() {
@@ -163,6 +179,14 @@ const api = {
   begin(job: string, defects: Uint8Array, pieces: number[], total: number) {
     jobText = job;
     engine.begin(job, defects, new Uint32Array(pieces), total);
+    [visits, pruning] = [0, false];
+  },
+  skyPath: (job: string): Float64Array => sky_path(job),
+  /** Small picture of this worker's pieces, and the time that it took. */
+  glance(pieces: number[], step: number, share: number): { parts: Float32Array[]; ms: number } {
+    const began = performance.now();
+    const parts = pieces.map((p) => engine.glance(p, step, visits, pruning ? share : undefined));
+    return { parts, ms: performance.now() - began };
   },
   /** Reads a photo, stacks it into this worker's pieces, and returns its pixels for the other workers. */
   async stack(i: number, file: Blob, prune: boolean, spare: ArrayBuffer | null, compareDir: string | null) {
@@ -177,6 +201,7 @@ const api = {
     const pixels = view(engine.frame());
     const out = spare?.byteLength === pixels.length ? spare : new ArrayBuffer(pixels.length);
     new Uint8Array(out).set(pixels);
+    count(prune);
     engine.visit(i, prune);
     engine.drop_frame();
     return out;
@@ -184,6 +209,7 @@ const api = {
   /** Stacks a photo that another worker has read. */
   visit(i: number, prune: boolean, pixels: ArrayBuffer): ArrayBuffer {
     view(engine.frame()).set(new Uint8Array(pixels));
+    count(prune);
     engine.visit(i, prune);
     engine.drop_frame();
     return pixels;
@@ -194,7 +220,8 @@ const api = {
       await save(dir, `cells-${slot}-${p}`, arrays.length / 2, (i) => bytes(arrays[2 * i]!, arrays[2 * i + 1]!));
     }
   },
-  async loadCells(dir: string, slot: string, pieces: number[], prune: boolean) {
+  async loadCells(dir: string, slot: string, pieces: number[], prune: boolean, done: number) {
+    [visits, pruning] = [done, prune];
     for (const p of pieces) {
       const arrays = engine.cells(p, prune);
       await restore(dir, `cells-${slot}-${p}`, arrays.length / 2, (i) => bytes(arrays[2 * i]!, arrays[2 * i + 1]!));

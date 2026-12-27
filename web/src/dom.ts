@@ -71,7 +71,10 @@ export function slider(id: string, r: Range, entered: (value: number, done: bool
   const mark = () => {
     const v = input.valueAsNumber, n = Math.round(v * unit * 10) / 10;
     value.textContent = from < 0 && n > 0 ? `+${n}` : String(n);
-    input.style.setProperty("--p", `${((v - from) / (to - from)) * 100}%`);
+    // The lit part starts at the value that changes nothing.
+    const share = (x: number) => ((x - from) / (to - from)) * 100, rest = share(Math.max(from, Math.min(0, to)));
+    input.style.setProperty("--from", `${Math.min(rest, share(v))}%`);
+    input.style.setProperty("--to", `${Math.max(rest, share(v))}%`);
   };
   input.oninput = () => {
     mark();

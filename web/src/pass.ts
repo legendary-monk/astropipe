@@ -325,8 +325,8 @@ export class PassPanel {
       [0, 1, 2].forEach((i) => {
         const x = at(this.place(i));
         if (x < -1 || x > w + 1) return;
-        c.strokeStyle = this.held === i ? "#f6dfae" : "#ffffff70";
-        c.lineWidth = this.held === i ? 1.6 : 1;
+        c.strokeStyle = this.held === i ? "#f4f4f4" : "#8a8a8a";
+        c.lineWidth = this.held === i ? 2 : 1;
         c.setLineDash(i === 1 ? [4, 4] : []);
         c.beginPath();
         c.moveTo(clamp(x, 0.8, w - 0.8), 0);
@@ -355,14 +355,14 @@ export class PassPanel {
   /** Share of the picture that is black or white in the result. */
   private losses(c: CanvasRenderingContext2D, w: number) {
     const [black, white] = lost(this.s.result);
-    c.font = `13px "Jost Variable", sans-serif`;
+    c.font = `13px "National Park Variable", sans-serif`;
     c.textAlign = "right";
     [[black, "black", 0.005], [white, "white", 0.03]].forEach(([v, name, most], i) => {
       const text = `${((v as number) * 100).toFixed(1)} % lost to ${name}`;
       c.lineWidth = 4;
-      c.strokeStyle = "#0e0e0ec0";
+      c.strokeStyle = "#000000c0";
       c.strokeText(text, w - 9, 17 + i * 16);
-      c.fillStyle = v > most ? "#ff9c8f" : "#c3c7cf";
+      c.fillStyle = v > most ? "#f2a446" : "#a6a6a6";
       c.fillText(text, w - 9, 17 + i * 16);
     });
   }
@@ -513,9 +513,9 @@ export class PassPanel {
           if (x < -1 || x > w + 1) return;
           c.beginPath();
           c.arc(clamp(x, r + 1, w - r - 1), clamp(h - q[1] * h, r + 1, h - r - 1), k === this.held ? r + 1.5 : r - 1, 0, 7);
-          c.fillStyle = k === this.held ? "#f6dfae" : "#191919";
+          c.fillStyle = k === this.held ? "#f4f4f4" : "#000";
           c.fill();
-          c.strokeStyle = k === this.held ? "#191919" : "#fff";
+          c.strokeStyle = k === this.held ? "#000" : "#f4f4f4";
           c.lineWidth = 2;
           c.stroke();
         });
@@ -571,7 +571,7 @@ export class PassPanel {
     });
     this.sync.push(() => this.graph(canvas, (c, w, h, span) => {
       const x = ((e().centre - span.from) / span.size) * w;
-      c.strokeStyle = "#f6dfae";
+      c.strokeStyle = "#a6a6a6";
       c.lineWidth = 1.2;
       c.setLineDash([4, 4]);
       c.beginPath();

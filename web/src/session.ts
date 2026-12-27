@@ -6,19 +6,43 @@ import type { FileId, Measured, Mode, Photo, Rejected, Session, Settings, State 
 export type Step = "calibrate" | "measure" | "align" | "stack" | "clean" | "finish";
 export type Progress = { step: Step; done: number; total: number; minutesLeft: number | null; rejected: Rejected[] };
 
+/** A small picture for the screen: three values for each pixel, sky level at zero, colours of the camera. */
+export type Small = { width: number; height: number; rgb: Float32Array; /** Noise of one photo. */ noise: number; colour: Colour };
+/** How the camera sees colours. */
+export type Colour = { wb: number[]; to_srgb: number[][] | null };
+/** The screen that follows the work. All values are measured, nothing is an animation. */
+export type Watch = {
+  /** The work starts with this number of photos. */
+  begin(count: number): void;
+  /** Photo `i` is measured. `stars` are positions from 0 to 1, brightest first. */
+  measured(i: number, photo: Photo, small?: Small, stars?: [number, number][]): void;
+  /** The photos are aligned. `path` has the position of the sky in each photo, in pixels. */
+  planned(photos: Photo[], path: Float64Array, order: number[]): void;
+  /** `done` photos of the order are in the stack, in the first or second pass. */
+  stacked(done: number, second: boolean): void;
+  /** The unfinished stack of `done` photos, with its noise. */
+  grown(small: Small, noise: number, done: number, second: boolean): void;
+};
+
 export type Calibrator = { kind: "dark" | "bias" | "flat"; file: File };
 type Analysis = {
+  width: number;
+  height: number;
   fwhm: number;
-  stars: unknown[];
+  elongation: number;
+  /** Position, light, width and shape. */
+  stars: [number, number, number, number, number][];
   sky: number[];
   noise: number[];
-  source: { meta: { exposure_s: number | null; black: number; white: number; shading: boolean } };
+  source: Colour & { meta: { exposure_s: number | null; taken_at: string | null; black: number; white: number; shading: boolean } };
 };
 type Job = {
   mode: Mode;
-  plan: { width: number; height: number; reference: number; drift: number; frames: ({ Ok: { weight: number } } | { Err: string })[] };
+  plan: { width: number; height: number; reference: number; drift: number; source: Colour; frames: ({ Ok: { weight: number; noise: number[] } } | { Err: string })[] };
 };
 
+export const BY_YOU = "Left out by you";
+const UNREADABLE = "Not a readable photo";
 const REASONS: Record<string, string> = {
   wrong_size: "Different size or camera",
   too_few_stars: "Too few stars",
@@ -26,15 +50,24 @@ const REASONS: Record<string, string> = {
   poor_alignment: "Alignment not exact enough",
   clouds: "Clouds",
   blurred: "Blurred",
-  left_out: "Left out by you",
+  left_out: BY_YOU,
 };
 /** Memory of the unfinished stack in bytes per pixel. */
 const CELLS: Record<Mode, number> = { auto: 48, sky: 36, landscape: 48, trails: 18 };
 
 /** The image is cut into pieces, so the number of workers can change when a session resumes. */
 const PIECES = 6;
+/** Longest side of the picture that grows on the screen. */
+const SMALL = 720;
+/** The screen may use this part of the working time. */
+const SCREEN = 0.02;
 /** Longest side of the preview in pixels. */
 export const PREVIEW = 1400;
+
+const facts = (name: string, a: Analysis | null | undefined): Photo => ({
+  name, stars: a?.stars.length ?? 0, width: a?.fwhm ?? 0, round: a ? 1 - a.elongation : 0, sky: a?.sky[1] ?? 0, noise: a?.noise[1] ?? 0,
+  weight: 0, ...(a?.source.meta.taken_at ? { time: a.source.meta.taken_at } : {}),
+});
 
 export const settings = { checkpointSeconds: 90 };
 
@@ -46,7 +79,12 @@ export class Runner {
   /** Facts for the report. */
   readonly facts: Record<string, unknown> = {};
 
-  constructor(private state: State, private show: (p: Progress) => void) {}
+  /** When the screen may ask for the next small picture. */
+  private due = 0;
+  private looking = false;
+  private looks = { count: 0, ms: 0 };
+
+  constructor(private state: State, private show: (p: Progress) => void, private watch: Watch) {}
 
   /** Stops the work. The last checkpoint stays available. */
   async stop() {
@@ -63,6 +101,7 @@ export class Runner {
       this.hire(false);
       // By name first. The core sorts by capture time when the photos contain it.
       files = [...files].sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
+      this.watch.begin(files.length);
       const measured = await this.measure(files, calibrators);
       const session = await this.plan(measured, settings);
       await this.run(session, new Map(files.map((f, i) => [i, f])));
@@ -76,6 +115,7 @@ export class Runner {
   async again(measured: Measured, files: Map<number, File>, settings: Settings, from: string) {
     try {
       this.hire(false);
+      this.watch.begin(measured.files.length);
       this.units = { done: 0, total: 2 * measured.files.length, start: performance.now() };
       await this.crew[0]!.call("loadStats", measured.dir);
       if (measured.calibrated) await this.calibrate(measured.dir);
@@ -140,14 +180,20 @@ export class Runner {
       while (next < files.length) {
         const i = next++;
         try {
-          analyses[i] = await worker.call("measure", files[i]!, i, files.length);
+          const now = performance.now(), see = !document.hidden && now > this.due;
+          if (see) this.due = now + 900;
+          const { analysis, small } = await worker.call("measure", files[i]!, i, files.length, see ? SMALL : undefined);
+          analyses[i] = analysis;
+          const a = JSON.parse(analysis) as Analysis;
+          this.watch.measured(i, facts(files[i]!.name, a), small && single(small, a), a.stars.slice(0, 60).map(([x, y]) => [x / a.width, y / a.height]));
         } catch (e) {
           if (this.stopped) throw e;
           // Each crash costs memory in the worker.
           if (e instanceof WorkerError && e.crash && ++crashes > 4) {
             throw new Error(`The decoder crashed on several files, for example ${files[i]!.name}. This photo format is not supported yet.`);
           }
-          rejected.push({ name: files[i]!.name, reason: "Not a readable photo" });
+          rejected.push({ name: files[i]!.name, reason: UNREADABLE });
+          this.watch.measured(i, { ...facts(files[i]!.name, null), out: UNREADABLE });
         }
         this.units.done++;
         this.report("measure", ++done, files.length, rejected);
@@ -181,14 +227,12 @@ export class Runner {
     const photos: Photo[] = plan.frames.map((f, index) => {
       const { name, size } = measured.files[index]!;
       const a = analyses[index];
-      const photo: Photo = {
-        name, stars: a?.stars.length ?? 0, width: a?.fwhm ?? 0, sky: a?.sky[1] ?? 0, weight: "Ok" in f ? f.Ok.weight : 0,
-      };
+      const photo: Photo = { ...facts(name, a), weight: "Ok" in f ? f.Ok.weight : 0 };
       if ("Ok" in f) {
         used.push({ index, name, size });
         exposure += a?.source.meta.exposure_s ?? 0;
       } else {
-        photo.out = a ? REASONS[f.Err] ?? f.Err : "Not a readable photo";
+        photo.out = a ? REASONS[f.Err] ?? f.Err : UNREADABLE;
         if (a) rejected.push({ name, reason: photo.out });
       }
       return photo;
@@ -234,10 +278,16 @@ export class Runner {
     const share = this.crew.map((_, k) => Array.from({ length: PIECES }, (_, p) => p).filter((p) => p % this.crew.length === k));
     await Promise.all(this.crew.map((w, k) => w.call("begin", text, defects, share[k]!, PIECES)));
     if (session.slot) {
-      await Promise.all(this.crew.map((w, k) => w.call("loadCells", session.dir, session.slot!, share[k]!, session.prune)));
+      await Promise.all(this.crew.map((w, k) => w.call("loadCells", session.dir, session.slot!, share[k]!, session.prune, session.done)));
     }
     session.running = true;
     await saveState(this.state);
+    this.watch.planned(session.photos, await this.crew[0]!.call("skyPath", text), session.files.map((f) => f.index));
+    this.watch.stacked(session.done, session.prune);
+    // Half of a fine grid would be lost on the screen, and its blocks read more memory.
+    const step = Math.max(1, Math.round(Math.max(plan.width, plan.height) / SMALL));
+    const typical = plan.frames.flatMap((f) => ("Ok" in f ? [f.Ok.noise[1]!] : [])).sort((a, b) => a - b);
+    const look = (prune: boolean, done: number) => void this.look(share, step, plan.source, typical[typical.length >> 1] ?? 0, done, session.files.length, prune);
 
     const cells = plan.width * plan.height * CELLS[mode];
     const { quota = 0, usage = 0 } = await navigator.storage.estimate();
@@ -250,12 +300,14 @@ export class Runner {
     // The session keeps the position of the last checkpoint, because a stop can come at any time.
     let { prune, done: at } = session;
     for (;;) {
-      at = await this.pass(session, prune, at, files, checkpoints);
+      at = await this.pass(session, prune, at, files, checkpoints, look);
       if (at < n) await this.checkpoint(session, prune, at, share);
       else if (prune) break;
       else [prune, at] = [true, 0];
     }
     this.clock("stackSeconds", stacking);
+    // The part of the working time of one worker that the growing picture took.
+    this.facts.screenShare = +(this.looks.ms / (performance.now() - stacking)).toFixed(4);
 
     const finishing = performance.now();
     this.report("finish", 0, 1, session.summary.rejected);
@@ -278,7 +330,7 @@ export class Runner {
 
     session.summary.seconds += this.lap();
     const { x, y } = JSON.parse(area) as { x: number; y: number };
-    this.state.result = { ...done, dir: session.dir, area: { x, y }, summary: session.summary, settings: session.settings, measured: session.measured, photos: session.photos, from: session.from };
+    this.state.result = { ...done, dir: session.dir, area: { x, y }, summary: session.summary, settings: session.settings, measured: session.measured, photos: session.photos, reference: session.reference, from: session.from };
     delete this.state.session;
     await saveState(this.state);
     await removeFiles(session.dir, (name) => /^(cells|part|defects|plan)/.test(name));
@@ -286,7 +338,7 @@ export class Runner {
   }
 
   /** Stacks until the pass is complete or a checkpoint is due. Returns the number of stacked photos. */
-  private async pass(session: Session, prune: boolean, from: number, files: Map<number, File>, checkpoints: boolean): Promise<number> {
+  private async pass(session: Session, prune: boolean, from: number, files: Map<number, File>, checkpoints: boolean, look: (prune: boolean, done: number) => void): Promise<number> {
     const n = session.files.length;
     const due = performance.now() + (checkpoints ? settings.checkpointSeconds * 1000 : Infinity);
     // Frames in memory at the same time. One more than the workers keeps all of them busy.
@@ -323,6 +375,8 @@ export class Runner {
           give(pixels);
           this.units.done++;
           this.report(prune ? "clean" : "stack", ++done, n, session.summary.rejected);
+          this.watch.stacked(done, prune);
+          look(prune, done);
         })();
         relay.catch(fail);
         relays.push(relay);
@@ -330,6 +384,24 @@ export class Runner {
       await Promise.all(relays);
     }))]);
     return next;
+  }
+
+  /** Asks all workers for a small picture of their pieces, if the last one is long enough ago. */
+  private async look(share: number[][], step: number, colour: Colour, noise: number, done: number, n: number, prune: boolean) {
+    if (this.looking || document.hidden || performance.now() < this.due) return;
+    this.looking = true;
+    try {
+      const all = await Promise.all(this.crew.map((w, k) => w.call("glance", share[k]!, step, done / n)));
+      const ms = Math.max(...all.map((a) => a.ms));
+      this.looks = { count: this.looks.count + 1, ms: this.looks.ms + ms };
+      this.due = performance.now() + Math.max(900, ms / SCREEN);
+      const { small, grain } = joined(all.flatMap((a) => a.parts), noise, colour);
+      this.watch.grown(small, grain, done, prune);
+    } catch {
+      // The workers can end at any time. The stack itself reports what went wrong.
+    } finally {
+      this.looking = false;
+    }
   }
 
   private async checkpoint(session: Session, prune: boolean, done: number, share: number[][]) {
@@ -341,6 +413,31 @@ export class Runner {
     await saveState(this.state);
     if (old) await removeFiles(session.dir, (name) => name.startsWith(`cells-${old}`));
   }
+}
+
+/** The small picture of one photo, with its sky at zero. */
+function single(bytes: ArrayBuffer, { sky, noise, source }: Analysis): Small {
+  const [width, height] = new Float32Array(bytes, 0, 2) as unknown as [number, number], rgb = new Float32Array(bytes, 12);
+  for (let i = 0; i < rgb.length; i++) rgb[i]! -= sky[i % 3]!;
+  return { width, height, rgb, noise: noise[1]!, colour: source };
+}
+
+/** Joins the pieces of the unfinished stack. Also returns its noise: half of the pixels differ less. */
+function joined(parts: Float32Array[], noise: number, colour: Colour): { small: Small; grain: number } {
+  const width = parts[0]![1]!, height = parts.reduce((h, p) => h + (p.length - 2) / 4 / width, 0);
+  const rgb = new Float32Array(width * height * 3), grain: number[] = [];
+  const every = Math.ceil((width * height) / 9000);
+  for (const p of parts) {
+    let to = p[0]! * width * 3;
+    for (let i = 2, k = 0; i < p.length; i += 4, k++) {
+      rgb[to++] = p[i]!;
+      rgb[to++] = p[i + 1]!;
+      rgb[to++] = p[i + 2]!;
+      if (k % every === 0 && Number.isFinite(p[i + 3])) grain.push(Math.abs(p[i + 3]!));
+    }
+  }
+  grain.sort((a, b) => a - b);
+  return { small: { width, height, rgb, noise, colour }, grain: grain[grain.length >> 1] ?? NaN };
 }
 
 /** Finds the photos of an earlier session by name and size. Returns the number of missing photos when

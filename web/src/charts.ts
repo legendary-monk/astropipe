@@ -67,11 +67,14 @@ export function histogram(c: CanvasRenderingContext2D, w: number, h: number, cou
     const oy = scale([sum]);
     c.globalAlpha = 0.9;
     c.globalCompositeOperation = "source-over";
-    c.strokeStyle = "#f6dfae";
-    c.lineWidth = 1.25;
     c.beginPath();
     sum.forEach((v, i) => c.lineTo(i + 0.5, Math.min(h - 0.5, oy(v))));
-    c.stroke();
+    // The dark edge keeps the line visible in front of the white bars.
+    for (const [colour, width] of [["#000", 4], ["#f4f4f4", 1.5]] as const) {
+      c.strokeStyle = colour;
+      c.lineWidth = width;
+      c.stroke();
+    }
   }
   c.restore();
 }

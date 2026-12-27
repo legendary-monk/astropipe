@@ -29,8 +29,23 @@ export const DEFAULTS: Settings = { mode: "auto", rejection: "standard", soft: f
 
 /** The first step of a session. It stays valid when only the settings change. */
 export type Measured = { dir: string; files: FileId[]; rejected: Rejected[]; calibrated: boolean; /** Why the calibration photos were not used. */ mismatch?: string };
-/** Values for the list of photos. */
-export type Photo = { name: string; /** Reason for a photo that is not in the stack. */ out?: string; stars: number; width: number; sky: number; weight: number };
+/** Measured values of one photo. The optional ones are missing in stacks of older versions. */
+export type Photo = {
+  name: string;
+  /** Reason for a photo that is not in the stack. */
+  out?: string;
+  stars: number;
+  /** Star width in pixels. */
+  width: number;
+  /** Short axis of a star to its long axis. 1 is a circle. */
+  round?: number;
+  /** Brightness of the sky and its noise, as a part of the full range. */
+  sky: number;
+  noise?: number;
+  weight: number;
+  /** Capture time as in the file: year:month:day hour:minute:second. */
+  time?: string;
+};
 
 export type Summary = {
   mode?: Mode;
@@ -68,7 +83,7 @@ export type Session = {
   from?: string;
 };
 
-export type Result = Finished & { dir: string; area: { x: number; y: number }; summary: Summary; /** Name of the opened file. Absent for a stack made here. */ imported?: string; settings?: Settings; measured?: Measured; photos?: Photo[]; from?: string };
+export type Result = Finished & { dir: string; area: { x: number; y: number }; summary: Summary; /** Name of the opened file. Absent for a stack made here. */ imported?: string; settings?: Settings; measured?: Measured; photos?: Photo[]; /** The photo that sets the geometry. */ reference?: number; from?: string };
 export type State = { session?: Session; result?: Result; /** Folder of a measurement that is not complete. */ measuring?: string };
 
 const root = () => navigator.storage.getDirectory();
