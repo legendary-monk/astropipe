@@ -43,9 +43,25 @@ const NORMAL = 1300;
 const MOST = 4096;
 const limit = (v: number) => Math.min(1, Math.max(0, v));
 
-/** Names that do not cover each other. */
+type Box = [number, number, number, number];
+
+/** True when a straight line goes through a box. */
+function through([a, b]: [Point, Point], box: Box): boolean {
+  let from = 0, to = 1;
+  for (const k of [0, 1] as const) {
+    const step = b[k] - a[k] || 1e-9;
+    const ends = [(box[k] - a[k]) / step, (box[k + 2]! - a[k]) / step];
+    from = Math.max(from, Math.min(...ends));
+    to = Math.min(to, Math.max(...ends));
+  }
+  return from < to;
+}
+
+/** Names that do not cover each other, and stay off the lines of the figures where they can. */
 class Labels {
-  private boxes: [number, number, number, number][] = [];
+  private boxes: Box[] = [];
+  /** The lines of the figures. */
+  lines: [Point, Point][] = [];
   constructor(private c: CanvasRenderingContext2D, private unit: number, private colour: string, private font: string) {}
 
   /** Keeps other names away from a mark. */
@@ -60,11 +76,14 @@ class Labels {
     // Older browsers do not space letters.
     if ("letterSpacing" in c) c.letterSpacing = `${spacing * u}px`;
     const w = c.measureText(text).width, h = size * u, pad = 3 * u;
-    for (const [px, y] of places) {
-      const x = middle ? px - w / 2 : px;
-      const box: [number, number, number, number] = [x - pad, y - h / 2 - pad, x + w + pad, y + h / 2 + pad];
-      if (box[0] < 0 || box[1] < 0 || box[2] > c.canvas.width || box[3] > c.canvas.height) continue;
-      if (this.boxes.some((b) => b[0] < box[2] && b[2] > box[0] && b[1] < box[3] && b[3] > box[1])) continue;
+    const free = places
+      .map(([px, y]) => ({ x: middle ? px - w / 2 : px, y }))
+      .map(({ x, y }) => ({ x, y, box: [x - pad, y - h / 2 - pad, x + w + pad, y + h / 2 + pad] as Box }))
+      .filter(({ box }) => box[0] >= 0 && box[1] >= 0 && box[2] <= c.canvas.width && box[3] <= c.canvas.height)
+      .filter(({ box }) => !this.boxes.some((b) => b[0] < box[2] && b[2] > box[0] && b[1] < box[3] && b[3] > box[1]));
+    const best = free.find(({ box }) => !this.lines.some((l) => through(l, box))) ?? free[0];
+    if (best) {
+      const { x, y, box } = best;
       this.boxes.push(box);
       c.textBaseline = "middle";
       c.lineJoin = "round";
@@ -98,7 +117,8 @@ export function drawChart(canvas: HTMLCanvasElement, chart: SkyChart, width: num
   const style = getComputedStyle(canvas.isConnected ? canvas : document.documentElement);
   const value = (name: string, fallback: string) => style.getPropertyValue(name).trim() || fallback;
   const lines = value("--map-line", "#fff"), text = value("--map-text", "#f4f4f4"), marks = value("--map-object", "#cfcfcf");
-  const labels = new Labels(c, u, text, value("--map-font", value("--font", "system-ui, sans-serif")));
+  const font = value("--map-font", value("--font", "system-ui, sans-serif"));
+  const labels = new Labels(c, u, text, font);
 
   const [l, t, r, b] = pose.crop, turn = ((pose.turn % 4) + 4) % 4;
   const at = ([px, py]: Point): Point => {
@@ -144,19 +164,15 @@ export function drawChart(canvas: HTMLCanvasElement, chart: SkyChart, width: num
       for (const f of chart.constellations.filter((f) => f.rank === rank)) {
         for (const line of f.lines) {
           const points = line.map(at);
+          points.slice(1).forEach((p, i) => labels.lines.push([points[i]!, p]));
           // The line leaves the star free. A line that ends at the edge has no star there.
           const edge = ([x, y]: Point) => x < 1 || y < 1 || x > chart.width - 2 || y > chart.height - 2;
-          const cut = (from: Point, to: Point): Point | undefined => {
-            const far = Math.hypot(to[0] - from[0], to[1] - from[1]);
-            return far > 2.4 * GAP * u ? [from[0] + ((to[0] - from[0]) * GAP * u) / far, from[1] + ((to[1] - from[1]) * GAP * u) / far] : undefined;
-          };
-          const n = points.length;
-          const first = edge(line[0]!) ? points[0] : cut(points[0]!, points[1]!);
-          const last = edge(line[n - 1]!) ? points[n - 1] : cut(points[n - 1]!, points[n - 2]!);
-          if (!first || !last) continue;
-          path.moveTo(...first);
-          points.slice(1, -1).forEach((p) => path.lineTo(...p));
-          path.lineTo(...last);
+          const length = points.slice(1).reduce((s, p, i) => s + Math.hypot(p[0] - points[i]![0], p[1] - points[i]![1]), 0);
+          const gap = Math.min(GAP * u, 0.25 * length);
+          if (!edge(line[0]!)) shorten(points, gap);
+          points.reverse();
+          if (!edge(line.at(-1)!)) shorten(points, gap);
+          points.forEach((p, i) => (i ? path.lineTo(...p) : path.moveTo(...p)));
         }
       }
       stroke(path, 1, limit(0.78 - 0.14 * rank + 0.1 * detail), lines);
@@ -184,14 +200,19 @@ export function drawChart(canvas: HTMLCanvasElement, chart: SkyChart, width: num
       if (!points.length) continue;
       const step = 20 * u;
       const mean: Point = [points.reduce((s, p) => s + p[0], 0) / points.length, points.reduce((s, p) => s + p[1], 0) / points.length];
-      const around = [usual, mean].flatMap(([x, y]): Point[] => [[x, y], [x, y - step], [x, y + step], [x, y - 2 * step], [x, y + 2 * step]]);
+      const around = [usual, mean].flatMap(([x, y]) =>
+        [[0, 0], [0, -1], [0, 1], [-2, 0], [2, 0], [0, -2], [0, 2], [-3, -1.5], [3, -1.5], [-3, 1.5], [3, 1.5], [0, -4], [0, 4]].map(
+          ([a, b]): Point => [x + a! * step, y + b! * step]));
       labels.write(english ? f.english : f.latin, around, 17 - 1.5 * f.rank, 0.85 - 0.1 * f.rank, true, 1.2);
     }
   }
 
   const beside = (x: number, y: number, r: number, text: string): Point[] => {
-    const w = 6.4 * u * text.length;
-    return [[x + r, y], [x + 0.7 * r, y - 0.7 * r - 4 * u], [x + 0.7 * r, y + 0.7 * r + 4 * u], [x - r - w, y]];
+    c.font = `${12 * u}px ${font}`;
+    if ("letterSpacing" in c) c.letterSpacing = "0px";
+    const w = c.measureText(text).width;
+    return [[x + r, y], [x + 0.7 * r, y - 0.7 * r - 4 * u], [x + 0.7 * r, y + 0.7 * r + 4 * u], [x - r - w, y],
+      [x - 0.7 * r - w, y - 0.7 * r - 4 * u], [x - 0.7 * r - w, y + 0.7 * r + 4 * u]];
   };
   const stars = () => {
     const faintest = 1.7 + 1.1 * detail;
@@ -225,6 +246,20 @@ export function drawChart(canvas: HTMLCanvasElement, chart: SkyChart, width: num
   if (parts.objects) things();
   if (parts.grid) gridLabels(chart, at, labels, w, h, u);
   c.globalAlpha = 1;
+}
+
+/** Takes a length off the start of a line. */
+function shorten(points: Point[], length: number) {
+  while (points.length > 1) {
+    const [[x, y], [a, b]] = points as [Point, Point];
+    const far = Math.hypot(a - x, b - y);
+    if (far > length) {
+      points[0] = [x + ((a - x) * length) / far, y + ((b - y) * length) / far];
+      return;
+    }
+    length -= far;
+    points.shift();
+  }
 }
 
 /** The signs of printed star atlases. */

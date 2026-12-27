@@ -44,13 +44,10 @@ fn maps_a_session() {
     let scene = winter();
     let session = stack(&scene, Mode::Sky);
     let found = sky(&session, &frame_dng(&scene, 0)).unwrap();
-    println!("{found:?}");
     assert!(!found.mirrored && found.matched > 60 && found.rms < 1.0);
     let chart = found.chart();
     // The exact scene tells where Rigel is in the stack.
     let rigel = chart.stars.iter().find(|s| s.name == "Rigel").unwrap();
-    let star = scene.stars.iter().max_by(|a, b| a.flux[1].total_cmp(&b.flux[1]).then(a.dir[0].total_cmp(&b.dir[0])));
-    assert!(star.is_some());
     let [z, right, down] =
         [direction(MIDDLE[0], MIDDLE[1]), direction(MIDDLE[0] - 90.0, 0.0), direction(MIDDLE[0], MIDDLE[1] - 90.0)];
     let v = direction(78.634, -8.202);
