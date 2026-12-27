@@ -12,12 +12,24 @@ The literature study is in [research/algorithms.md](research/algorithms.md). Mos
 | Weigh | Signal against noise, star width, cloud. Photos with more than 3 times light loss are left out | Optimal coaddition |
 | Match the sky | Smooth brightness surface per photo, cloud veil from star brightness | LSST-style background matching |
 | Resample | Each RAW sample goes to the 3x3 nearest output pixels with a quadratic B-spline. No debayer step. Fewer than 8 photos: a wider 5x5 kernel | Bayer drizzle; kernel regression (Wronski 2019) |
-| Reject | Two passes. Centre: mean without the two brightest samples. Limit: 5 sigma of the **known** sensor noise, plus a tolerance on star slopes | Variance-based clipping |
-| Sharpen | One step that removes half of the known blur of the B-spline. The full step gives 6 % narrower stars but 12 % more grain, with the same depth | Iterative back-projection, one round |
-| Landscape | Sky mask by graph cut from colour, texture and movement of the whole session; ground stacked in tripod coordinates; blended at the horizon | Boykov & Jolly 2001; cut by push-relabel, Goldberg & Tarjan 1988 |
+| Reject | Two passes. Centre: mean without the two brightest samples. Limit: 5 sigma of the **known** sensor noise, plus a tolerance on star slopes and on the error of the centre | Variance-based clipping |
+| Sharpen | Two rounds remove the known blur of the kernel, only where the light is clearly above its noise. The change can never make a new peak or dip. The empty sky stays as it is | Iterative back-projection; flux-corrected transport (Boris & Book 1973, Zalesak 1979); local gain from known noise (Lee 1980) |
+| Landscape | Sky mask by graph cut from colour, texture and movement of the whole session; ground stacked in tripod coordinates. Empty sky near the horizon uses both stacks, each with the weight of its known noise | Boykov & Jolly 2001; cut by push-relabel, Goldberg & Tarjan 1988 |
 | Star trails | Maximum along the true path of the sky, so gaps close; ground from the ground stack | Own |
 
-Memory does not depend on the number of photos: 36 bytes per pixel, or 48 with a landscape.
+Memory does not depend on the number of photos. It is 36 bytes for each output pixel, plus 12 bytes for each **sensor** pixel with a landscape. Star trails need 18 bytes for each sensor pixel. `Job.bytes` is the sum. A 12-megapixel photo needs about 0.43 GB, and 1.7 GB at double size.
+
+## Settings for exact control
+
+| Setting | What it does |
+|---|---|
+| `base` | The photo that sets the picture geometry (camera direction, lens shift). Brightness and noise still come from the automatic choice, so a hazy base photo does no harm. If the base photo cannot be used, the automatic photo replaces it and `plan.base_fault` gives the reason. No effect on star trails |
+| `limits: [low, high]` | The exact limits in sigma, not equal on the two sides. They replace the limit from `rejection` in the sky and in the ground. The noise is still the known sensor noise. Satellite masks still follow `rejection`: off means no masks. The smallest limit is 1. No effect on the maximum of star trails |
+| `size` | `half`: exact 2x2 average of areas, for noisy or heavily oversampled photos. `double`: a true 2x drizzle with drops of 0.7 sensor pixels (1.0 with fewer than 8 photos). The ground has no movement between photos, so at double size it is interpolated and shows no new detail. Star trails do not have a double size: the maximum of a trail has no finer detail |
+
+With 60 photos, a limit of 2 sigma on one side keeps 98.0 to 98.4 % of the samples (theory for normal noise: 97.7 %). Limits of 1.5 and 3 sigma keep 93.3 to 94.8 % (theory 93.2 %). With 12 photos the centre is less certain and the limits act about 0.2 sigma too wide.
+
+`core/src/raster.rs` is the only place that converts between output pixels and sensor pixels.
 
 ## What we tested
 
@@ -25,19 +37,74 @@ Depth is the total light of the faintest star that a perfect detector finds at 5
 
 | Scene | New: depth | Star width | Old stacker, two modes: depth |
 |---|---|---|---|
-| Phone, 60 photos | **34.0** | 2.10 | 37.8 / 35.6 |
-| 12 photos, many satellites | **77.1** | 2.07 | 92.3 / 80.3 |
-| Faint satellites, 60 | **34.2** | 2.10 | 37.8 / 35.7 |
-| Moving cloud, 60 | **39.1** | 2.13 | 47.8 / 44.4 |
-| Tracked telescope, 40 | 60.6 | 2.88 | 66.1 / **60.4** (width 3.36) |
-| Landscape, 60 | **34.4** | 2.10 | 38.6 / 36.3 |
+| Phone, 60 photos | **31.5** | 1.94 | 37.8 / 35.6 |
+| 12 photos, many satellites | **78.8** | 1.96 | 92.3 / 80.3 |
+| Faint satellites, 60 | **31.6** | 1.94 | 37.8 / 35.7 |
+| Moving cloud, 60 | **36.3** | 1.97 | 47.8 / 44.4 |
+| Landscape, 60 | **31.9** | 1.94 | 38.6 / 36.3 |
+| Tracked telescope, 40 | 61.0 | 2.78 | 66.1 / **60.4** (width 3.36) |
 
-Tested and not used:
+The old column was measured before the depth score used only stars near the limit, so compare only large differences.
+
+### Star width
+
+Before and after the new step "Sharpen", with two sets of seeds (`score` alone, and `score 1`). "Exact" is the same score on the true scene, so it is the best possible width.
+
+| Scene | Exact | Before | After | Pixel noise | Total error |
+|---|---|---|---|---|---|
+| Phone, 60 | 1.89 | 2.10 / 2.08 | **1.94 / 1.92** | -12 / -13 % | -20 / -19 % |
+| Moving cloud, 60 | 1.89 | 2.13 / 2.02 | **1.97 / 1.85** | -11 / -11 % | -17 / -9 % |
+| Sharp lens, 40 | 1.19 | 1.53 / 1.50 | **1.36 / 1.34** | -12 / -12 % | -26 / -26 % |
+| 12 photos | 1.89 | 2.07 / 2.06 | **1.96 / 1.94** | -12 / -13 % | -13 / -11 % |
+| 5 photos | 1.89 | 2.51 / 2.46 | **2.06 / 2.00** | 0 / 0 % | -5 / -11 % |
+| Milky Way, wide lens, 11 | 2.60 | 2.72 / 2.77 | **2.70 / 2.71** | -12 / -12 % | -11 / -12 % |
+| Tracked, 40 | 3.06 | 2.88 / 3.10 | 2.78 / 3.02 | -13 / -13 % | **+2** / -6 % |
+| Telescope, 30, stars 4 px wide | 4.00 | 4.11 / 4.07 | 4.11 / 4.10 | -13 / -13 % | -10 / -11 % |
+
+- The depth is the same within 1 % where the scene has stars near the limit. On the phone, cloud and sharp-lens scenes the score looks 6 to 11 % better. Their faintest stars are far above the limit, so this shows sharper stars and not more depth.
+- The noise is lower because the old step also sharpened the grain of the empty sky.
+- Dark rings: the mean light around bright stars is 0.00 to -0.13 parts of the pixel noise, the same as without the step.
+- Tracked scene: `soft` has an error of 1.57 against 1.88 with one set of seeds, and the same error with the other set. Some stars become narrower than the true ones there. For photos with wide stars `soft` is a good choice.
+- A paper on telescope data found that a kernel makes well-sampled stars wider. Here the kernel adds 3 % at a star width of 4 px, so it is no problem.
+
+### Size
+
+| Scene | Half: width, depth | Full | Double |
+|---|---|---|---|
+| Sharp lens, 40 (exact 1.19) | 1.81, 38.7 | 1.36, **27.4** | **1.26**, 28.9 |
+| Phone, 60 (exact 1.89) | 2.44, 39.1 | 1.94, **31.5** | 1.93, 33.8 |
+| 12 photos (exact 1.89) | 2.34, 88.6 | 1.96, 78.8 | 1.95, 79.0 |
+
+Double size gives finer stars only when the stars are smaller than about 1.5 pixels. It always needs four times the memory and time. The claimed noise agrees with the measured noise: 1.03 (half), 1.01 (full), 0.98 (double).
+
+### Horizon
+
+`bench/landscape.py`, noise of star-free sky pixels against the distance from the horizon. The other seeds are the check: the method was developed on seed 46.
+
+| Distance | Before, seed 46 | After, seed 46 | Sequator, seed 46 | Before / after, seeds 101, 202, 303 |
+|---|---|---|---|---|
+| 8 to 24 px | 1.35 | **0.96** | 1.21 | 1.24 / 1.00, 1.21 / 0.96, 1.24 / 0.98 |
+| 1 to 4 px | 1.78 | 1.77 | **1.64** | not better |
+| All sky | 1.79 | **1.54** | 1.83 | |
+
+Faint stars in this zone lose 1 to 2 % of their light, bright stars none. There is no step in the noise (1.01, 1.15, 1.35, 1.52 with growing distance). The last 4 pixels at the edge stay 8 % worse than Sequator.
+
+### Speed
+
+12 photos of 3 megapixels: 3.8 s before, 2.8 s after. 40 photos: 9.6 s before, 7.4 s after. 4 runs each, in turn with the other version, on a shared computer. The camera fit starts from the last solution, and the sky mesh is interpolated by rows.
+
+### Tested and not used
 
 | Idea | Result |
 |---|---|
-| Drizzle on a 2x finer grid | No gain in depth (34.3 to 36.2 against 34.2). Four times the memory |
-| More than one round of back-projection | No gain, more noise |
+| Double size as the default | No gain in depth, see above. Four times the memory |
+| Double size with drops of 1.0, or of 0.5 to 0.6 | 1.0 is not sharper than full size. Smaller drops have more noise |
+| Narrower kernel at full size | 1 to 5 % narrower stars, 11 to 50 % more grain, no gain in depth |
+| Three or more rounds of sharpening | No gain |
+| Sharpen the empty sky too | Only more grain |
+| Small kernel for fewer than 8 photos | Stars 2 % narrower than with the wide kernel and sharpening, but 38 % more grain and a larger error |
+| At the horizon: weights only from the noise | Lowest error, but faint stars lose 4 % of their light |
+| At the ground edge: tighter rejection, monotone interpolation, bilinear debayer | No gain in the last 4 pixels. Bilinear is worse: 2.45 against 1.77 |
 | Adaptive noise filter in the stack | Hurts faint stars |
 | Debayer first, then stack | Colour leaks between neighbours: red to green ratio of small stars wrong by 58 to 66 %. Ours: 1 % |
 | Rejection with noise measured from the samples | With 5 to 8 photos and 10 to 30 % outliers, 4.8 to 12.6 times the error of the ideal stack. Known noise: 1.01 times or less |
@@ -58,6 +125,8 @@ Overlap with the true mask (IoU) in the experiments: 0.96 to 0.99 for hills, for
 
 - The camera must stay on one tripod position for a sharp landscape. Panning star trackers move the ground.
 - Clouds: photos are left out or weighted, holes in the cloud are not used.
-- No mosaic and no 2x output.
+- No mosaic.
+- Double size needs a lot of memory: a phone browser cannot hold it for a 12-megapixel photo.
+- The results of the steps "Star width", "Size" and "Horizon" are from synthetic photos only. They are not confirmed on real photos.
 - HEIC does not open.
 - JPEG photos work but have no true sensor noise model, so rejection is less exact. Hot pixels are removed from the sky, but stay in the landscape, where they look like lamps.

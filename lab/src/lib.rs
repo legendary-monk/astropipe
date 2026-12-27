@@ -427,7 +427,9 @@ pub fn score_against(p: &Prepared, image: &Image, truth: &[f32]) -> Score {
         let bright = profiles.iter().take(60);
         median(&mut bright.map(|&(x, y, ..)| around(x, y, r, r + 1.0) - around(x, y, 7.0, 9.0)).collect::<Vec<_>>())
     };
-    let ring = [2.5, 3.5, 4.5, 5.5].map(ring).into_iter().fold(f32::INFINITY, f32::min) / noise;
+    let ring = [2.5, 3.5, 4.5, 5.5].map(ring).into_iter().fold(f32::INFINITY, f32::min);
+    // The exact scene has no noise to compare with.
+    let ring = if noise > 0.01 { ring / noise } else { 0.0 };
 
     // Light along the tracks of satellites.
     let (mut sum, mut n) = (0f64, 0usize);
