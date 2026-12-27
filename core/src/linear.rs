@@ -24,6 +24,12 @@ pub struct Linear {
     /// The values come from a finished picture such as a JPEG.
     #[serde(default)]
     pub finished: bool,
+    /// Part of each pixel that is landscape, from 0 to 1. Empty without a landscape.
+    #[serde(skip)]
+    pub land: Vec<f32>,
+    /// The stars are lines.
+    #[serde(default)]
+    pub trails: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +91,8 @@ impl Linear {
             frames,
             source,
             finished: false,
+            land: Vec::new(),
+            trails: false,
         }
     }
 

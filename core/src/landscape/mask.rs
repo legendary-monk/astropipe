@@ -4,12 +4,14 @@
 //! stay prove ground, and a large area without any star is probably ground. A minimum cut puts the
 //! border on brightness edges. Colour models of the surroundings then sharpen it.
 
-use astro_core::analyse::{Analysis, median};
-use astro_core::frame::Frame;
-use astro_core::register::Plan;
+use serde::{Deserialize, Serialize};
 
-use crate::maxflow::Grid;
-use crate::tripod::Tripod;
+use crate::analyse::{Analysis, median};
+use crate::frame::Frame;
+use crate::register::Plan;
+
+use super::maxflow::Grid;
+use super::tripod::Tripod;
 
 /// Most mask columns (rows in portrait format). Independent of the sensor size.
 const COLUMNS: usize = 640;
@@ -28,7 +30,7 @@ pub const TRUST: f32 = 0.35;
 /// Mean brightness of the session on a coarse grid, in camera coordinates and three parts of the
 /// time. Filled while the frames are measured. The median of the three parts has no stars and no
 /// satellites. 36 bytes per cell: at most 11 MB for any sensor.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Cues {
     pub cell: usize,
     pub cols: usize,
@@ -66,7 +68,6 @@ impl Cues {
     }
 
     /// Joins the sums of two workers.
-    #[allow(dead_code)] // The bench runs in one process.
     pub fn merge(&mut self, other: &Cues) {
         for k in 0..3 {
             self.frames[k] += other.frames[k];
@@ -114,15 +115,50 @@ pub fn middle([a, b, c]: [f32; 3]) -> f32 {
     a.min(b).max(a.max(b).min(c))
 }
 
+/// Short form for storage: lengths of the runs of equal cells, sky first.
+#[derive(Serialize, Deserialize)]
+struct Runs {
+    cell: usize,
+    cols: usize,
+    rows: usize,
+    confidence: f32,
+    runs: Vec<usize>,
+}
+
+impl From<Runs> for SkyMask {
+    fn from(r: Runs) -> Self {
+        let mut ground: Vec<bool> =
+            r.runs.iter().enumerate().flat_map(|(i, n)| std::iter::repeat_n(i % 2 == 1, *n)).collect();
+        ground.resize(r.cols * r.rows, false);
+        SkyMask::new(r.cell, r.cols, r.rows, ground, r.confidence)
+    }
+}
+
+impl From<SkyMask> for Runs {
+    fn from(m: SkyMask) -> Self {
+        let mut runs = vec![0];
+        let mut last = false;
+        for g in m.ground {
+            if g != last {
+                runs.push(0);
+                last = g;
+            }
+            *runs.last_mut().expect("never empty") += 1;
+        }
+        Runs { cell: m.cell, cols: m.cols, rows: m.rows, confidence: m.confidence, runs }
+    }
+}
+
 /// Correction by the user, in sensor pixels.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stroke {
     pub points: Vec<[f32; 2]>,
     pub radius: f32,
     pub sky: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "Runs", into = "Runs")]
 pub struct SkyMask {
     pub cell: usize,
     pub cols: usize,

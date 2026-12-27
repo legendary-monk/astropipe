@@ -3,10 +3,13 @@
 
 use astro_core::analyse::{Analysis, analyse, median};
 use astro_core::decode::decode;
-use astro_core::defects::SensorStats;
 use astro_core::frame::Frame;
-use astro_core::register::{Placement, Plan, plan};
-use astro_core::stack::{Pass, Sampling, Strip};
+use astro_core::landscape::Cues;
+use astro_core::linear::Rect;
+use astro_core::register::{Placement, Plan};
+use astro_core::session::{Job, Piece, Rejection, Settings, Survey};
+use astro_core::stack::Pass;
+use astro_core::streaks;
 use astro_core::surface::Surface;
 use astro_synth::frame_dng;
 use astro_synth::scene::Scene;
@@ -44,13 +47,19 @@ pub fn scenes() -> Vec<(&'static str, Scene, usize)> {
 pub struct Prepared {
     pub scene: Scene,
     pub analyses: Vec<Analysis>,
+    pub cues: Cues,
+    pub job: Job,
     pub plan: Plan,
     pub frames: Vec<Frame>,
 }
 
 impl Prepared {
     pub fn new(scene: Scene, count: usize) -> Prepared {
-        let mut stats = SensorStats::default();
+        Self::with(scene, count, &Settings::default())
+    }
+
+    pub fn with(scene: Scene, count: usize, settings: &Settings) -> Prepared {
+        let mut survey = Survey::default();
         let mut analyses = Vec::new();
         let mut frames = Vec::new();
         let ids: Vec<usize> = (0..count).collect();
@@ -64,19 +73,21 @@ impl Prepared {
                 })
                 .collect();
             for (frame, analysis, residual) in done {
-                stats.add(&residual);
+                survey.join(&frame, &residual, frames.len(), count);
                 frames.push(frame);
                 analyses.push(analysis);
             }
         }
-        let plan = plan(&analyses).expect("the scene can be aligned");
-        let defects = stats.finish(plan.moving(), plan.certainty());
+        let cues = survey.cues;
+        let job = Job::new(&analyses, &cues, settings).expect("the scene can be aligned");
+        let plan = job.plan.clone();
+        let defects = job.defects(survey.sensor);
         for (frame, place) in frames.iter_mut().zip(&plan.frames) {
             if let Ok(place) = place {
                 defects.correct(frame, place.noise);
             }
         }
-        Prepared { scene, analyses, plan, frames }
+        Prepared { scene, analyses, cues, job, plan, frames }
     }
 
     /// Frames that take part, with their placement.
@@ -102,24 +113,37 @@ pub struct Image {
     pub zoom: usize,
 }
 
-/// The stacker of the app before this work.
-pub fn baseline(p: &Prepared, sampling: Sampling, passes: &[Pass]) -> Image {
-    let (width, height) = (p.plan.width, p.plan.height);
-    let mut strips: Vec<Strip> = (0..height).step_by(64).map(|y| Strip::new(width, y, (y + 64).min(height))).collect();
-    for &pass in passes {
-        strips.par_iter_mut().for_each(|s| {
-            for (_, frame, place) in p.used() {
-                s.visit(frame, &p.plan, place, sampling, pass);
-            }
+/// The stacker of the app, without the cut to the covered area.
+pub fn stack(p: &Prepared, settings: &Settings) -> Image {
+    let mut job = p.job.clone();
+    job.settings = settings.clone();
+    if settings.rejection == Rejection::Off {
+        job.plan.clip = 1e9;
+        job.streaks.iter_mut().for_each(Vec::clear);
+    }
+    let (width, height) = (job.plan.width, job.plan.height);
+    let frames: Vec<(usize, Frame, Frame)> = p
+        .used()
+        .map(|(i, frame, _)| {
+            let mut frame = frame.clone();
+            streaks::mask(&mut frame, &job.streaks[i]);
+            let mut sky = frame.clone();
+            job.hide_ground(&mut sky, i);
+            (i, frame, sky)
+        })
+        .collect();
+    let mut pieces = Piece::split(&job, 24);
+    for pass in [Pass::Add, Pass::Prune] {
+        pieces.par_iter_mut().for_each(|piece| {
+            frames.iter().for_each(|(i, frame, sky)| piece.visit(&job, frame, sky, *i, pass));
         });
     }
-    let all = astro_core::linear::Rect { x: 0, y: 0, width, height };
-    let mut rgb: [Vec<f32>; 3] = Default::default();
-    for s in &strips {
-        let (_, planes) = s.planes(&all);
-        (0..3).for_each(|c| rgb[c].extend(&planes[c]));
+    let all = Rect { x: 0, y: 0, width, height };
+    let mut planes = vec![Vec::new(); job.planes()];
+    for piece in &pieces {
+        planes.iter_mut().zip(piece.planes(&job, &all).1).for_each(|(a, b)| a.extend(b));
     }
-    Image { width, height, rgb, zoom: 1 }
+    Image { width, height, rgb: job.finish(&all, planes).rgb, zoom: 1 }
 }
 
 /// All values are for the green channel, in sensor units of one frame.

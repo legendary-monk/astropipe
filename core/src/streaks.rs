@@ -6,9 +6,11 @@
 //!    32, 64, ... blocks. A trail far below the noise of one pixel stands out in the sum.
 //! 3. Fit the ends, a slight bow, the length and the width of the best line. Mask it, repeat.
 
-use astro_core::analyse::median;
-use astro_core::frame::Frame;
-use astro_core::register::Plan;
+use serde::{Deserialize, Serialize};
+
+use crate::analyse::median;
+use crate::frame::Frame;
+use crate::register::Plan;
 
 /// Shortest line that counts, in blocks of 2x2 pixels.
 const SHORT: usize = 32;
@@ -16,17 +18,15 @@ const SHORT: usize = 32;
 const LIMIT: f32 = 8.0;
 const MOST: usize = 12;
 
-/// A trail in pixel coordinates of its frame.
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // The score is printed only.
-pub struct Trail {
+/// Light of a satellite or an aircraft, in pixel coordinates of its frame.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Streak {
     pub from: [f32; 2],
     pub to: [f32; 2],
     /// Largest distance of the arc from the straight line.
     pub bow: f32,
     /// Half of the width.
     pub reach: f32,
-    pub score: f32,
 }
 
 /// Plane of blocks with noise about 1.
@@ -73,8 +73,8 @@ impl Plane {
             level[i] = m + sum / n.max(1.0);
             noise[i] = spread;
         }
-        let level = astro_core::skymap::window_median(&level, cols, rows, 1);
-        let noise = astro_core::skymap::window_median(&noise, cols, rows, 2);
+        let level = crate::skymap::window_median(&level, cols, rows, 1);
+        let noise = crate::skymap::window_median(&noise, cols, rows, 2);
         let at = |p: usize, n: usize| {
             let t = ((p as f32 + 0.5) / CELL as f32 - 0.5).clamp(-0.6, n as f32 - 0.4);
             let i = (t.max(0.0) as usize).min(n.saturating_sub(2));
@@ -328,7 +328,7 @@ fn refine(p: &Plane, mut line: Line) -> Option<(Line, f32)> {
     (length > 6.0 * reach).then_some((line, reach))
 }
 
-pub fn find(frame: &Frame) -> Vec<Trail> {
+pub fn find(frame: &Frame) -> Vec<Streak> {
     let mut plane = Plane::new(frame);
     let mut out = Vec::new();
     for _ in 0..MOST {
@@ -349,12 +349,11 @@ pub fn find(frame: &Frame) -> Vec<Trail> {
         let slope = (line.x1 - line.x0) / (line.y1 - line.y0) as f32;
         let across = 1.0 / (1.0 + slope * slope).sqrt();
         if found.is_some() {
-            out.push(Trail {
+            out.push(Streak {
                 from: pixel(line.x0, line.y0 as f32 - 1.0),
                 to: pixel(line.x1, line.y1 as f32 + 1.0),
                 bow: 2.0 * line.bow,
                 reach: 2.0 * reach * across,
-                score: line.score,
             });
         }
         // The next search must not find it again.
@@ -372,7 +371,7 @@ pub fn find(frame: &Frame) -> Vec<Trail> {
 
 /// Removes lines that repeat. The horizon stays at one place of the sensor, a chain of stars at one
 /// place of the sky. A satellite never comes back to the same place at the same angle.
-pub fn vet(found: &[Vec<Trail>], plan: &Plan) -> Vec<Vec<Trail>> {
+pub fn vet(found: &[Vec<Streak>], plan: &Plan) -> Vec<Vec<Streak>> {
     // Position on the sensor (0) or in the output picture (1).
     let place = |frame: usize, p: [f32; 2], sky: bool| -> Option<[f32; 2]> {
         if !sky {
@@ -385,7 +384,7 @@ pub fn vet(found: &[Vec<Trail>], plan: &Plan) -> Vec<Vec<Trail>> {
     let frames = found.len();
     let least = (frames / 20).max(2);
     // Middle, direction and half length.
-    let shape = |i: usize, t: &Trail, sky: bool| {
+    let shape = |i: usize, t: &Streak, sky: bool| {
         let (a, b) = (place(i, t.from, sky)?, place(i, t.to, sky)?);
         let d = [(b[0] - a[0]) / 2.0, (b[1] - a[1]) / 2.0];
         let half = d[0].hypot(d[1]).max(1.0);
@@ -407,14 +406,14 @@ pub fn vet(found: &[Vec<Trail>], plan: &Plan) -> Vec<Vec<Trail>> {
             (0..frames).filter(|&j| j != i && map[j].iter().any(same)).count() >= least
         })
     };
-    let keep = |(i, list): (usize, &Vec<Trail>)| {
+    let keep = |(i, list): (usize, &Vec<Streak>)| {
         list.iter().enumerate().filter(|(k, _)| !repeats(i, *k)).map(|(_, t)| *t).collect()
     };
     found.iter().enumerate().map(keep).collect()
 }
 
 /// Marks the pixels of the trails as missing.
-pub fn mask(frame: &mut Frame, trails: &[Trail]) {
+pub fn mask(frame: &mut Frame, trails: &[Streak]) {
     let (w, h) = (frame.width as i64, frame.height as i64);
     for t in trails {
         let d = [t.to[0] - t.from[0], t.to[1] - t.from[1]];

@@ -1,12 +1,11 @@
 //! Lights of the landscape in the star lists. Lamps and gaps between trees look like stars but do
 //! not move. When there are many, the alignment follows them and rejects nearly all frames.
 
-use astro_core::analyse::{Analysis, median};
-use astro_core::register::{Plan, plan};
+use crate::analyse::{Analysis, median};
 
 /// Marks detections that stay at their place in frames taken much earlier or later.
 /// `frames` must have the order of the capture time.
-pub fn still(frames: &[Analysis]) -> Vec<Vec<bool>> {
+fn still(frames: &[Analysis]) -> Vec<Vec<bool>> {
     const TESTS: usize = 6;
     // The stabiliser moves both frames.
     const RADIUS: f32 = 2.0;
@@ -44,10 +43,13 @@ pub fn still(frames: &[Analysis]) -> Vec<Vec<bool>> {
         .collect()
 }
 
-/// The plan of the app, made without the lights that stand still. On a tracker everything stands
-/// still, then the lists stay as they are.
-pub fn plan_moving(frames: &[Analysis]) -> Result<Plan, String> {
+/// The frames without the lights that stand still. `None` when nothing stands still, or when almost
+/// everything does, because then the camera followed the stars.
+pub fn without_lamps(frames: &[Analysis]) -> Option<Vec<Analysis>> {
     let marks = still(frames);
+    if marks.iter().flatten().all(|m| !m) {
+        return None;
+    }
     let moving: Vec<Analysis> = frames
         .iter()
         .zip(&marks)
@@ -58,15 +60,6 @@ pub fn plan_moving(frames: &[Analysis]) -> Result<Plan, String> {
             f
         })
         .collect();
-    if marks.iter().flatten().all(|m| !m) {
-        return plan(frames);
-    }
     let mut left: Vec<f32> = moving.iter().map(|f| f.stars.len() as f32).collect();
-    if median(&mut left) >= 12.0
-        && let Ok(p) = plan(&moving)
-        && 2 * p.accepted() > frames.len()
-    {
-        return Ok(p);
-    }
-    plan(frames)
+    (median(&mut left) >= 12.0).then_some(moving)
 }

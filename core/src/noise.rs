@@ -4,27 +4,42 @@
 //! gives one pair (level, variance). The variance comes from differences of neighbours of equal
 //! colour, so gradients and nebulae do not count.
 
-use astro_core::analyse::median;
-use astro_core::frame::Frame;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug)]
+use crate::analyse::median;
+use crate::frame::Frame;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Noise {
     pub dark: f32,
     pub gain: f32,
-    pub step: f32,
 }
 
 const CELL: usize = 32;
 
 impl Noise {
-    /// Standard deviation of a pixel with corrected value `level`, where the lens passes `pass`.
+    /// Measures one frame.
+    pub fn of(frame: &Frame) -> Noise {
+        let mut points = Vec::new();
+        Self::measure(frame, &mut points);
+        Self::fit(&mut points, frame.step())
+    }
+
+    /// Variance of a pixel with corrected value `level`, where the lens passes `pass`.
     #[inline]
-    pub fn sd(&self, _c: usize, level: f32, pass: f32) -> f32 {
-        (self.dark + self.gain * (level * pass).max(0.0)).sqrt() / pass
+    pub fn variance(&self, level: f32, pass: f32) -> f32 {
+        (self.dark + self.gain * (level * pass).max(0.0)) / (pass * pass)
+    }
+
+    /// The same sensor with more noise. Finished photos have soft noise that neighbours share, so
+    /// the difference of neighbours is too small.
+    pub fn at_least(&self, noise: f32, level: f32) -> Noise {
+        let k = (noise * noise / self.variance(level, 1.0).max(1e-12)).max(1.0);
+        Noise { dark: self.dark * k, gain: self.gain * k }
     }
 
     /// Points (level, variance) of one frame, in sensor values from 0 to 1.
-    pub fn measure(frame: &Frame, out: &mut Vec<(f32, f32)>) {
+    fn measure(frame: &Frame, out: &mut Vec<(f32, f32)>) {
         let (w, h) = (frame.width, frame.height);
         let step = frame.step();
         let mut d = Vec::new();
@@ -67,7 +82,7 @@ impl Noise {
     }
 
     /// Line through the points. Medians in groups of equal level ignore cells with stars.
-    pub fn fit(points: &mut [(f32, f32)], step: f32) -> Noise {
+    fn fit(points: &mut [(f32, f32)], step: f32) -> Noise {
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
         let groups: Vec<(f32, f32)> = points
             .chunks((points.len() / 16).max(8))
@@ -76,12 +91,15 @@ impl Noise {
                 (mid(|p| p.0).max(0.0), mid(|p| p.1))
             })
             .collect();
+        if groups.is_empty() {
+            return Noise { dark: step * step / 12.0, gain: 0.0 };
+        }
         let n = groups.len() as f32;
         let (mx, my) = groups.iter().fold((0.0, 0.0), |s, g| (s.0 + g.0 / n, s.1 + g.1 / n));
         let (xx, xy) =
             groups.iter().fold((0f32, 0f32), |s, g| (s.0 + (g.0 - mx).powi(2), s.1 + (g.0 - mx) * (g.1 - my)));
         let gain = if xx > 0.0 { (xy / xx).clamp(0.0, my / mx.max(1e-9)) } else { 0.0 };
         // Rounding alone gives step^2 / 12.
-        Noise { dark: (my - gain * mx).max(step * step / 12.0), gain, step }
+        Noise { dark: (my - gain * mx).max(step * step / 12.0), gain }
     }
 }

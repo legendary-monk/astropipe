@@ -1,60 +1,36 @@
 //! Star trails: the landscape and the sky of the ground stack, plus the brightest star light that
 //! each pixel saw. Only clear star light counts, so the noise of the background stays low.
-//! 6 bytes per pixel next to the ground stack.
 
-use astro_core::frame::Frame;
-use astro_core::geometry::Camera;
-
-use crate::compose::{Field, Rgb};
-use crate::demosaic;
-use crate::ground::GroundStack;
-use crate::tripod::Tripod;
+use super::compose::Rgb;
+use super::demosaic;
+use super::tripod::Tripod;
+use crate::geometry::Camera;
 
 /// Light of a star in noise units of a 2x2 block: to find it, and to belong to a found one.
 const FIND: f32 = 5.0;
 const JOIN: f32 = 1.2;
 
+/// Star light of a strip of the picture, on the mosaic.
 pub struct Trails {
-    pub width: usize,
-    pub height: usize,
-    /// Brightest star light above the sky, on the mosaic.
-    peak: Vec<f32>,
+    /// Brightest star light above the sky.
+    pub peak: Vec<f32>,
     /// Frame that gave it, from 1. Zero means none.
-    from: Vec<u16>,
-}
-
-#[derive(Clone, Copy)]
-pub struct Finish {
-    /// Closes the gaps between two exposures.
-    pub fill: bool,
-    /// Removes light that does not move like a star.
-    pub clean: bool,
+    pub from: Vec<u16>,
 }
 
 impl Trails {
-    pub fn new(width: usize, height: usize) -> Self {
-        Trails { width, height, peak: vec![0.0; width * height], from: vec![0; width * height] }
+    pub fn new(size: usize) -> Self {
+        Trails { peak: vec![0.0; size], from: vec![0; size] }
     }
 
-    /// Adds one frame, in any order. `mosaic` is the finished ground stack, `extra` the sky level of
-    /// this frame above the mean sky level. `fade` is 1 for full brightness.
-    pub fn add(&mut self, frame: &Frame, id: usize, base: &GroundStack, mosaic: &[f32], extra: &[Field; 3], fade: f32) {
-        let (w, h) = (self.width, self.height);
-        let colour = |x: usize, y: usize| base.pattern[(y & 1) * 2 + (x & 1)] as usize;
-        let mut light = vec![0f32; w * h];
-        let mut score = vec![0f32; w * h];
-        for i in 0..w * h {
-            let (x, y) = (i % w, i / w);
-            let c = colour(x, y);
-            let v = frame.data[i] - mosaic[i] - extra[c].at(x, y);
-            if v.is_finite() {
-                light[i] = v;
-                score[i] = v / base.noise(c, mosaic[i]).max(1e-9);
-            }
-        }
+    /// Adds one frame, in any order. `light` holds the light above the mean sky and the same in
+    /// noise units. `fade` is 1 for full brightness.
+    pub fn add(&mut self, light: &[(f32, f32)], w: usize, rank: usize, fade: f32) {
+        let h = light.len() / w;
         // A 2x2 block holds all colours.
         let block = |x: usize, y: usize| {
-            0.5 * (score[y * w + x] + score[y * w + x + 1] + score[(y + 1) * w + x] + score[(y + 1) * w + x + 1])
+            let i = y * w + x;
+            0.5 * (light[i].1 + light[i + 1].1 + light[i + w].1 + light[i + w + 1].1)
         };
         const REACH: usize = 3;
         let mut near = vec![false; w * h];
@@ -71,20 +47,38 @@ impl Trails {
         for y in 1..h - 1 {
             for x in 1..w - 1 {
                 let i = y * w + x;
-                if !near[i] || light[i] * fade <= self.peak[i] {
+                if !near[i] || light[i].0 * fade <= self.peak[i] {
                     continue;
                 }
                 let around = block(x, y).max(block(x - 1, y)).max(block(x, y - 1)).max(block(x - 1, y - 1));
                 if around > JOIN {
-                    self.peak[i] = light[i] * fade;
-                    self.from[i] = id as u16 + 1;
+                    self.peak[i] = light[i].0 * fade;
+                    self.from[i] = rank as u16 + 1;
                 }
             }
         }
     }
+}
 
+/// Star light of the whole picture.
+pub struct Light {
+    pub width: usize,
+    pub height: usize,
+    pub peak: Vec<f32>,
+    pub from: Vec<u16>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Finish {
+    /// Closes the gaps between two exposures.
+    pub fill: bool,
+    /// Removes light that does not move like a star.
+    pub clean: bool,
+}
+
+impl Light {
     /// Star light in full colour.
-    pub fn finish(mut self, base: &GroundStack, camera: &Camera, tripod: &Tripod, balance: [f32; 3], how: Finish) -> Rgb {
+    pub fn finish(mut self, pattern: [u8; 4], camera: &Camera, tripod: &Tripod, balance: [f32; 3], how: Finish) -> Rgb {
         let (w, h) = (self.width, self.height);
         // Way of a star per frame, on a coarse grid.
         const SIZE: usize = 32;
@@ -104,7 +98,7 @@ impl Trails {
                 self.peak[i] = 0.0;
             }
         }
-        let mut out = demosaic::directional(&self.peak, w, h, base.pattern, balance);
+        let mut out = demosaic::directional(&self.peak, w, h, pattern, balance);
         out.iter_mut().for_each(|p| p.iter_mut().for_each(|v| *v = v.max(0.0)));
         if how.fill {
             out = out.map(|p| close(&p, w, h, &way, &holes));
@@ -149,7 +143,7 @@ impl Trails {
     }
 }
 
-impl Trails {
+impl Light {
     /// Extends the marks to whole pieces. A satellite that crosses star trails keeps short stubs,
     /// but they touch the rest of its line and come from the same frame.
     fn whole(&self, marks: &mut [bool]) {

@@ -3,11 +3,11 @@
 //! The visible edge comes from one source only, the ground stack. It shows the real edge with the
 //! real blur, and next to it the real sky without stars. The sky stack fades in a few pixels above.
 
-use astro_core::analyse::median;
-use astro_core::register::Plan;
+use crate::analyse::median;
+use crate::register::Plan;
 
-use crate::mask::SkyMask;
-use crate::tripod::Tripod;
+use super::mask::SkyMask;
+use super::tripod::Tripod;
 
 pub type Rgb = [Vec<f32>; 3];
 
@@ -17,6 +17,7 @@ fn smooth(t: f32) -> f32 {
 }
 
 /// Values on a grid of blocks, read with linear interpolation.
+#[derive(Debug, Clone)]
 pub struct Field {
     size: usize,
     cols: usize,
@@ -40,8 +41,9 @@ impl Field {
 const LEVEL: usize = 16;
 
 /// Sky brightness of one frame in camera coordinates, with the background of the camera.
-fn frame_level(plan: &Plan, i: usize, gain: f32) -> Option<[Vec<f32>; 3]> {
+fn frame_level(plan: &Plan, i: usize) -> Option<[Vec<f32>; 3]> {
     let p = plan.frames[i].as_ref().ok()?;
+    let gain = p.exposure;
     let (w, h) = (plan.width, plan.height);
     let cols = w.div_ceil(LEVEL);
     let fixed = plan.rounding.background(&plan.camera_sky, &p.gradient, &plan.source, w, h);
@@ -57,8 +59,8 @@ fn frame_level(plan: &Plan, i: usize, gain: f32) -> Option<[Vec<f32>; 3]> {
 }
 
 /// Mean sky brightness of the session in camera coordinates.
-pub fn mean_level(plan: &Plan, gains: &[f32]) -> [Field; 3] {
-    let all: Vec<_> = (0..plan.frames.len()).filter_map(|i| frame_level(plan, i, gains[i])).collect();
+pub fn mean_level(plan: &Plan) -> [Field; 3] {
+    let all: Vec<_> = (0..plan.frames.len()).filter_map(|i| frame_level(plan, i)).collect();
     [0, 1, 2].map(|c| {
         let mean = |i: usize| all.iter().map(|l| l[c][i]).sum::<f32>() / all.len().max(1) as f32;
         let n = all.first().map_or(0, |l| l[c].len());
@@ -67,8 +69,8 @@ pub fn mean_level(plan: &Plan, gains: &[f32]) -> [Field; 3] {
 }
 
 /// Sky brightness of one frame above the mean of the session.
-pub fn excess(plan: &Plan, i: usize, gain: f32, mean: &[Field; 3]) -> Option<[Field; 3]> {
-    let level = frame_level(plan, i, gain)?;
+pub fn excess(plan: &Plan, i: usize, mean: &[Field; 3]) -> Option<[Field; 3]> {
+    let level = frame_level(plan, i)?;
     Some([0, 1, 2].map(|c| {
         let v = level[c].iter().zip(&mean[c].v).map(|(a, b)| a - b).collect();
         Field { size: LEVEL, cols: mean[c].cols, v }
@@ -190,7 +192,8 @@ pub struct Settings {
 }
 
 /// `sky` and `ground` share geometry and zero level. `alpha` is the part of sky per pixel, `offset`
-/// the position of the ground in the reference frame.
+/// the position of the ground in the reference frame. Also returns the part of the sky stack.
+#[allow(clippy::too_many_arguments)]
 pub fn compose(
     sky: &Rgb,
     ground: &Rgb,
@@ -200,7 +203,7 @@ pub fn compose(
     offset: [f64; 2],
     w: usize,
     settings: &Settings,
-) -> Rgb {
+) -> (Rgb, Vec<f32>) {
     let m = settings.margin;
     let border = |i: usize| mask.distance((i % w) as f64 - offset[0], (i / w) as f64 - offset[1]);
     let n = alpha.len();
@@ -224,7 +227,7 @@ pub fn compose(
             (near * smooth((part - 0.05) / 0.25)).max(clear * alpha[i] * alpha[i])
         })
         .collect();
-    [0, 1, 2].map(|c| {
+    let rgb = [0, 1, 2].map(|c| {
         let gap = settings.match_level.then(|| difference(&sky[c], &ground[c], &weight, w));
         (0..n)
             .map(|i| {
@@ -235,7 +238,8 @@ pub fn compose(
                 if sky[c][i].is_finite() { low + weight[i] * (sky[c][i] - low) } else { low }
             })
             .collect()
-    })
+    });
+    (rgb, weight)
 }
 
 /// Smooth difference between two pictures of the same sky.

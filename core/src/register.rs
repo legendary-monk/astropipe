@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::analyse::{Analysis, median};
 use crate::frame::Source;
 use crate::geometry::*;
+use crate::landscape::still;
+use crate::noise::Noise;
 use crate::rounding::Rounding;
 use crate::skymap::{SkyMap, camera_background, certainty};
+use crate::stack::CLIP;
 use crate::surface::Surface;
 use crate::track::{Grid, Sighting, track};
 
@@ -21,6 +24,8 @@ pub enum Reject {
     PoorAlignment,
     Clouds,
     Blurred,
+    /// The user does not want it.
+    LeftOut,
 }
 
 /// How one frame enters the stack.
@@ -37,6 +42,12 @@ pub struct Placement {
     pub noise: [f32; 3],
     /// Smooth sky brightness over this frame, without the camera background.
     pub gradient: [Surface; 3],
+    /// Logarithm of an additional brightness factor over the frame, where thin cloud covers a part.
+    pub veil: Surface,
+    /// Noise of the sensor against the brightness.
+    pub grain: Noise,
+    /// Brightness factor that follows from exposure time and ISO alone.
+    pub exposure: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +58,12 @@ pub struct Plan {
     /// Index of the frame that defines the output geometry.
     pub reference: usize,
     pub frames: Vec<Result<Placement, Reject>>,
+    /// Place of each frame in the order of the capture time.
+    pub rank: Vec<usize>,
+    /// A frame with typical noise, whose weight is about 1.
+    pub typical: usize,
+    /// Samples further than this from the centre are rejected, in standard deviations.
+    pub clip: f32,
     /// Sky brightness that all frames are matched to, in reference coordinates. Mean zero.
     pub gradient: [Surface; 3],
     /// Background that belongs to the camera, in frame coordinates.
@@ -83,11 +100,20 @@ pub fn plan(frames: &[Analysis]) -> Result<Plan, String> {
     // numbering for each series.
     let order = shooting_order(frames);
     let sorted: Vec<Analysis> = order.iter().map(|&i| frames[i].clone()).collect();
-    let mut plan = plan_in_order(&sorted)?;
+    // Lamps in a landscape look like stars, but they do not move.
+    let moving = still::without_lamps(&sorted);
+    let first = moving.and_then(|f| plan_in_order(&f).ok()).filter(|p| 2 * p.accepted() > frames.len());
+    let mut plan = match first {
+        Some(p) => p,
+        None => plan_in_order(&sorted)?,
+    };
     plan.reference = order[plan.reference];
-    let mut placed: Vec<_> = order.into_iter().zip(plan.frames).collect();
+    plan.typical = order[plan.typical];
+    let mut placed: Vec<_> = order.iter().copied().zip(plan.frames).collect();
     placed.sort_by_key(|(i, _)| *i);
     plan.frames = placed.into_iter().map(|(_, f)| f).collect();
+    plan.rank = vec![0; order.len()];
+    order.iter().enumerate().for_each(|(k, &i)| plan.rank[i] = k);
     Ok(plan)
 }
 
@@ -168,13 +194,19 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
     }
 
     let scales = brightness(&sightings, reference);
+    // Different exposure times are no cloud.
+    let light = |i: usize| {
+        let m = &frames[i].source.meta;
+        m.exposure_s.unwrap_or(1.0) * m.iso.unwrap_or(100).max(1) as f32
+    };
+    let exposure = |i: usize| light(reference) / light(i).max(1e-9);
     let mut widths: Vec<f32> = good.iter().map(|&i| frames[i].fwhm).collect();
     let typical_fwhm = median(&mut widths);
     for &i in &good {
         if reject[i].is_none() {
-            if scales[i] > 2.0 {
+            if scales[i] / exposure(i) > 2.0 {
                 reject[i] = Some(Reject::Clouds);
-            } else if frames[i].fwhm > 1.6 * typical_fwhm {
+            } else if frames[i].fwhm > 2.5 * typical_fwhm {
                 reject[i] = Some(Reject::Blurred);
             }
         }
@@ -183,10 +215,16 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
     // Weight by signal to noise, reduced for soft frames.
     let quality = |i: usize| {
         let noise = frames[i].noise[1] * scales[i];
-        (1.0 / (noise * noise)) * (typical_fwhm / frames[i].fwhm).powi(2).min(1.0)
+        2.0 / (noise * noise) / (1.0 + (frames[i].fwhm / typical_fwhm).powi(2))
     };
     let mut all: Vec<f32> = (0..frames.len()).filter(|&i| reject[i].is_none()).map(quality).collect();
     let typical_quality = median(&mut all);
+    let far = |i: &usize| (quality(*i) / typical_quality).ln().abs();
+    let typical = (0..frames.len())
+        .filter(|&i| reject[i].is_none())
+        .min_by(|a, b| far(a).total_cmp(&far(b)))
+        .ok_or("No frame could be aligned.")?;
+    let veils = veils(&sightings, &scales, &reject, size);
 
     let centre = [size.0 as f64 / 2.0, size.1 as f64 / 2.0];
     let mut path = [centre, centre];
@@ -209,64 +247,93 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
                     error: error as f32,
                     noise: frames[i].noise,
                     gradient: Default::default(),
+                    veil: veils[i],
+                    grain: frames[i].grain.at_least(frames[i].noise[1], frames[i].sky[1]),
+                    exposure: exposure(i),
                 })
             }
         });
     }
     let drift = (path[1][0] - path[0][0]).hypot(path[1][1] - path[0][1]);
-    let used: Vec<&SkyMap> = placed.iter().zip(frames).filter(|(p, _)| p.is_ok()).map(|(_, f)| &f.map).collect();
-    let source = &frames[reference].source;
-    let (camera_sky, rounding) =
-        camera_background(&used, size.0, size.1, frames[reference].noise, drift as f32, source);
-    for (p, f) in placed.iter_mut().zip(frames) {
-        if let Ok(p) = p {
-            // The rounding error depends on the level, and the level on the rounding error.
-            p.gradient = f.map.gradient(&camera_sky, size.0, size.1, f.noise);
-            for _ in 0..2 {
-                let fixed = rounding.background(&camera_sky, &p.gradient, source, size.0, size.1);
-                p.gradient = f.map.gradient(&fixed, size.0, size.1, f.noise);
-            }
-        }
-    }
-    Ok(Plan {
+    let mut plan = Plan {
         width: size.0,
         height: size.1,
         camera,
         reference,
-        gradient: common_gradient(&placed, &camera, size),
+        gradient: Default::default(),
+        rank: (0..placed.len()).collect(),
         frames: placed,
-        camera_sky,
-        rounding,
+        typical,
+        clip: CLIP,
+        camera_sky: SkyMap::default(),
+        rounding: Rounding::default(),
         drift: drift as f32,
-        source: source.clone(),
-    })
+        source: frames[reference].source.clone(),
+    };
+    let maps: Vec<Option<&SkyMap>> = frames.iter().map(|f| Some(&f.map)).collect();
+    plan.level(&maps, &|_| true);
+    Ok(plan)
 }
 
-/// Average sky brightness of all frames, seen in the reference frame.
-///
-/// The gradient stays with the camera or the ground while the stars move. Without a common
-/// level, pixels that received different frames would differ in brightness.
-fn common_gradient(frames: &[Result<Placement, Reject>], camera: &Camera, size: (usize, usize)) -> [Surface; 3] {
-    const STEPS: usize = 12;
-    let (w, h) = (size.0 as f64, size.1 as f64);
-    let mut tiles: [Vec<(f64, f64, f64)>; 3] = Default::default();
-    for i in 0..=STEPS * STEPS + 2 * STEPS {
-        let u = (i % (STEPS + 1)) as f64 / STEPS as f64;
-        let v = (i / (STEPS + 1)) as f64 / STEPS as f64;
-        let (mut sum, mut n) = ([0f64; 3], 0.0);
-        for f in frames.iter().flatten() {
-            let Some(p) = f.pose.map(camera, [u * w, v * h]) else { continue };
-            let (x, y) = (2.0 * p[0] / w - 1.0, 2.0 * p[1] / h - 1.0);
-            if x.abs() <= 1.0 && y.abs() <= 1.0 {
-                (0..3).for_each(|c| sum[c] += f.gradient[c].at(x, y) * f.scale as f64);
-                n += 1.0;
+impl Plan {
+    /// Finds the sky brightness of all frames. `maps` holds the measured brightness of each frame.
+    /// `shows` tells if a place in a frame shows sky.
+    pub(crate) fn level(&mut self, maps: &[Option<&SkyMap>], shows: &dyn Fn([f64; 2]) -> bool) {
+        /// Weaker differences than this part of the level are more likely a part of the sky.
+        const STRONG: f32 = 0.2;
+        let (w, h) = (self.width, self.height);
+        let used: Vec<&SkyMap> = maps.iter().zip(&self.frames).filter(|(_, p)| p.is_ok()).filter_map(|(m, _)| *m).collect();
+        let noise = self.frames[self.reference].as_ref().map_or([1e-3; 3], |p| p.noise);
+        let (mut camera_sky, rounding) = camera_background(&used, w, h, noise, self.drift, &self.source);
+        let strength = |c: usize| {
+            let (low, high) = camera_sky.layers[c].iter().fold((f32::MAX, f32::MIN), |a, v| (a.0.min(*v), a.1.max(*v)));
+            let mut levels: Vec<f32> = used.iter().map(|m| median(&mut m.layers[c].clone())).collect();
+            (high - low) / median(&mut levels).max(1e-6)
+        };
+        if (0..3).map(strength).fold(0.0, f32::max) < STRONG {
+            camera_sky.layers.iter_mut().for_each(|l| l.fill(0.0));
+        }
+        for (p, map) in self.frames.iter_mut().zip(maps) {
+            if let (Ok(p), Some(map)) = (p, map) {
+                // The rounding error depends on the level, and the level on the rounding error.
+                p.gradient = map.gradient(&camera_sky, w, h, p.noise);
+                for _ in 0..2 {
+                    let fixed = rounding.background(&camera_sky, &p.gradient, &self.source, w, h);
+                    p.gradient = map.gradient(&fixed, w, h, p.noise);
+                }
             }
         }
-        if n > 0.0 {
-            (0..3).for_each(|c| tiles[c].push((2.0 * u - 1.0, 2.0 * v - 1.0, sum[c] / n)));
-        }
+        (self.camera_sky, self.rounding) = (camera_sky, rounding);
+        self.gradient = self.common_gradient(shows);
     }
-    tiles.map(|t| Surface::fit_tiles(&t, 0.0).without_mean())
+
+    /// Average sky brightness of all frames, seen in the reference frame.
+    ///
+    /// The gradient stays with the camera or the ground while the stars move. Without a common
+    /// level, pixels that received different frames would differ in brightness.
+    fn common_gradient(&self, shows: &dyn Fn([f64; 2]) -> bool) -> [Surface; 3] {
+        const STEPS: usize = 14;
+        let (w, h) = (self.width as f64, self.height as f64);
+        let mut tiles: [Vec<(f64, f64, f64)>; 3] = Default::default();
+        for i in 0..(STEPS + 1) * (STEPS + 1) {
+            let u = (i % (STEPS + 1)) as f64 / STEPS as f64;
+            let v = (i / (STEPS + 1)) as f64 / STEPS as f64;
+            let (mut sum, mut n) = ([0f64; 3], 0.0);
+            for f in self.frames.iter().flatten() {
+                let Some(p) = f.pose.map(&self.camera, [u * w, v * h]) else { continue };
+                let (x, y) = (2.0 * p[0] / w - 1.0, 2.0 * p[1] / h - 1.0);
+                if x.abs() <= 1.0 && y.abs() <= 1.0 && shows(p) {
+                    let scale = f.scale as f64 * f.veil.at(x, y).exp();
+                    (0..3).for_each(|c| sum[c] += f.gradient[c].at(x, y) * scale);
+                    n += 1.0;
+                }
+            }
+            if n > 0.0 {
+                (0..3).for_each(|c| tiles[c].push((2.0 * u - 1.0, 2.0 * v - 1.0, sum[c] / n)));
+            }
+        }
+        tiles.map(|t| Surface::fit_tiles(&t, 0.0).without_mean())
+    }
 }
 
 /// Frames can only be combined when size and colour layout are equal.
@@ -733,4 +800,47 @@ fn brightness(sightings: &[Vec<Sighting>], reference: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Thin cloud that covers a part of a frame: logarithm of the missing brightness factor. All
+/// surfaces are zero when the sky was clear, because a fit then only adds its own error.
+fn veils(sightings: &[Vec<Sighting>], scales: &[f32], reject: &[Option<Reject>], size: (usize, usize)) -> Vec<Surface> {
+    /// Changes inside the frames below this part are errors of the photometry.
+    const UNEVEN: f64 = 0.06;
+    let used: Vec<usize> = (0..sightings.len()).filter(|&i| reject[i].is_none()).collect();
+    let unit = |p: [f64; 2]| [2.0 * p[0] / size.0 as f64 - 1.0, 2.0 * p[1] / size.1 as f64 - 1.0];
+    let mut out = vec![Surface::default(); sightings.len()];
+    for _ in 0..4 {
+        // Typical logarithm of the light of each star.
+        let mut seen: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
+        for &i in &used {
+            for s in &sightings[i] {
+                let [x, y] = unit(s.p);
+                seen.entry(s.track).or_default().push((s.flux * scales[i]).ln() + out[i].at(x, y) as f32);
+            }
+        }
+        let known: BTreeMap<u32, f32> =
+            seen.into_iter().filter(|(_, v)| v.len() >= 3).map(|(k, mut v)| (k, median(&mut v))).collect();
+        for &i in &used {
+            let points: Vec<(f64, f64, f64)> = sightings[i]
+                .iter()
+                .filter_map(|s| {
+                    let [x, y] = unit(s.p);
+                    Some((x, y, (known.get(&s.track)? - (s.flux * scales[i]).ln()) as f64))
+                })
+                .collect();
+            out[i] = Surface::fit_points(&points, 0.1);
+        }
+        // What all frames share is the lens, not a cloud.
+        let common = Surface::mean_of(used.iter().map(|&i| &out[i]));
+        used.iter().for_each(|&i| out[i] = out[i].minus(&common));
+    }
+    let spread = |s: &Surface| {
+        let at = |k: usize| (k as f64 + 0.5) / 4.0 - 1.0;
+        let v: Vec<f64> = (0..64).map(|k| s.at(at(k % 8), at(k / 8))).collect();
+        let mean = v.iter().sum::<f64>() / 64.0;
+        v.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 64.0
+    };
+    let rms = (used.iter().map(|&i| spread(&out[i])).sum::<f64>() / used.len().max(1) as f64).sqrt();
+    if rms < UNEVEN { vec![Surface::default(); sightings.len()] } else { out }
 }

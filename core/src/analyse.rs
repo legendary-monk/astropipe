@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::frame::{Frame, Source};
+use crate::noise::Noise;
 use crate::skymap::{SkyMap, cell_size, window_median};
+use crate::streaks::{self, Streak};
 
 /// Most stars kept per frame.
 const MAX_STARS: usize = 480;
@@ -47,6 +49,12 @@ pub struct Analysis {
     pub fwhm: f32,
     pub elongation: f32,
     pub source: Source,
+    /// Noise of the sensor against the brightness.
+    #[serde(default)]
+    pub grain: Noise,
+    /// Possible satellites and aircraft.
+    #[serde(default)]
+    pub streaks: Vec<Streak>,
 }
 
 pub fn median(v: &mut [f32]) -> f32 {
@@ -174,6 +182,11 @@ pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
         Analysis { width: w, height: h, sky: typical(&mesh.sky), noise: typical(&mesh.noise), ..Default::default() };
     out.map = SkyMap { cell: mesh.cell, cols: mesh.cols, rows: mesh.rows, layers: mesh.sky.clone() };
     out.stars = find_stars(&mut residual);
+    // The search works in units of the noise. Frames with other noise need the true light.
+    for s in &mut out.stars {
+        mesh.row(&mesh.noise[1], (s.y.max(0.0) as usize).min(h - 1), &mut noise[1]);
+        s.flux *= noise[1][(s.x.max(0.0) as usize).min(w - 1)];
+    }
     // Star detection needs the local noise. Sensor offsets need one scale for the frame.
     for y in 0..h {
         let used = [frame.channel_at(0, y), frame.channel_at(1, y)];
@@ -186,6 +199,8 @@ pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
     out.fwhm = median(&mut brightest.iter().map(|s| s.fwhm).collect::<Vec<_>>());
     out.elongation = median(&mut brightest.iter().map(|s| s.elongation).collect::<Vec<_>>());
     out.source = frame.source.clone();
+    out.grain = Noise::of(frame);
+    out.streaks = streaks::find(frame);
     (out, residual)
 }
 

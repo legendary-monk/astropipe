@@ -62,6 +62,47 @@ impl Surface {
         Self::fit_terms(tiles, error, 3)
     }
 
+    /// Quadratic fit of scattered values, where outliers can lie on both sides. `error` is the typical
+    /// error of one value. Few points give a flat result.
+    pub fn fit_points(points: &[(f64, f64, f64)], error: f64) -> Self {
+        const TERMS: usize = 6;
+        /// Typical size of the terms with a slope.
+        const PRIOR: f64 = 0.3;
+        let mut s = Surface::default();
+        for round in 0..6 {
+            let mut a = [[0f64; TERMS]; TERMS];
+            let mut b = [0f64; TERMS];
+            for &(x, y, v) in points {
+                let d = (v - s.at(x, y)) / error;
+                let k = if round == 0 { 1.0 } else { (1.0 + d * d / 6.0).powi(-2) };
+                let t = Self::basis(x, y);
+                for i in 0..TERMS {
+                    (0..TERMS).for_each(|j| a[i][j] += k * t[i] * t[j]);
+                    b[i] += k * t[i] * v;
+                }
+            }
+            for (i, row) in a.iter_mut().enumerate() {
+                row[i] += if i == 0 { 1e-3 } else { 2.0 * (error / PRIOR).powi(2) };
+            }
+            let Some(fit) = solve(a, b) else { break };
+            s.0[..TERMS].copy_from_slice(&fit);
+        }
+        s
+    }
+
+    pub fn mean_of<'a>(all: impl Iterator<Item = &'a Surface>) -> Self {
+        let (mut sum, mut n) = ([0.0; Self::TERMS], 0.0);
+        for s in all {
+            (0..Self::TERMS).for_each(|i| sum[i] += s.0[i]);
+            n += 1.0;
+        }
+        Surface(sum.map(|v| v / f64::max(n, 1.0)))
+    }
+
+    pub fn minus(&self, other: &Self) -> Self {
+        Surface(std::array::from_fn(|i| self.0[i] - other.0[i]))
+    }
+
     fn fit_terms(tiles: &[(f64, f64, f64)], error: f64, most: usize) -> Self {
         let mut s = Surface([0.0; Self::TERMS]);
         let mut weight = vec![1f64; tiles.len()];

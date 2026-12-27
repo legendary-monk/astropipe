@@ -1,10 +1,15 @@
 //! Motion of the camera on its tripod. The star alignment holds two motions: the sky turns around
 //! one axis, and the camera or its stabiliser moves a little. The ground sees only the second one.
 
-use astro_core::geometry::*;
-use astro_core::register::Plan;
+use serde::{Deserialize, Serialize};
 
+use crate::geometry::*;
+use crate::register::Plan;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Tripod {
+    /// Mean turn of the sky from one frame to the next.
+    pub rate: f64,
     /// Axis of the sky in reference coordinates.
     pub axis: V3,
     /// Angle of the sky in each frame, relative to the reference. `None` for unused frames.
@@ -28,10 +33,10 @@ impl Tripod {
     pub fn new(plan: &Plan) -> Self {
         let turns: Vec<Option<V3>> =
             plan.frames.iter().map(|f| f.as_ref().ok().map(|p| vector(&p.pose.r))).collect();
-        // Least-squares line through all turns against the frame number. The line does not have to
+        // Least-squares line through all turns against the place in time. The line does not have to
         // pass through zero, because the reference frame can be shifted too.
         let n = turns.iter().flatten().count().max(1) as f64;
-        let used = || turns.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i as f64, t)));
+        let used = || turns.iter().enumerate().filter_map(|(i, t)| t.map(|t| (plan.rank[i] as f64, t)));
         let mid = used().map(|(i, _)| i).sum::<f64>() / n;
         let slope = [0, 1, 2].map(|k| used().map(|(i, t)| (i - mid) * t[k]).sum::<f64>());
         let axis = if dot(slope, slope) > 0.0 { unit(slope) } else { [0.0, 0.0, 1.0] };
@@ -60,21 +65,17 @@ impl Tripod {
             let mean = shift.iter().zip(&turns).filter(|(_, t)| t.is_some()).map(|(s, _)| s[k]).sum::<f64>() / n;
             shift.iter_mut().zip(&turns).filter(|(_, t)| t.is_some()).for_each(|(s, _)| s[k] -= mean);
         }
-        Tripod { axis, angle, shift }
-    }
-
-    /// Mean turn of the sky from one frame to the next.
-    pub fn rate(&self) -> f64 {
-        let known: Vec<(usize, f64)> = self.angle.iter().enumerate().filter_map(|(i, a)| Some((i, (*a)?))).collect();
-        match (known.first(), known.last()) {
+        let known = || angle.iter().zip(&plan.rank).filter_map(|(a, r)| Some((*r, (*a)?)));
+        let rate = match (known().min_by_key(|k| k.0), known().max_by_key(|k| k.0)) {
             (Some(a), Some(b)) if b.0 > a.0 => (b.1 - a.1) / (b.0 - a.0) as f64,
             _ => 0.0,
-        }
+        };
+        Tripod { rate, axis, angle, shift }
     }
 
     /// Way of a star that is at `p` now, during `frames` frame intervals.
     pub fn path(&self, camera: &Camera, p: [f64; 2], frames: f64) -> Option<[f64; 2]> {
-        let turn = rotation(self.axis.map(|v| v * self.rate() * frames));
+        let turn = rotation(self.axis.map(|v| v * self.rate * frames));
         let q = camera.pixel(apply(&turn, camera.ray(p)))?;
         Some([q[0] - p[0], q[1] - p[1]])
     }
