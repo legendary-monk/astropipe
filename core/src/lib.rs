@@ -20,6 +20,7 @@ pub mod session;
 mod shading;
 pub mod skymap;
 pub mod stack;
+pub mod starmap;
 pub mod streaks;
 pub mod surface;
 mod track;
