@@ -10,7 +10,7 @@ type Follow = NonNullable<Settings["follow"]>;
 export type Preview = { image: HTMLCanvasElement | ImageBitmap; toPhoto(x: number, y: number): [number, number] };
 export type PhotoPreview = (file: File, index: number) => Promise<Preview>;
 
-/** Longest side of the photos that the worker reads. Four pixels make one on the screen. */
+/** Longest side of the photos that the worker reads. Four pixels of a large photo make one on the screen. */
 const SIDE = 2400;
 const ZOOM = 6, LOUPE = 148;
 
@@ -20,11 +20,11 @@ export const photoPreview: PhotoPreview = async (file) => {
   try {
     const bytes = await worker.call("show", file, SIDE);
     const [wide, high, block] = new Float32Array(bytes, 0, 3) as unknown as [number, number, number], raw = new Float32Array(bytes, 12);
-    const [width, height, step] = [wide >> 1, high >> 1, 2 * block], rgb = new Float32Array(width * height * 3);
+    const bin = wide < 1600 ? 1 : 2, [width, height, step] = [Math.floor(wide / bin), Math.floor(high / bin), bin * block], rgb = new Float32Array(width * height * 3);
     for (let y = 0, i = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
-        const at = 6 * (y * wide + x), below = at + 3 * wide;
-        for (let c = 0; c < 3; c++) rgb[i++] = (raw[at + c]! + raw[at + 3 + c]! + raw[below + c]! + raw[below + 3 + c]!) / 4;
+        const at = 3 * bin * (y * wide + x), right = 3 * (bin - 1), below = right * wide;
+        for (let c = at; c < at + 3; c++) rgb[i++] = (raw[c]! + raw[c + right]! + raw[c + below]! + raw[c + below + right]!) / 4;
       }
     }
     // The middle value is the sky. Half of the pixels are closer to it than 0.67 times the noise.
