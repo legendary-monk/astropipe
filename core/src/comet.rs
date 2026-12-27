@@ -190,13 +190,17 @@ impl Job {
     }
 }
 
+/// A photo can come twice, because it goes through two passes.
 fn cutouts(all: &[f32]) -> Vec<Cutout> {
     let cut = |c: &[f32; 3 + SIDE * SIDE]| Cutout {
         photo: c[0] as usize,
         corner: [c[1] as i64, c[2] as i64],
         v: c[3..].to_vec(),
     };
-    all.as_chunks::<{ 3 + SIDE * SIDE }>().0.iter().map(cut).collect()
+    let mut out = all.as_chunks::<{ 3 + SIDE * SIDE }>().0.iter().map(cut).collect::<Vec<_>>();
+    out.sort_by_key(|c| c.photo);
+    out.dedup_by_key(|c| c.photo);
+    out
 }
 
 /// Light of a spot of this width (one standard deviation) above its surroundings, at each place of a
@@ -557,6 +561,31 @@ impl Stars {
         }
     }
 
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let head = [self.origin[0], self.origin[1], self.zoom.to_bits(), self.rows.len() as u32];
+        let mut out = Vec::with_capacity(4 * (4 + self.rows.len()) + 14 * self.x.len());
+        out.extend(head.iter().chain(&self.rows).flat_map(|v| v.to_le_bytes()));
+        out.extend(self.x.iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(self.light.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Stars> {
+        let words = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>();
+        let (head, rest) = bytes.split_at_checked(16)?;
+        let [left, top, zoom, rows] = words(head)[..] else { return None };
+        let (rows, rest) = rest.split_at_checked(4 * rows as usize)?;
+        let rows = words(rows);
+        let count = *rows.last()? as usize;
+        let (x, light) = rest.split_at_checked(2 * count)?;
+        if light.len() != 12 * count || !rows.is_sorted() {
+            return None;
+        }
+        let x = x.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+        let light = words(light).as_chunks::<3>().0.iter().map(|v| v.map(f32::from_bits)).collect();
+        Some(Stars { origin: [left, top], zoom: f32::from_bits(zoom), rows, x, light })
+    }
+
     pub fn len(&self) -> usize {
         self.x.len()
     }
@@ -835,6 +864,19 @@ mod tests {
         for bad in ["", "0000:00:00 00:00:00", "2026:01:01", "yesterday"] {
             assert_eq!(seconds(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn bytes_restore_the_stars() {
+        let light = vec![[1.0, 2.0, 3.0], [0.5, 0.25, -1.0]];
+        let stars = Stars { origin: [3, 9], zoom: 2.0, rows: vec![0, 0, 2], x: vec![7, 8], light };
+        let bytes = stars.to_bytes();
+        let back = Stars::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            (back.origin, back.zoom, back.rows, back.x, back.light),
+            ([3, 9], 2.0, stars.rows, stars.x, stars.light)
+        );
+        assert!(Stars::from_bytes(&bytes[..bytes.len() - 1]).is_none());
     }
 
     #[test]

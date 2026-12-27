@@ -1,8 +1,10 @@
 //! Browser bindings. Large arrays stay in WebAssembly memory; JavaScript reads and writes
 //! them in place through a pointer and a length in bytes.
 
+use astro_core::aligned::{Aligner, Tone, block, small};
 use astro_core::analyse::Analysis;
 use astro_core::calibrate::{Calibration, Kind};
+use astro_core::comet::Stars;
 use astro_core::defects::{Defects, SensorStats};
 use astro_core::edit::{Edit, Look, Preview};
 use astro_core::frame::Frame;
@@ -74,6 +76,25 @@ impl Raw {
     pub fn new(file: Inbox) -> Outcome<Raw> {
         import::photo(file.0).map(Raw).map_err(fail)
     }
+
+    /// Small picture for the screen. As 32-bit numbers: width, height, and the pixels of the photo along
+    /// one pixel of the picture. Then the pixels as 8-bit RGBA. `tone` is from [`photo_tone`].
+    pub fn preview(&self, tone: &str, side: usize) -> Outcome<Vec<u8>> {
+        let step = block(self.0.width, self.0.height, side);
+        let picture = small(&self.0, step, &parse::<Tone>(tone)?);
+        let numbers = [picture.width, picture.height, picture.step].map(|v| v as u32);
+        let mut out: Vec<u8> = numbers.iter().flat_map(|v| v.to_le_bytes()).collect();
+        out.extend(picture.rgba);
+        Ok(out)
+    }
+}
+
+/// The common look for small pictures of all photos. `analyses` is the list for [`Engine::plan`].
+#[wasm_bindgen]
+pub fn photo_tone(analyses: &str, side: usize) -> Outcome<String> {
+    let known: Vec<Analysis> = parse::<Vec<Option<Analysis>>>(analyses)?.into_iter().flatten().collect();
+    let step = known.first().map_or(2, |a| block(a.width, a.height, side));
+    json(&Tone::of_session(&known, step))
 }
 
 /// Picture area with enough frames. `cover` joins the coverage of all pieces, top to bottom.
@@ -130,6 +151,10 @@ pub struct Engine {
     job: Option<Job>,
     pieces: Vec<(usize, Piece)>,
     frame: Option<Frame>,
+    /// Parts of the photos around a comet, and the stars that the second stack does not get.
+    cutouts: Vec<f32>,
+    stars: Option<Stars>,
+    aligner: Option<Aligner>,
 }
 
 impl Engine {
@@ -239,6 +264,7 @@ impl Engine {
         self.pieces =
             pieces.iter().map(|&k| (k, Piece::new(&job, (k * rows).min(h), ((k + 1) * rows).min(h)))).collect();
         self.job = Some(job);
+        self.aligner = None;
         Ok(())
     }
 
@@ -255,9 +281,37 @@ impl Engine {
     pub fn load(&mut self, i: usize, raw: Raw) -> Outcome<()> {
         let mut frame = raw.0;
         self.calibrate(&mut frame);
-        self.job()?.prepare(&mut frame, i, &self.defects);
+        let job = self.job.as_ref().ok_or_else(|| fail("The session has no plan"))?;
+        job.prepare(&mut frame, i, &self.defects);
+        self.cutouts.extend(job.cutout(&frame, i));
+        if let Some(stars) = &self.stars {
+            stars.remove(&mut frame, job, i);
+        }
         self.frame = Some(frame);
         Ok(())
+    }
+
+    /// Parts of all photos that this worker has loaded, for [`Comet`]. Empty without a comet.
+    pub fn take_cutouts(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.cutouts)
+    }
+
+    /// Takes the result of [`Comet::stars`] before the second stack.
+    pub fn set_stars(&mut self, bytes: &[u8]) -> Outcome<()> {
+        self.stars = Some(Stars::from_bytes(bytes).ok_or_else(|| fail("The list of stars is damaged"))?);
+        Ok(())
+    }
+
+    /// The file of photo `i` with the position and the look of all others. Call [`Engine::begin`] without
+    /// pieces first. `choice` must be the same for all photos.
+    pub fn aligned(&mut self, i: usize, raw: Raw, choice: &str) -> Outcome<Vec<u8>> {
+        let mut frame = raw.0;
+        self.calibrate(&mut frame);
+        if self.aligner.is_none() {
+            self.aligner = Some(Aligner::new(self.job()?, parse(choice)?));
+        }
+        let aligner = self.aligner.as_ref().ok_or_else(|| fail("No look"))?;
+        aligner.file(self.job()?, frame, i, &self.defects).map_err(fail)
     }
 
     /// Pixels of the current frame. Creates an empty frame when there is none, so that
@@ -411,6 +465,66 @@ impl Master {
         let job: Job = parse(job)?;
         let place = job.plan.frames.get(i).and_then(|f| f.as_ref().ok());
         Ok(Master(Linear::single(&raw.0, place.ok_or_else(|| fail("This photo is not in the plan"))?.noise)))
+    }
+}
+
+/// Step from the first stack to the second one, which follows the comet.
+#[wasm_bindgen]
+pub struct Comet {
+    job: Job,
+    stars: Stars,
+}
+
+#[wasm_bindgen]
+impl Comet {
+    /// `cutouts` joins [`Engine::take_cutouts`] of all workers.
+    #[wasm_bindgen(constructor)]
+    pub fn new(job: &str, stack: &Master, cutouts: &[f32]) -> Outcome<Comet> {
+        let (job, stars) =
+            parse::<Job>(job)?.follow(&stack.0, cutouts).ok_or_else(|| fail("This session follows no comet"))?;
+        Ok(Comet { job, stars })
+    }
+
+    pub fn job(&self) -> Outcome<String> {
+        json(&self.job)
+    }
+
+    pub fn stars(&self) -> Vec<u8> {
+        self.stars.to_bytes()
+    }
+}
+
+/// Joins the stack of the comet with the stack of the stars. JavaScript fills in the planes of the second.
+#[wasm_bindgen]
+pub struct Union {
+    job: Job,
+    stars: Stars,
+    comet: Linear,
+    stack: Linear,
+}
+
+#[wasm_bindgen]
+impl Union {
+    /// `job` and `stars` are from [`Comet`], `header` is from the stack of the stars.
+    #[wasm_bindgen(constructor)]
+    pub fn new(job: &str, stars: &[u8], comet: Master, header: &str) -> Outcome<Union> {
+        let stars = Stars::from_bytes(stars).ok_or_else(|| fail("The list of stars is damaged"))?;
+        let mut comet = comet.0;
+        // Room for the other stack.
+        (comet.variance, comet.land) = Default::default();
+        Ok(Union { job: parse(job)?, stars, comet, stack: Master::from_header(header)?.0 })
+    }
+
+    pub fn count(&self) -> usize {
+        self.stack.plane_count()
+    }
+
+    pub fn plane(&mut self, i: usize) -> Span {
+        span(self.stack.plane_mut(i))
+    }
+
+    pub fn finish(self) -> Master {
+        Master(self.job.unite(self.stack, &self.comet, &self.stars))
     }
 }
 

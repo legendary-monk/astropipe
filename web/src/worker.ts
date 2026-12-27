@@ -1,6 +1,6 @@
 // Runs the WebAssembly core. The same worker file serves two jobs: measuring and stacking
 // photos (several workers), and editing the finished stack (one worker).
-import init, { Calibrator, Darkroom, Easel, Engine, Inbox, Master, Raw, Table, covered_area, memory_bytes } from "./pkg/astro_wasm.js";
+import init, { Calibrator, Comet, Darkroom, Easel, Engine, Inbox, Master, Raw, Table, Union, covered_area, memory_bytes, photo_tone } from "./pkg/astro_wasm.js";
 import type { InitOutput, Span } from "./pkg/astro_wasm.js";
 import type { Reply, Request } from "./rpc";
 
@@ -102,6 +102,23 @@ async function restore(dir: string, name: string, count: number, part: (i: numbe
   }
 }
 
+/** Joins the saved pieces of a stack. */
+async function join(dir: string, job: string, area: string, parts: Part[]): Promise<Master> {
+  const table = new Table(job, area);
+  const count = table.count();
+  for (const { piece, start } of parts) {
+    const file = await open(dir, `part-${piece}`);
+    const bytes = file.getSize() / count;
+    for (let i = 0; i < count && bytes > 0; i++) {
+      file.read(view(table.plane(i)).subarray(start * 4, start * 4 + bytes), { at: i * bytes });
+    }
+    file.close();
+  }
+  return table.finish();
+}
+
+/** A piece of a finished stack and its start in the full plane. */
+export type Part = { piece: number; start: number };
 export type Finished = { master: string; preview: string; width: number; height: number };
 
 const api = {
@@ -213,18 +230,50 @@ const api = {
     return start;
   },
   /** Joins the pieces, then saves the linear stack and a small copy for the sliders. */
-  async finish(dir: string, job: string, area: string, parts: { piece: number; start: number }[], side: number): Promise<Finished> {
-    const table = new Table(job, area);
-    const count = table.count();
-    for (const { piece, start } of parts) {
-      const file = await open(dir, `part-${piece}`);
-      const bytes = file.getSize() / count;
-      for (let i = 0; i < count && bytes > 0; i++) {
-        file.read(view(table.plane(i)).subarray(start * 4, start * 4 + bytes), { at: i * bytes });
-      }
-      file.close();
+  async finish(dir: string, job: string, area: string, parts: Part[], side: number): Promise<Finished> {
+    return (await keep(dir, await join(dir, job, area, parts), side)).out;
+  },
+
+  // -------------------------------------------------------------------- comet
+  /** Parts of the photos around the comet that this worker has seen. */
+  takeCutouts: (): Float32Array => engine.take_cutouts(),
+  /** Saves the first stack and prepares the second one. Returns the header of the first stack and the
+   *  job of the second. */
+  async finishStars(dir: string, job: string, area: string, parts: Part[], cutouts: Float32Array): Promise<{ header: string; job: string }> {
+    const master = await join(dir, job, area, parts);
+    const comet = new Comet(job, master, cutouts);
+    const out = { header: master.header(), job: comet.job() };
+    const stars = comet.stars() as Uint8Array<ArrayBuffer>;
+    comet.free();
+    await save(dir, "stars.bin", master.count(), (i) => view(master.plane(i)));
+    await save(dir, "stars.map", 1, () => stars);
+    return out;
+  },
+  /** Only one worker at a time can open a file itself, so all get it from the page. */
+  async useStars(map: Blob) {
+    engine.set_stars(new Uint8Array(await map.arrayBuffer()));
+  },
+  /** Like `finish`, for the second stack. Joins it with the first one. */
+  async finishComet(dir: string, job: string, area: string, parts: Part[], side: number, map: Blob, header: string): Promise<Finished> {
+    const union = new Union(job, new Uint8Array(await map.arrayBuffer()), await join(dir, job, area, parts), header);
+    await restore(dir, "stars.bin", union.count(), (i) => view(union.plane(i)));
+    return (await keep(dir, union.finish(), side)).out;
+  },
+
+  // ------------------------------------------------------------- single photos
+  photoTone: (analyses: string, side: number): string => photo_tone(analyses, side),
+  /** Width, height and step as 32-bit numbers, then the pixels. */
+  async photoPreview(file: Blob, tone: string, side: number): Promise<ArrayBuffer> {
+    const raw = await read(file);
+    try {
+      return raw.preview(tone, side).buffer as ArrayBuffer;
+    } finally {
+      raw.free();
     }
-    return (await keep(dir, table.finish(), side)).out;
+  },
+  /** The file of an aligned photo. Needs `begin` without pieces. */
+  async aligned(i: number, file: Blob, choice: string): Promise<ArrayBuffer> {
+    return engine.aligned(i, await read(file), choice).buffer as ArrayBuffer;
   },
 
   /** Opens one picture and saves it like a finished stack. */
