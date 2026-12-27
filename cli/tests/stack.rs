@@ -332,7 +332,7 @@ fn star_trails_are_lines_above_a_sharp_landscape() {
 fn stars(scene: &Scene, s: &Session, base: usize) -> [f64; 3] {
     let (l, zoom) = (&s.linear, s.plan.out.zoom);
     let units = (scene.white - scene.black) as f64;
-    let reach = (5.0 * zoom).ceil() as i64;
+    let reach = (5.5 * zoom).ceil() as i64;
     let mut found = [(); 4].map(|_| Vec::new());
     for star in scene.stars.iter().filter(|s| (1500.0..5000.0).contains(&s.flux[1])) {
         let Some(p) = scene.project(star.dir, base) else { continue };
@@ -344,7 +344,7 @@ fn stars(scene: &Scene, s: &Session, base: usize) -> [f64; 3] {
         }
         let at = [0, 1].map(|k| (p[k] + 0.5) * zoom - 0.5 - l.origin[k] as f64);
         let [x, y] = at.map(|v| v.round() as i64);
-        let far = reach + 4;
+        let far = reach + (4.0 * zoom) as i64;
         if x < far || y < far || x + far >= l.width as i64 || y + far >= l.height as i64 {
             continue;
         }
@@ -429,20 +429,22 @@ fn sizes_agree_with_the_scene() {
             println!("{size:?} {ground}: light {light:.3}, offset {offset:.3}, sigma {wide:.2}, noise {claimed:.2} of the claim");
             assert!((light - 1.0).abs() < 0.03 && offset < 0.1);
             assert!((0.85..1.2).contains(&claimed));
+            let bytes = 36.0 * zoom * zoom + if ground { 12.0 } else { 0.0 };
+            assert_eq!(s.bytes as f64, bytes * 1024.0 * 768.0);
         }
     }
 }
 
 #[test]
 fn star_trails_have_no_double_size() {
-    let scene = Scene::phone(640, 480, 1500, 46).with_ground();
+    let scene = Scene::phone(1024, 768, 1500, 46).with_ground();
     let run_with = |size| {
         let options = with(Settings { mode: Mode::Trails, size, ..Settings::default() });
         run(12, &|i| Ok(frame_dng(&scene, i)), &options, &|_, _| {})
     };
     assert!(run_with(Size::Double).is_err_and(|e| e.contains("double size")));
     let (full, half) = (run_with(Size::Full).unwrap().linear, run_with(Size::Half).unwrap().linear);
-    assert_eq!((half.width, half.height, half.land.len()), (320, 240, 320 * 240));
+    assert_eq!((half.width, half.height, half.land.len()), (512, 384, 512 * 384));
     let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
     let (a, b) = (mean(&full.rgb[1]), mean(&half.rgb[1]));
     assert!((a - b).abs() < 0.01 * a.abs().max(1e-3), "{a} {b}");

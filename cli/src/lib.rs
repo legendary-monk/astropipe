@@ -24,6 +24,8 @@ pub struct Session {
     pub plan: Plan,
     /// What the automatic mode has found.
     pub mode: Mode,
+    /// Memory of the unfinished stack.
+    pub bytes: usize,
 }
 
 /// Joins calibration photos. Each entry holds the kind and the bytes of one file.
@@ -129,5 +131,5 @@ pub fn run(
     for piece in pieces {
         planes.iter_mut().zip(piece.planes(&job, &area).1).for_each(|(plane, part)| plane.extend(part));
     }
-    Ok(Session { linear: job.finish(&area, planes), mode: job.mode, plan: job.plan })
+    Ok(Session { linear: job.finish(&area, planes), mode: job.mode, bytes: job.bytes, plan: job.plan })
 }

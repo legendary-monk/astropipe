@@ -47,6 +47,10 @@ pub fn scenes(series: u64) -> Vec<(&'static str, Scene, usize)> {
     let mut s = Scene::tracked(1024, 768, 1200, 45 + 1000 * series);
     s.satellite_rate = 0.3;
     out.push(("tracked", s, 40));
+    // A telescope in quiet air: each star covers many pixels.
+    let mut s = Scene::tracked(1024, 768, 1200, 51 + 1000 * series);
+    (s.psf_sigma, s.seeing) = (1.7, 0.03);
+    out.push(("telescope", s, 30));
     let mut s = phone(1500, 46).with_ground();
     s.satellite_rate = 0.3;
     out.push(("landscape", s, 60));

@@ -5,7 +5,7 @@ use std::time::Instant;
 use astro_core::calibrate::Kind;
 use astro_core::edit::{Edit, Look};
 use astro_core::export;
-use astro_core::session::{Mode, Rejection};
+use astro_core::session::{Mode, Rejection, Size};
 use astro_pipe::{Options, calibration, run};
 
 const USAGE: &str = "\
@@ -21,6 +21,11 @@ Stacking:
   --reject R         off, standard (default) or strong: satellites and other outliers
   --soft             lower noise, stars a little wider
   --equal            the same weight for every photo
+  --limits LOW,HIGH  reject values further below and above the centre, in standard
+                     deviations, for example 3,2.5. Replaces the limit of --reject
+  --base PHOTO       file name of the photo that sets the picture area and angle
+  --size S           half (less noise), full (default) or double (drizzle, needs
+                     about 12 photos and four times the memory)
   --comet            star trails become brighter from start to end
   --dark PATH        dark photo or folder: same exposure and ISO, lens covered
   --bias PATH        bias photo or folder: shortest exposure, lens covered
@@ -47,6 +52,7 @@ fn start() -> Result<(), String> {
     let mut look = Look::default();
     let mut options = Options::default();
     let mut calibrators = Vec::new();
+    let mut base = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -78,6 +84,26 @@ fn start() -> Result<(), String> {
                     "standard" => Rejection::Standard,
                     "strong" => Rejection::Strong,
                     m => return Err(format!("Unknown rejection {m}")),
+                };
+                continue;
+            }
+            "--limits" => {
+                let text = value()?;
+                let limits: Vec<f32> = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                let limits = <[f32; 2]>::try_from(limits).map_err(|_| "--limits needs two numbers, such as 3,2.5")?;
+                options.settings.limits = Some(limits);
+                continue;
+            }
+            "--base" => {
+                base = Some(value()?);
+                continue;
+            }
+            "--size" => {
+                options.settings.size = match value()?.as_str() {
+                    "half" => Size::Half,
+                    "full" => Size::Full,
+                    "double" => Size::Double,
+                    s => return Err(format!("Unknown size {s}")),
                 };
                 continue;
             }
@@ -125,6 +151,10 @@ fn start() -> Result<(), String> {
     if files.is_empty() {
         return Err(USAGE.into());
     }
+    if let Some(base) = &base {
+        let found = files.iter().position(|f| f.ends_with(base));
+        options.settings.base = Some(found.ok_or(format!("The base photo {base} is not among the photos"))?);
+    }
 
     let began = Instant::now();
     let read = |f: &Path| std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()));
@@ -142,6 +172,10 @@ fn start() -> Result<(), String> {
         began.elapsed().as_secs_f32(),
         session.mode
     );
+    if let (Some(base), Some(reason)) = (base, session.plan.base_fault) {
+        let used = files[session.plan.reference].display();
+        eprintln!("  {base} cannot be the base photo: {reason:?}. Used {used} instead");
+    }
     for (file, frame) in files.iter().zip(&session.plan.frames) {
         if let Err(reason) = frame {
             eprintln!("  left out {}: {reason:?}", file.display());

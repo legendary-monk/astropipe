@@ -20,7 +20,7 @@ use crate::raster::Raster;
 use crate::register::{Kind, Plan, Reject, plan};
 use crate::skymap::cell_size;
 use crate::sharpen::sharpen;
-use crate::stack::{CLIP, Pass, Strip};
+use crate::stack::{CLIP, Cell, Pass, Strip};
 use crate::streaks::{self, Streak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -177,6 +177,8 @@ pub struct Job {
     pub streaks: Vec<Vec<Streak>>,
     /// Mean sky brightness of the session in camera coordinates. Missing in [`Mode::Sky`].
     pub level: Option<[Field; 3]>,
+    /// Memory of the unfinished stack in bytes, all pieces together.
+    pub bytes: usize,
 }
 
 /// Rounds to whole pieces of the coverage map and of the sky model.
@@ -238,7 +240,7 @@ impl Job {
             plan.frames.iter_mut().flatten().for_each(|p| p.weight = 1.0);
         }
         let mut job =
-            Job { plan, mode: Mode::Sky, settings: settings.clone(), land: None, streaks: Vec::new(), level: None };
+            Job { plan, mode: Mode::Sky, settings: settings.clone(), land: None, streaks: Vec::new(), level: None, bytes: 0 };
         let fits = cues.cols > 0 && Cues::new(job.plan.width, job.plan.height).same_grid(cues);
         if settings.mode != Mode::Sky && fits {
             let tripod = Tripod::new(&job.plan);
@@ -265,7 +267,19 @@ impl Job {
             lines
         };
         job.level = job.land.as_ref().map(|_| compose::mean_level(&job.plan));
+        job.bytes = job.memory();
         Ok(job)
+    }
+
+    /// 36 bytes per pixel of the result, 12 per sensor pixel for a landscape, 18 for star trails. The rows that
+    /// pieces share are not in it.
+    fn memory(&self) -> usize {
+        let (out, sensor) = (self.plan.out.width * self.plan.out.height, self.plan.width * self.plan.height);
+        match self.mode {
+            Mode::Trails => (size_of::<[f32; 3]>() + size_of::<f32>() + size_of::<u16>()) * sensor,
+            Mode::Landscape => size_of::<[Cell; 3]>() * out + size_of::<[f32; 3]>() * sensor,
+            _ => size_of::<[Cell; 3]>() * out,
+        }
     }
 
     fn is_ground(&self, x: f32, y: f32) -> bool {
