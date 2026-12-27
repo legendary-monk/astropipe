@@ -17,7 +17,7 @@ use crate::landscape::compose::Field;
 use crate::landscape::mask::distance;
 use crate::linear::Linear;
 use crate::register::{Placement, Plan};
-use crate::session::{Follow, Job, Size};
+use crate::session::{Follow, Job};
 
 /// What gives the time of each photo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -123,7 +123,9 @@ impl Track {
         let mut track = Track { ends, time, clock, ..Track::default() };
         track.locate(plan);
         if (track.length as f64) < SHORTEST {
-            return Err("The comet does not move against the stars between the marks. A normal stack shows both.".into());
+            return Err(
+                "The comet does not move against the stars between the marks. A normal stack shows both.".into()
+            );
         }
         Ok(track)
     }
@@ -234,9 +236,7 @@ impl Track {
         const CLEAR: f64 = 6.0;
         let camera = &plan.camera;
         let [Some(a), Some(b)] = self.ends.map(|v| camera.pixel(v)) else { return };
-        let moved = |d: [f64; 4]| {
-            [[a[0] + d[0], a[1] + d[1]], [b[0] + d[2], b[1] + d[3]]].map(|p| camera.ray(p))
-        };
+        let moved = |d: [f64; 4]| [[a[0] + d[0], a[1] + d[1]], [b[0] + d[2], b[1] + d[3]]].map(|p| camera.ray(p));
         // Place of the comet in each cut-out, and its change with the four corrections.
         let views: Vec<(usize, [f64; 2], [[f64; 2]; 4])> = cuts
             .iter()
@@ -351,17 +351,6 @@ pub struct Stars {
     rows: Vec<u32>,
     x: Vec<u16>,
     light: Vec<[f32; 3]>,
-    /// The same before the blur of the resampling, as a photo has it.
-    sharp: Vec<[f32; 3]>,
-}
-
-/// Pixels of the stack per pixel of a photo.
-fn zoom(job: &Job) -> f64 {
-    match job.settings.size {
-        Size::Half => 0.5,
-        Size::Full => 1.0,
-        Size::Double => 2.0,
-    }
 }
 
 /// Position in the reference photo of a place in a stack.
@@ -386,7 +375,7 @@ impl Stars {
         // All colours in units of the noise. Neighbours share their noise, so its level is measured.
         let sum = |i: usize| (0..3).map(|c| l.rgb[c][i] / noise[c]).sum::<f32>();
         let mut stars = Stars { origin: l.origin.map(|v| v as u32), zoom: zoom as f32, ..Stars::default() };
-        let mut found: Vec<[f32; 6]> = Vec::new();
+        let mut found: Vec<[f32; 3]> = Vec::new();
         let (cols, rows) = (w.div_ceil(CELL), h.div_ceil(CELL));
         let level: Vec<f32> = (0..cols * rows)
             .map(|k| {
@@ -420,7 +409,7 @@ impl Stars {
                 {
                     continue;
                 }
-                let (mut light, mut sharp) = ([0f32; 3], [0f32; 3]);
+                let mut light = [0f32; 3];
                 for c in 0..3 {
                     let v = &l.rgb[c];
                     let side = |sign: i64| {
@@ -433,11 +422,9 @@ impl Stars {
                     };
                     let sky = side(1).max(side(-1)) - BIAS * noise[c];
                     light[c] = v[i] - sky;
-                    let around = 0.125 * (v[i - 1] + v[i + 1] + v[i - w] + v[i + w] - 4.0 * v[i]);
-                    sharp[c] = light[c] - BACK * around;
                 }
                 order.push(i);
-                found.push([light[0], light[1], light[2], sharp[0], sharp[1], sharp[2]]);
+                found.push(light);
             }
         }
         // Only connected parts with a clear peak are stars.
@@ -476,10 +463,8 @@ impl Stars {
                 stars.rows.push(stars.x.len() as u32);
                 y += 1;
             }
-            let [r, g, b, sr, sg, sb] = found[k];
             stars.x.push((i % w) as u16);
-            stars.light.push([r, g, b]);
-            stars.sharp.push([sr, sg, sb]);
+            stars.light.push(found[k]);
         }
         stars.rows.resize(h + 1, stars.x.len() as u32);
         stars
@@ -494,7 +479,6 @@ impl Stars {
 
     /// Takes the stars out of photo `i` of the second stack. Call after [`Job::prepare`].
     pub fn remove(&self, frame: &mut Frame, job: &Job, i: usize) {
-if std::env::var("NOSUB").is_ok() { return }
         /// Light above this, in units of the noise of the photo, leaves too much behind. The seeing
         /// changes, and the light has its own noise. These pixels do not count at all.
         const BRIGHT: f32 = 8.0;
@@ -549,7 +533,7 @@ if std::env::var("NOSUB").is_ok() { return }
             }) {
                 return;
             }
-            let light = self.sharp[k].map(|v| v * factor);
+            let light = self.light[k].map(|v| v * factor);
             let span = |p: f32, n: i64| ((p - reach).ceil() as i64).max(0)..((p + reach).floor() as i64 + 1).min(n);
             for fy in span(py, h) {
                 let ky = kernel(fy as f32 - py) * share;
@@ -608,9 +592,6 @@ fn beside([a, b]: [[f64; 2]; 2], p: [f64; 2]) -> f64 {
     (x - t * dx).hypot(y - t * dy)
 }
 
-/// Part of the B-spline blur that is still in a stack, see `sharpen` in [`crate::session`].
-const BACK: f32 = 1.0;
-
 /// Way in pixels after which every place behind a bright star is free in most photos.
 const WIDE: f32 = 40.0;
 
@@ -621,7 +602,7 @@ impl Job {
     /// `cuts` joins the results of [`Job::cutout`] in any order.
     pub fn follow(&self, stack: &Linear, cuts: &[f32]) -> Option<(Job, Stars)> {
         let mut track = self.track.clone().filter(|t| !t.active)?;
-        let (plan, zoom) = (&self.plan, zoom(self));
+        let (plan, zoom) = (&self.plan, self.plan.out.zoom);
         let [a, b] = track.ends.map(|v| plan.camera.pixel(v).unwrap_or_default());
         let path = [a, b].map(|p| [0, 1].map(|k| (p[k] + 0.5) * zoom - 0.5 - stack.origin[k] as f64));
         let stars = Stars::find(stack, path, zoom);
@@ -697,7 +678,7 @@ impl Job {
     /// Where the comet changes the picture: 1 around it, 0 far away.
     fn zone(&self, stack: &Linear, comet: &Linear, stars: &Stars) -> Option<Field> {
         let track = self.track.as_ref().filter(|t| t.active)?;
-        let (plan, zoom) = (&self.plan, zoom(self));
+        let (plan, zoom) = (&self.plan, self.plan.out.zoom);
         let (w, h) = (stack.width, stack.height);
         let cell = (8.0 * zoom) as usize;
         let (cols, rows) = (w.div_ceil(cell), h.div_ceil(cell));
@@ -733,9 +714,8 @@ impl Job {
             let i = cy as usize * comet.width + cx as usize;
             (0..3).map(|c| comet.rgb[c][i] / noise[c]).sum()
         });
-        let grid = |p: [f64; 2]| {
-            [0, 1].map(|k| (((p[k] + 0.5) * zoom - stack.origin[k] as f64) / cell as f64 - 0.5) as f32)
-        };
+        let grid =
+            |p: [f64; 2]| [0, 1].map(|k| (((p[k] + 0.5) * zoom - stack.origin[k] as f64) / cell as f64 - 0.5) as f32);
         let centre = |i: usize| {
             let at = |k: usize| (k as f64 + 0.5) * cell as f64 - 0.5;
             position(stack.origin, zoom, at(i % cols), at(i / cols))
@@ -760,8 +740,8 @@ impl Job {
                 let (x0, y0) = (x as usize, y as usize);
                 let (u, v, x1, y1) = (x - x0 as f32, y - y0 as f32, (x0 + 1).min(cols - 1), (y0 + 1).min(rows - 1));
                 let at = |x: usize, y: usize| still[y * cols + x];
-                let value =
-                    (at(x0, y0) * (1.0 - u) + at(x1, y0) * u) * (1.0 - v) + (at(x0, y1) * (1.0 - u) + at(x1, y1) * u) * v;
+                let value = (at(x0, y0) * (1.0 - u) + at(x1, y0) * u) * (1.0 - v)
+                    + (at(x0, y1) * (1.0 - u) + at(x1, y1) * u) * v;
                 if value.is_finite() {
                     sum += value;
                     n += 1.0;
@@ -795,7 +775,9 @@ impl Job {
         let mut queue: Vec<usize> = (0..cols * rows).filter(|&i| marked[i]).collect();
         while let Some(i) = queue.pop() {
             let (x, y) = (i % cols, i / cols);
-            for j in [x.checked_sub(1).map(|_| i - 1), (x + 1 < cols).then_some(i + 1), i.checked_sub(cols), Some(i + cols)] {
+            for j in
+                [x.checked_sub(1).map(|_| i - 1), (x + 1 < cols).then_some(i + 1), i.checked_sub(cols), Some(i + cols)]
+            {
                 let Some(j) = j.filter(|j| *j < cols * rows && y < rows) else { continue };
                 if !marked[j] && (soft[j] - middle).abs() > 3.0 * spread {
                     marked[j] = true;

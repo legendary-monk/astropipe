@@ -235,7 +235,7 @@ impl Engine {
         let job: Job = parse(job)?;
         self.survey = Survey::default();
         self.defects = Defects::from_bytes(defects).ok_or_else(|| fail("The defect map is damaged"))?;
-        let (h, rows) = (job.plan.height, job.piece_height(total));
+        let (h, rows) = (job.plan.out.height, job.piece_height(total));
         self.pieces =
             pieces.iter().map(|&k| (k, Piece::new(&job, (k * rows).min(h), ((k + 1) * rows).min(h)))).collect();
         self.job = Some(job);

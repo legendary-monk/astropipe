@@ -27,6 +27,8 @@ pub struct Session {
     pub mode: Mode,
     /// Motion of the comet that the stack follows.
     pub track: Option<Track>,
+    /// Memory of the unfinished stack.
+    pub bytes: usize,
 }
 
 /// Joins calibration photos. Each entry holds the kind and the bytes of one file.
@@ -148,5 +150,5 @@ pub fn run(
         linear = if both { second.unite(linear, &comet, &stars) } else { comet };
         job = second;
     }
-    Ok(Session { linear, mode: job.mode, plan: job.plan, track: job.track })
+    Ok(Session { linear, mode: job.mode, bytes: job.bytes, plan: job.plan, track: job.track })
 }

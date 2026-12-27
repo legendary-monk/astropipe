@@ -1,5 +1,5 @@
 //! Writes everything that `bench/landscape.py` needs: DNG frames, the exact pictures, the true sky
-//! mask and the stack of the app. Usage: land DIR [COUNT]
+//! mask and the stack of the app. Usage: land DIR [COUNT] [SEED]
 
 use std::fs;
 
@@ -23,7 +23,8 @@ fn exact(scene: &Scene, frame: usize, shift: [f64; 2]) -> Vec<f32> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (dir, count) = (&args[0], args.get(1).map_or(40, |n| n.parse().expect("number")));
-    let mut scene = Scene::phone(1024, 768, 1500, 46).with_glows().with_ground();
+    let seed = args.get(2).map_or(46, |n| n.parse().expect("number"));
+    let mut scene = Scene::phone(1024, 768, 1500, seed).with_glows().with_ground();
     scene.satellite_rate = 0.3;
     let (w, h) = (scene.width, scene.height);
     fs::create_dir_all(format!("{dir}/frames")).unwrap();

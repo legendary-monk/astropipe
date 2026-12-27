@@ -6,6 +6,7 @@ use astro_core::decode::decode;
 use astro_core::frame::Frame;
 use astro_core::landscape::Cues;
 use astro_core::linear::Rect;
+use astro_core::raster::Raster;
 use astro_core::register::{Placement, Plan};
 use astro_core::session::{Job, Piece, Rejection, Settings, Sums, Survey};
 use astro_core::stack::Pass;
@@ -15,10 +16,22 @@ use astro_synth::frame_dng;
 use astro_synth::scene::Scene;
 use rayon::prelude::*;
 
-/// Named scenes with their frame counts. Each one is hard for a different part of the stacker.
-pub fn scenes() -> Vec<(&'static str, Scene, usize)> {
-    let phone = |stars, seed| Scene::phone(1024, 768, stars, seed).with_glows();
+/// Named scenes with their frame counts. Each one is hard for a different part of the stacker. `series` gives
+/// other stars, satellites and noise, because one scene alone proves nothing.
+pub fn scenes(series: u64) -> Vec<(&'static str, Scene, usize)> {
+    let phone = |stars, seed| Scene::phone(1024, 768, stars, seed + 1000 * series).with_glows();
     let mut out = vec![("phone", phone(1500, 41), 60)];
+    // A camera with a wide lens, as Milky Way photos have it. Each star is a short line.
+    let mut s = phone(1500, 48);
+    (s.exposure_s, s.interval_s, s.psf_sigma, s.ois) = (45.0, 48.0, 1.0, 0.05);
+    out.push(("milky-way", s, 11));
+    // Stars much narrower than two pixels, as a very sharp lens on a large sensor draws them.
+    let mut s = phone(1500, 50);
+    s.psf_sigma = 0.5;
+    out.push(("sharp-lens", s, 40));
+    let mut s = phone(1500, 49);
+    s.satellite_rate = 0.3;
+    out.push(("very-few", s, 5));
     // Few frames and a trail in every second one.
     let mut s = phone(1500, 42);
     s.satellite_rate = 0.6;
@@ -31,13 +44,17 @@ pub fn scenes() -> Vec<(&'static str, Scene, usize)> {
     let mut s = phone(1500, 44);
     (s.haze, s.seeing) = (0.6, 0.25);
     out.push(("cloud", s, 60));
-    let mut s = Scene::tracked(1024, 768, 1200, 45);
+    let mut s = Scene::tracked(1024, 768, 1200, 45 + 1000 * series);
     s.satellite_rate = 0.3;
     out.push(("tracked", s, 40));
+    // A telescope in quiet air: each star covers many pixels.
+    let mut s = Scene::tracked(1024, 768, 1200, 51 + 1000 * series);
+    (s.psf_sigma, s.seeing) = (1.7, 0.03);
+    out.push(("telescope", s, 30));
     let mut s = phone(1500, 46).with_ground();
     s.satellite_rate = 0.3;
     out.push(("landscape", s, 60));
-    let mut s = Scene::real_phone(1024, 768, 1500, 47);
+    let mut s = Scene::real_phone(1024, 768, 1500, 47 + 1000 * series);
     s.satellite_level = [3.0, 20.0];
     out.push(("smooth-raw", s, 60));
     out
@@ -110,7 +127,7 @@ pub struct Image {
     pub rgb: [Vec<f32>; 3],
     /// Output pixels per sensor pixel along one side. Output pixel `i` is centred at sensor
     /// position `(i + 0.5) / zoom - 0.5`.
-    pub zoom: usize,
+    pub zoom: f64,
 }
 
 /// The stacker of the app, without the cut to the covered area.
@@ -118,10 +135,11 @@ pub fn stack(p: &Prepared, settings: &Settings) -> Image {
     let mut job = p.job.clone();
     job.settings = settings.clone();
     if settings.rejection == Rejection::Off {
-        job.plan.clip = 1e9;
+        job.plan.clip = [1e9; 2];
         job.streaks.iter_mut().for_each(Vec::clear);
     }
-    let (width, height) = (job.plan.width, job.plan.height);
+    job.plan.out = Raster::new(job.plan.width, job.plan.height, settings.size);
+    let Raster { width, height, zoom } = job.plan.out;
     let frames: Vec<(usize, Frame, Frame)> = p
         .used()
         .map(|(i, frame, _)| {
@@ -143,7 +161,13 @@ pub fn stack(p: &Prepared, settings: &Settings) -> Image {
     for piece in &pieces {
         planes.iter_mut().zip(piece.planes(&job, &all).1).for_each(|(a, b)| a.extend(b));
     }
-    Image { width, height, rgb: job.finish(&all, planes).rgb, zoom: 1 }
+    Image { width, height, rgb: job.finish(&all, planes).rgb, zoom }
+}
+
+/// The scene without noise, for the width that the best stack can reach.
+fn exact(p: &Prepared, truth: &[f32]) -> Image {
+    let plane: Vec<f32> = truth.iter().map(|v| v / p.units()).collect();
+    Image { width: p.plan.width, height: p.plan.height, rgb: [(); 3].map(|_| plane.clone()), zoom: 1.0 }
 }
 
 /// All values are for the green channel, in sensor units of one frame.
@@ -154,6 +178,8 @@ pub struct Score {
     /// Star width in sensor pixels.
     pub fwhm: f32,
     pub elongation: f32,
+    /// Lowest mean level around bright stars, in parts of the noise. Dark rings make it negative.
+    pub ring: f32,
     /// Measured light of bright stars divided by the true light, typical value and scatter.
     pub flux: f32,
     pub flux_scatter: f32,
@@ -171,14 +197,15 @@ pub struct Score {
 
 impl Score {
     pub const HEADER: &str =
-        "                          depth  fwhm  elong  flux  +-     noise  trails  debris  uneven  error";
+        "                          depth  fwhm  elong   ring  flux  +-     noise  trails  debris  uneven  error";
 
     pub fn row(&self, name: &str) -> String {
         format!(
-            "{name:24} {:6.1} {:5.2} {:6.3} {:5.3} {:5.3} {:6.3} {:7.3} {:7.0} {:7.3} {:6.3}",
+            "{name:24} {:6.1} {:5.2} {:6.3} {:6.2} {:5.3} {:5.3} {:6.3} {:7.3} {:7.0} {:7.3} {:6.3}",
             self.depth,
             self.fwhm,
             self.elongation,
+            self.ring,
             self.flux,
             self.flux_scatter,
             self.noise,
@@ -190,11 +217,15 @@ impl Score {
     }
 }
 
-/// Averages zoomed pixels, so all results are compared on sensor pixels. Star width is measured
+/// Averages or repeats pixels, so all results are compared on sensor pixels. Star width is measured
 /// at full resolution.
 fn reduce(image: &Image, c: usize) -> Vec<f32> {
-    let z = image.zoom;
-    let (w, h) = (image.width / z, image.height / z);
+    let sensor = |n: usize| (n as f64 / image.zoom) as usize;
+    let (w, h) = (sensor(image.width), sensor(image.height));
+    if image.zoom < 1.0 {
+        return (0..w * h).map(|i| image.rgb[c][i / w / 2 * image.width + i % w / 2]).collect();
+    }
+    let z = image.zoom as usize;
     let mut out = vec![f32::NAN; w * h];
     for (i, o) in out.iter_mut().enumerate() {
         let (x, y) = (i % w * z, i / w * z);
@@ -269,8 +300,9 @@ pub fn score_against(p: &Prepared, image: &Image, truth: &[f32]) -> Score {
     };
     // The brightest are saturated.
     let limit = 0.6 * p.units() * 9.0;
-    let good: Vec<(f64, f64, f32)> =
-        stars.iter().copied().filter(|s| s.2 < limit).filter(|s| alone(s.0, s.1, s.2)).take(150).collect();
+    let lonely: Vec<(f64, f64, f32)> =
+        stars.into_iter().filter(|s| s.2 < limit).filter(|s| alone(s.0, s.1, s.2)).collect();
+    let good = &lonely[..lonely.len().min(150)];
 
     let local_sky = |x: usize, y: usize| {
         let mut ring: Vec<f32> = (y - 9..=y + 9)
@@ -292,7 +324,7 @@ pub fn score_against(p: &Prepared, image: &Image, truth: &[f32]) -> Score {
     };
     let mut ratios = Vec::new();
     let mut profiles: Vec<(f64, f64, f32, f32)> = Vec::new();
-    for &(x, y, flux) in &good {
+    for &(x, y, flux) in good {
         let (ix, iy) = (x.round() as usize, y.round() as usize);
         let base = local_sky(ix, iy) + glow(ix, iy);
         let sum: f32 = (iy - 5..=iy + 5).map(|j| (ix - 5..=ix + 5).map(|i| green[j * w + i] - base).sum::<f32>()).sum();
@@ -360,22 +392,44 @@ pub fn score_against(p: &Prepared, image: &Image, truth: &[f32]) -> Score {
             .filter(|v| v.is_finite())
             .collect();
         let sigma_background = 1.4826 * median(&mut background);
-        let mut response: Vec<f32> = profiles
-            .iter()
-            .map(|&(x, y, flux, _)| filter(&green, x.round() as usize, y.round() as usize) / flux)
-            .filter(|v| v.is_finite())
-            .collect();
-        depth = depth.min(5.0 * sigma_background / median(&mut response).max(1e-9));
+        let respond = |stars: &[(f64, f64, f32)], light: &[f32]| {
+            let one = |s: &(f64, f64, f32)| filter(light, s.0.round() as usize, s.1.round() as usize);
+            stars.iter().map(one).sum::<f32>() / stars.iter().map(|s| s.2).sum::<f32>().max(1e-9)
+        };
+        // A step that treats clear stars in another way must not make the faint ones look better.
+        let mut limit = 5.0 * sigma_background / respond(good, truth).max(1e-9);
+        for _ in 0..3 {
+            let faint: Vec<_> = lonely.iter().rev().copied().filter(|s| s.2 > 0.8 * limit).take(80).collect();
+            let kept = respond(&faint, &rest) + respond(&faint, truth);
+            limit = 5.0 * sigma_background / kept.max(1e-9);
+        }
+        depth = depth.min(limit);
     }
 
     // Star shape at the resolution of the result.
-    let z = image.zoom as f64;
+    let z = image.zoom;
     let mut shapes: Vec<(f32, f32)> = Vec::new();
     for &(x, y, _, base) in profiles.iter().take(100) {
         shapes.extend(shape(image, (x + 0.5) * z - 0.5, (y + 0.5) * z - 0.5, base / p.units()));
     }
     let fwhm = median(&mut shapes.iter().map(|s| s.0).collect::<Vec<_>>());
     let elongation = median(&mut shapes.iter().map(|s| s.1).collect::<Vec<_>>());
+
+    // Mean light in rings around the brightest stars, against a wider ring.
+    let around = |x: f64, y: f64, from: f64, to: f64| {
+        let (ix, iy) = (x.round() as usize, y.round() as usize);
+        let ids = (iy - 9..=iy + 9).flat_map(|j| (ix - 9..=ix + 9).map(move |i| (i, j)));
+        let near = ids.filter(|&(i, j)| (from..to).contains(&(i as f64 - x).hypot(j as f64 - y)));
+        let (sum, n) = near.fold((0.0, 0.0), |(s, n), (i, j)| (s + green[j * w + i], n + 1.0));
+        sum / n
+    };
+    let ring = |r: f64| {
+        let bright = profiles.iter().take(60);
+        median(&mut bright.map(|&(x, y, ..)| around(x, y, r, r + 1.0) - around(x, y, 7.0, 9.0)).collect::<Vec<_>>())
+    };
+    let ring = [2.5, 3.5, 4.5, 5.5].map(ring).into_iter().fold(f32::INFINITY, f32::min);
+    // The exact scene has no noise to compare with.
+    let ring = if noise > 0.01 { ring / noise } else { 0.0 };
 
     // Light along the tracks of satellites.
     let (mut sum, mut n) = (0f64, 0usize);
@@ -415,6 +469,7 @@ pub fn score_against(p: &Prepared, image: &Image, truth: &[f32]) -> Score {
         depth,
         fwhm: fwhm / z as f32,
         elongation,
+        ring,
         flux,
         flux_scatter: flux_scatter / gain,
         noise,
@@ -427,8 +482,8 @@ pub fn score_against(p: &Prepared, image: &Image, truth: &[f32]) -> Score {
 
 /// Width (FWHM in output pixels) and elongation of one star, from Gaussian-weighted moments.
 fn shape(image: &Image, mut cx: f64, mut cy: f64, base: f32) -> Option<(f32, f32)> {
-    let window = 2.0 * image.zoom as f64;
-    let r = (4 * image.zoom) as i64 + 1;
+    let window = (2.0 * image.zoom).max(1.5);
+    let r = (2.0 * window).ceil() as i64 + 1;
     let (x0, y0) = (cx, cy);
     let mut m = [0f64; 3];
     for _ in 0..12 {
@@ -472,14 +527,18 @@ pub type Entry<'a> = (&'a str, &'a dyn Fn(&Prepared) -> Image);
 
 /// Runs an algorithm on all scenes, or on those named on the command line, and prints a table.
 pub fn compare(algorithms: &[Entry]) {
-    let wanted: Vec<String> = std::env::args().skip(1).collect();
-    for (name, scene, count) in scenes() {
+    let mut wanted: Vec<String> = std::env::args().skip(1).collect();
+    // A number selects another series of scenes.
+    let series = wanted.iter().find_map(|w| w.parse().ok()).unwrap_or(0);
+    wanted.retain(|w| w.parse::<u64>().is_err());
+    for (name, scene, count) in scenes(series) {
         if !wanted.is_empty() && !wanted.iter().any(|w| w == name) {
             continue;
         }
         let p = Prepared::new(scene, count);
         let truth = p.scene.truth(p.plan.reference, 1);
         println!("\n{name}: {} of {count} frames\n{}  time", p.plan.accepted(), Score::HEADER);
+        println!("{}", score_against(&p, &exact(&p, &truth), &truth).row("exact scene"));
         for (label, run) in algorithms {
             let began = std::time::Instant::now();
             let image = run(&p);

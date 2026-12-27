@@ -9,6 +9,8 @@ use crate::stack::Pass;
 
 /// Rows around a strip, for the neighbours of its pixels. Star trails look furthest.
 pub const HALO: usize = 6;
+/// Accepted difference in standard deviations of one sample.
+pub const CLIP: f32 = 3.5;
 const BLOCK: usize = 16;
 
 /// Horizontal part of the landscape.
@@ -92,11 +94,9 @@ impl Ground {
             return;
         }
         self.seal(plan);
-        /// Accepted difference in standard deviations of one sample.
-        const LIMIT: f32 = 3.5;
-        let clip = LIMIT.max(plan.clip * LIMIT / crate::stack::CLIP).max(0.0);
         // The centre has its own error.
-        let clip = clip * (1.0 + 1.35 / plan.accepted().max(1) as f32).sqrt();
+        let error = (1.0 + 1.35 / plan.accepted().max(1) as f32).sqrt();
+        let clip = plan.ground_clip.map(|c| c * error);
         let half = 0.5 * frame.step() * gain;
         let grain = view.place.grain;
         let (w, n) = (self.width, self.cells.len());
@@ -123,7 +123,7 @@ impl Ground {
                 light[i] = (star, (star - edge) / sd);
             }
             // The sky above the ground changes its brightness.
-            let mut most = clip * sd + half / pass + extra.abs();
+            let mut most = clip[usize::from(d > 0.0)] * sd + half / pass + extra.abs();
             if d.abs() > most {
                 // Edges and lamps change when the camera moves a little.
                 most += (0.5 * rest + 0.1) * steep();

@@ -72,6 +72,8 @@ struct Mesh {
     rows: usize,
     sky: [Vec<f32>; 3],
     noise: [Vec<f32>; 3],
+    /// Place of each pixel column between the cells.
+    across: Vec<(usize, f32)>,
 }
 
 impl Mesh {
@@ -79,7 +81,9 @@ impl Mesh {
         let cell = cell_size(frame.width);
         let cols = (frame.width / cell).max(1);
         let rows = (frame.height / cell).max(1);
-        let mut mesh = Mesh { cell, cols, rows, sky: Default::default(), noise: Default::default() };
+        let mut mesh =
+            Mesh { cell, cols, rows, sky: Default::default(), noise: Default::default(), across: Vec::new() };
+        mesh.across = (0..frame.width).map(|x| mesh.place(x, cols)).collect();
         let mut buffers: [Vec<f32>; 3] = Default::default();
         let mut spare = Vec::new();
         for row in 0..rows {
@@ -130,20 +134,23 @@ impl Mesh {
         mesh
     }
 
-    /// Interpolates one mesh layer along a pixel row.
-    fn row(&self, layer: &[f32], y: usize, out: &mut [f32]) {
-        let at = |p: usize, n: usize| {
-            // Continues the slope outside the outer cell centres.
-            let t = ((p as f32 + 0.5) / self.cell as f32 - 0.5).clamp(-0.6, n as f32 - 0.4);
-            let i = (t.max(0.0) as usize).min(n.saturating_sub(2));
-            (i, (i + 1).min(n - 1), t - i as f32)
-        };
-        let (r0, r1, fy) = at(y, self.rows);
-        for (x, o) in out.iter_mut().enumerate() {
-            let (c0, c1, fx) = at(x, self.cols);
-            let top = layer[r0 * self.cols + c0] * (1.0 - fx) + layer[r0 * self.cols + c1] * fx;
-            let low = layer[r1 * self.cols + c0] * (1.0 - fx) + layer[r1 * self.cols + c1] * fx;
-            *o = top * (1.0 - fy) + low * fy;
+    /// Cell before a position, and the way to the next one. Continues the slope outside the outer cell centres.
+    fn place(&self, p: usize, n: usize) -> (usize, f32) {
+        let t = ((p as f32 + 0.5) / self.cell as f32 - 0.5).clamp(-0.6, n as f32 - 0.4);
+        let i = (t.max(0.0) as usize).min(n.saturating_sub(2));
+        (i, t - i as f32)
+    }
+
+    /// Interpolates one mesh layer along a pixel row. `line` is room for one value per cell.
+    fn row(&self, layer: &[f32], y: usize, line: &mut Vec<f32>, out: &mut [f32]) {
+        let (r, fy) = self.place(y, self.rows);
+        let (top, low) = (&layer[r * self.cols..], &layer[(r + 1).min(self.rows - 1) * self.cols..]);
+        line.clear();
+        line.extend(top.iter().zip(low).take(self.cols).map(|(a, b)| a * (1.0 - fy) + b * fy));
+        // One value more, for a mesh with one column.
+        line.push(line[self.cols - 1]);
+        for (o, &(c, fx)) in out.iter_mut().zip(&self.across) {
+            *o = line[c] * (1.0 - fx) + line[c + 1] * fx;
         }
     }
 }
@@ -162,11 +169,12 @@ pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
     let mut residual = Residual { width: w, height: h, data: vec![0.0; w * h] };
     let mut sky = [vec![0f32; w], vec![0f32; w], vec![0f32; w]];
     let mut noise = sky.clone();
+    let mut line = Vec::new();
     for y in 0..h {
         let used = [frame.channel_at(0, y), frame.channel_at(1, y)];
         for c in used {
-            mesh.row(&mesh.sky[c], y, &mut sky[c]);
-            mesh.row(&mesh.noise[c], y, &mut noise[c]);
+            mesh.row(&mesh.sky[c], y, &mut line, &mut sky[c]);
+            mesh.row(&mesh.noise[c], y, &mut line, &mut noise[c]);
         }
         let src = &frame.data[y * w..][..w];
         let dst = &mut residual.data[y * w..][..w];
@@ -184,13 +192,13 @@ pub fn analyse(frame: &Frame) -> (Analysis, Residual) {
     out.stars = find_stars(&mut residual);
     // The search works in units of the noise. Frames with other noise need the true light.
     for s in &mut out.stars {
-        mesh.row(&mesh.noise[1], (s.y.max(0.0) as usize).min(h - 1), &mut noise[1]);
+        mesh.row(&mesh.noise[1], (s.y.max(0.0) as usize).min(h - 1), &mut line, &mut noise[1]);
         s.flux *= noise[1][(s.x.max(0.0) as usize).min(w - 1)];
     }
     // Star detection needs the local noise. Sensor offsets need one scale for the frame.
     for y in 0..h {
         let used = [frame.channel_at(0, y), frame.channel_at(1, y)];
-        used.iter().for_each(|&c| mesh.row(&mesh.noise[c], y, &mut noise[c]));
+        used.iter().for_each(|&c| mesh.row(&mesh.noise[c], y, &mut line, &mut noise[c]));
         for (x, v) in residual.data[y * w..][..w].iter_mut().enumerate() {
             *v *= noise[used[x & 1]][x] / out.noise[used[x & 1]];
         }

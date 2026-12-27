@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::analyse::{Analysis, median};
 use crate::frame::Source;
 use crate::geometry::*;
-use crate::landscape::still;
+use crate::landscape::{ground, still};
 use crate::noise::Noise;
+use crate::raster::Raster;
 use crate::rounding::Rounding;
+use crate::session::Size;
 use crate::skymap::{SkyMap, camera_background, certainty};
 use crate::stack::CLIP;
 use crate::surface::Surface;
@@ -52,18 +54,28 @@ pub struct Placement {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
+    /// Size of the frames.
     pub width: usize,
     pub height: usize,
+    /// The pixels of the result.
+    pub out: Raster,
     pub camera: Camera,
     /// Index of the frame that defines the output geometry.
     pub reference: usize,
+    /// Why the base photo of the user does not define it. Missing when it does, or when the user chose none.
+    pub base_fault: Option<Reject>,
+    /// The frame that defines the brightness of the result. The app selects it, because a cloudy base photo
+    /// would make all other photos look too bright.
+    pub standard: usize,
     pub frames: Vec<Result<Placement, Reject>>,
     /// Place of each frame in the order of the capture time.
     pub rank: Vec<usize>,
     /// A frame with typical noise, whose weight is about 1.
     pub typical: usize,
-    /// Samples further than this from the centre are rejected, in standard deviations.
-    pub clip: f32,
+    /// Samples further than this below and above the centre are rejected, in standard deviations.
+    pub clip: [f32; 2],
+    /// The same for the ground stack.
+    pub ground_clip: [f32; 2],
     /// Sky brightness that all frames are matched to, in reference coordinates. Mean zero.
     pub gradient: [Surface; 3],
     /// Background that belongs to the camera, in frame coordinates.
@@ -72,7 +84,7 @@ pub struct Plan {
     pub rounding: Rounding,
     /// Length of the path of the sky across the frame centre, in pixels.
     pub drift: f32,
-    /// Camera data of the reference frame. Other files can hold different settings.
+    /// Camera data of the standard frame. Other files can hold different settings.
     pub source: Source,
 }
 
@@ -90,7 +102,7 @@ impl Plan {
     /// The photos have little noise between their whole numbers, as smoothed photos of a phone do.
     pub fn rounded(&self) -> bool {
         let step = self.source.meta.step();
-        self.frames[self.reference].as_ref().is_ok_and(|p| p.noise.iter().any(|n| *n < 1.5 * step))
+        self.frames[self.standard].as_ref().is_ok_and(|p| p.noise.iter().any(|n| *n < 1.5 * step))
     }
 
     pub fn accepted(&self) -> usize {
@@ -100,22 +112,25 @@ impl Plan {
 
 const MIN_STARS: usize = 8;
 
-/// Aligns all frames. The result has the order of the input.
-pub fn plan(frames: &[Analysis]) -> Result<Plan, String> {
+/// Aligns all frames. The result has the order of the input. `base` is the frame that sets the geometry, when
+/// it enters the stack.
+pub fn plan(frames: &[Analysis], base: Option<usize>) -> Result<Plan, String> {
     // Tracking needs shooting order. File names do not always give it: phones restart their
     // numbering for each series.
     let order = shooting_order(frames);
     let sorted: Vec<Analysis> = order.iter().map(|&i| frames[i].clone()).collect();
+    let base = base.and_then(|b| order.iter().position(|&i| i == b));
     // Lamps in a landscape look like stars, but they do not move. In a short session the stars also
     // move little, and then nothing may be left out.
     const FAR: f32 = 8.0;
-    let moving = still::without_lamps(&sorted).and_then(|f| plan_in_order(&f).ok());
+    let moving = still::without_lamps(&sorted).and_then(|f| plan_in_order(&f, base).ok());
     let first = moving.filter(|p| p.drift > FAR && 2 * p.accepted() > frames.len());
     let mut plan = match first {
         Some(p) => p,
-        None => plan_in_order(&sorted)?,
+        None => plan_in_order(&sorted, base)?,
     };
     plan.reference = order[plan.reference];
+    plan.standard = order[plan.standard];
     plan.typical = order[plan.typical];
     let mut placed: Vec<_> = order.iter().copied().zip(plan.frames).collect();
     placed.sort_by_key(|(i, _)| *i);
@@ -136,7 +151,7 @@ fn shooting_order(frames: &[Analysis]) -> Vec<usize> {
     order
 }
 
-fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
+fn plan_in_order(frames: &[Analysis], base: Option<usize>) -> Result<Plan, String> {
     let most = most_common_kind(frames).ok_or("No frames to align.")?;
     let size = (most.0, most.1);
     let mut reject: Vec<Option<Reject>> = frames
@@ -172,7 +187,7 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
         return Err("No frame has enough stars. Check focus and exposure time.".into());
     }
 
-    let mut camera = fit_camera(&sightings, &good, size);
+    let mut camera = fit_camera(&sightings, &good, size, None);
     let reference = pick_reference(frames, &main);
     let mut poses = fit_poses(&sightings, &good, reference, &camera);
     // Tracks break when the camera moves or a star fades. Match every frame to one star
@@ -180,18 +195,12 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
     let mut links = 0;
     for _ in 0..6 {
         let now = relink(&mut sightings, frames, &used, reference, &camera, &mut poses);
-        camera = fit_camera(&sightings, &keys(&poses), size);
+        camera = fit_camera(&sightings, &keys(&poses), size, Some(&camera));
         poses = fit_poses(&sightings, &keys(&poses), reference, &camera);
         if now <= links + links / 100 {
             break;
         }
         links = now;
-    }
-    // The picture gets exactly the geometry of the reference frame, so the lens shift of that frame
-    // belongs to the camera. Otherwise the sky moves against the landscape.
-    if let Some(&(Pose { shift: [x, y], .. }, _)) = poses.get(&reference) {
-        (camera.cx, camera.cy) = (camera.cx + x, camera.cy + y);
-        poses.values_mut().for_each(|(p, _)| p.shift = [p.shift[0] - x, p.shift[1] - y]);
     }
     for &i in &used {
         reject[i] = if poses.contains_key(&i) { None } else { Some(Reject::NoMatch) };
@@ -240,6 +249,11 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
         .ok_or("No frame could be aligned.")?;
     let veils = veils(&sightings, &scales, &reject, size);
 
+    // The base photo only changes the coordinates. The alignment and the brightness do not depend on it.
+    let base_fault = base.and_then(|b| reject[b]);
+    let shown = base.filter(|_| base_fault.is_none()).unwrap_or(reference);
+    see_from(shown, &mut camera, &mut poses);
+
     let centre = [size.0 as f64 / 2.0, size.1 as f64 / 2.0];
     let mut path = [centre, centre];
     let mut placed = Vec::with_capacity(frames.len());
@@ -272,13 +286,17 @@ fn plan_in_order(frames: &[Analysis]) -> Result<Plan, String> {
     let mut plan = Plan {
         width: size.0,
         height: size.1,
+        out: Raster::new(size.0, size.1, Size::Full),
         camera,
-        reference,
+        reference: shown,
+        base_fault,
+        standard: reference,
         gradient: Default::default(),
         rank: (0..placed.len()).collect(),
         frames: placed,
         typical,
-        clip: CLIP,
+        clip: [CLIP; 2],
+        ground_clip: [ground::CLIP; 2],
         camera_sky: SkyMap::default(),
         rounding: Rounding::default(),
         drift: drift as f32,
@@ -298,7 +316,7 @@ impl Plan {
         let (w, h) = (self.width, self.height);
         let used: Vec<&SkyMap> =
             maps.iter().zip(&self.frames).filter(|(_, p)| p.is_ok()).filter_map(|(m, _)| *m).collect();
-        let noise = self.frames[self.reference].as_ref().map_or([1e-3; 3], |p| p.noise);
+        let noise = self.frames[self.standard].as_ref().map_or([1e-3; 3], |p| p.noise);
         let (mut camera_sky, rounding) =
             camera_background(&used, w, h, noise, self.drift, self.rounded(), &self.source);
         let strength = |c: usize| {
@@ -384,8 +402,9 @@ type Shared = (usize, usize, Vec<(usize, usize)>);
 /// Fits focal length, optical centre and distortion.
 ///
 /// Between two frames the sky only rotates. The right lens model makes the star directions
-/// of both frames differ by exactly one rotation.
-fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize)) -> Camera {
+/// of both frames differ by exactly one rotation. `known` is a result from nearly the same stars. The search
+/// then starts there.
+fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize), known: Option<&Camera>) -> Camera {
     let w = size.0 as f64;
     let (cx, cy) = ((size.0 as f64 - 1.0) / 2.0, (size.1 as f64 - 1.0) / 2.0);
     let build = |p: &[f64; 5]| Camera { f: w * p[0].exp(), k1: p[1], k2: p[2], cx: cx + p[3] * w, cy: cy + p[4] * w };
@@ -415,13 +434,21 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize))
         for (first, second, shared) in &pairs {
             let stars = || shared.iter().map(|&(a, b)| (rays[*first][a], rays[*second][b]));
             let r = fit_rotation(stars().map(|(a, b)| (a, b, 1.0)));
+            let f2 = camera.f * camera.f;
+            let mut product = 1.0f64;
             for (a, b) in stars() {
                 let q = apply(&r, a);
-                let e2 = (0..3).map(|i| (q[i] - b[i]).powi(2)).sum::<f64>() * camera.f * camera.f;
-                // Grows slowly for large errors, so wrong matches have little effect.
-                sum += (1.0 + e2).ln();
-                n += 1.0;
+                let e2 = ((q[0] - b[0]).powi(2) + (q[1] - b[1]).powi(2) + (q[2] - b[2]).powi(2)) * f2;
+                // The logarithm grows slowly for large errors, so wrong matches have little effect. One logarithm
+                // of many factors is much faster than many logarithms.
+                product *= 1.0 + e2;
+                if product > 1e200 {
+                    sum += product.ln();
+                    product = 1.0;
+                }
             }
+            sum += product.ln();
+            n += shared.len() as f64;
         }
         // The error in pixels shrinks with the focal length. Without this limit a short session can end
         // at a focal length of zero, where everything agrees.
@@ -432,6 +459,10 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize))
             + 1e-3 * ((p[1] / 0.1).powi(2) + (p[2] / 0.1).powi(2) + (p[3] / 0.01).powi(2) + (p[4] / 0.01).powi(2))
     };
 
+    if let Some(c) = known {
+        let start = [(c.f / w).ln(), c.k1, c.k2, (c.cx - cx) / w, (c.cy - cy) / w];
+        return build(&nelder_mead(&cost, start, [0.02, 0.01, 0.01, 0.001, 0.001], 400));
+    }
     let start = [0.45, 0.6, 0.72, 0.9, 1.3, 2.0, 4.0, 10.0, 30.0]
         .map(|f: f64| [f.ln(), 0.0, 0.0, 0.0, 0.0])
         .into_iter()
@@ -718,6 +749,16 @@ fn fit_poses(
         }
     }
     poses
+}
+
+/// Gives the picture exactly the geometry of one frame. The lens shift of that frame then belongs to the
+/// camera. Otherwise the sky moves against the landscape.
+fn see_from(frame: usize, camera: &mut Camera, poses: &mut BTreeMap<usize, (Pose, f64)>) {
+    let Some(&(Pose { r, shift: [x, y] }, _)) = poses.get(&frame) else { return };
+    (camera.cx, camera.cy) = (camera.cx + x, camera.cy + y);
+    for (pose, _) in poses.values_mut() {
+        *pose = Pose { r: multiply(&pose.r, &transpose(&r)), shift: [pose.shift[0] - x, pose.shift[1] - y] };
+    }
 }
 
 fn transpose(m: &M3) -> M3 {
