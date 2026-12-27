@@ -62,6 +62,31 @@ fn removes_the_gradient_and_keeps_the_nebula() {
     assert!(nebula[0] > nebula[1] * 1.3, "nebula must stay red");
 }
 
+/// The oxygen light of a dual-band filter is teal. It must not become blue, and airglow must still go.
+#[test]
+fn green_removal_keeps_teal() {
+    let mut l = stack(0.0, 0.0);
+    for i in 0..W * H {
+        for (x, colour) in [(140.0, [0.05, 0.95, 1.0]), (420.0, [0.5, 1.0, 0.45])] {
+            let d2 = ((i % W) as f32 - x).powi(2) + ((i / W) as f32 - 240.0).powi(2);
+            let light = 0.02 * (-d2 / (2.0 * 30f32.powi(2))).exp();
+            for (c, p) in l.rgb.iter_mut().enumerate() {
+                p[i] += light * colour[c] / [2.0, 1.0, 1.5][c];
+            }
+        }
+    }
+    let edit = Edit::new(l);
+    let [kept, limited] = [0.0, 1.0].map(|green| edit.render(&Look { green, ..Look::default() }));
+    // The squares lie between the stars.
+    let [teal, before] = [&limited, &kept].map(|p| patch(p, 135, 235));
+    let [airglow, green] = [&limited, &kept].map(|p| patch(p, 415, 235));
+    println!("teal {before:.3?} to {teal:.3?}, airglow {green:.3?} to {airglow:.3?}");
+    assert!(teal[1] > 0.93 * teal[2] && teal[1] > 1.3 * teal[0], "teal must stay");
+    assert!(green[1] > 1.2 * green[0] && airglow[1] < 1.05 * airglow[0].max(airglow[2]), "airglow must go");
+    let sky = patch(&limited, 285, 435);
+    assert!(sky.iter().all(|v| (v - grey(sky)).abs() < 0.01), "the sky stays neutral: {sky:?}");
+}
+
 #[test]
 fn stars_have_no_dark_rings() {
     let p = Edit::new(stack(0.0, 0.0)).render(&Look::default());

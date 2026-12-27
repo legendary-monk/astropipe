@@ -533,11 +533,11 @@ impl Edit {
         }
         let green = look.green.clamp(0.0, 1.0);
         par::pixels(&mut rgb, |i, [r, g, b]| {
-            let over = g - 0.5 * (r + b);
+            let over = green_excess([r, g, b]);
             // Sky between branches gets the same change, but green leaves and grass stay. The green of
             // airglow is weak.
             let leaf = ((over / g.max(1e-7) - 0.15) / 0.15).clamp(0.0, 1.0);
-            [r, g - green * (1.0 - leaf * land.get(i).copied().unwrap_or(0.0)) * over.max(0.0), b]
+            [r, g - green * (1.0 - leaf * land.get(i).copied().unwrap_or(0.0)) * over, b]
         });
         let curve = *common.curve.get_or_insert_with(|| Curve::scene(&rgb, &land, look.stretch, self.tone));
         let usual = || Curve::scene(&rgb, &land, Look::default().stretch, self.tone);
@@ -779,9 +779,15 @@ fn neutral_sky(rgb: &mut Planes, known: &mut Option<[f32; 3]>) {
     }
 }
 
-/// Almost nothing in the night sky is green, so a green excess is noise or airglow.
+/// Almost nothing in the night sky is green, so a green excess is noise or airglow. Teal is real: it is
+/// the oxygen light of nebulae, and the only colour beside red that a dual-band filter lets through.
+/// There, green may be as strong as blue.
+fn green_excess([r, g, b]: [f32; 3]) -> f32 {
+    (g - b.max(0.5 * (r + b))).max(0.0)
+}
+
 fn limit_green(rgb: &mut Planes, amount: f32) {
-    par::pixels(rgb, |_, [r, g, b]| [r, g - amount * (g - 0.5 * (r + b)).max(0.0), b]);
+    par::pixels(rgb, |_, [r, g, b]| [r, g - amount * green_excess([r, g, b]), b]);
 }
 
 /// Changes the light above the sky. The sky itself stays neutral.
@@ -1223,7 +1229,7 @@ impl Halo {
     fn colour(&self, p: [f32; 3]) -> [f32; 3] {
         let p = self.to_srgb.map_or(p, |m| [0, 1, 2].map(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2]));
         let [r, g, b] = [0, 1, 2].map(|c| p[c] * self.warm[c]);
-        let p = [r, g - self.green * (g - 0.5 * (r + b)).max(0.0), b];
+        let p = [r, g - self.green * green_excess([r, g, b]), b];
         let l = luminance(p);
         p.map(|v| (l + (v - l) * self.strong).max(0.0))
     }
