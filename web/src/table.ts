@@ -81,7 +81,10 @@ export class PhotoTable {
     this.dragLimit();
     this.box.addEventListener("close", () => this.changed());
     new ResizeObserver(() => this.draw()).observe(this.scope);
-    this.box.onclick = (e) => e.target === this.box && this.box.close();
+    // Without braces the handler would return false, and that stops the switches.
+    this.box.onclick = (e) => {
+      if (e.target === this.box) this.box.close();
+    };
   }
 
   open() {
@@ -257,8 +260,9 @@ export class PhotoTable {
 
   private sort() {
     const order = this.photos.map((_, i) => i), v = (i: number) => value(this.by, this.photos[i]!);
-    if (this.sorted) order.sort((a, b) => (Number.isFinite(v(b)) ? 1 : 0) - (Number.isFinite(v(a)) ? 1 : 0) || v(a) - v(b));
-    if (this.sorted ? !this.upward : this.upward) order.reverse();
+    // Files without a value stay at the end in both directions.
+    if (this.sorted) order.sort((a, b) => Number(Number.isNaN(v(a))) - Number(Number.isNaN(v(b))) || (this.upward ? v(a) - v(b) : v(b) - v(a)));
+    else if (this.upward) order.reverse();
     this.list.replaceChildren(...order.map((i) => this.rows[i]!));
     this.list.scrollTop = 0;
   }

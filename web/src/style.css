@@ -369,6 +369,7 @@ svg.i { display: block; flex: none; width: 22px; height: 22px; fill: none; strok
 .bd { display: flex; flex: 1; flex-direction: column; gap: var(--gap); min-height: 0; padding: 2px var(--pad) var(--pad); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #555 transparent; }
 .ft { display: grid; flex: none; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: var(--gap) var(--pad); }
 .ft .b { padding: 0 8px; }
+#app #restack { grid-column: 1 / -1; justify-content: center; }
 .ft .go { grid-column: 1 / -1; justify-content: space-between; min-height: calc(var(--h) + 6px); padding: 0 14px; font-size: calc(var(--fs) + 1px); }
 .to { display: flex; gap: 6px; align-items: center; font-size: var(--fs); font-weight: var(--normal); }
 #app #restack { justify-content: center; }
@@ -594,7 +595,6 @@ dialog { border: 0; background: var(--room); color: inherit; font-size: var(--fs
   .ft { grid-template-columns: auto auto auto 1fr; }
   .ft .b { padding: 0 20px; }
   .ft .go { grid-column: auto; min-height: var(--h); }
-  #app #restack { grid-column: 1 / -1; }
   .acts, .looks { grid-template-columns: repeat(4, 1fr); }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap) 24px; align-items: start; }
 }
@@ -631,7 +631,7 @@ dialog { border: 0; background: var(--room); color: inherit; font-size: var(--fs
   .pass[aria-current]::before { left: 22px; }
   .th { width: 54px; height: 36px; }
   #rail { gap: 0; padding: 3px 2px; }
-  .st { min-width: 0; min-height: 50px; font-size: 11.5px; gap: 2px; }
+  .st { min-width: 0; min-height: 50px; font-size: 10.8px; letter-spacing: -.01em; gap: 3px; }
   #app .st svg.i { width: 22px; height: 22px; }
   .st[data-panel="layers"] { margin: 0; }
   .st[data-panel="layers"]::after { display: none; }
@@ -657,6 +657,7 @@ dialog { border: 0; background: var(--room); color: inherit; font-size: var(--fs
   .photos .heads > :is(:first-child, :nth-child(2), .to-base, .why) { display: none; }
   .head { min-height: 48px; padding: 7px 0 3px; }
   .head canvas { height: 18px; margin-top: 2px; }
+  .photos .list::before { content: "Base photo"; display: block; padding: 6px 0 2px; color: var(--dim); font-size: 13.5px; text-align: right; }
   .photos .list .line { grid-template-columns: 40px minmax(0, 1fr) 76px 40px; gap: 0 8px; }
   .photos .list .v { display: none; text-align: right; }
   .photos[data-by="width"] .v[data-key="width"], .photos[data-by="round"] .v[data-key="round"], .photos[data-by="sky"] .v[data-key="sky"],
