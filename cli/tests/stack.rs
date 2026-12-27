@@ -10,7 +10,7 @@ fn stack(scene: &Scene, n: usize, options: Options) -> Session {
     run(n, &|i| Ok(frame_dng(scene, i)), &options, &|_, _| {}).unwrap()
 }
 
-fn with(settings: Settings) -> Options {
+fn with(settings: Settings) -> Options<'static> {
     Options { settings, ..Options::default() }
 }
 

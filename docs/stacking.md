@@ -133,12 +133,12 @@ Marks with an error of 3 pixels on each axis (median 4.6 pixels), ten scenes for
 
 | Scene | median | worst | corrected |
 |---|---|---|---|
-| Bright comet, way 80 px | 0.7 px | 0.8 px | 10 of 10 |
+| Bright comet, way 60 px | 0.7 px | 0.8 px | 10 of 10 |
 | Phone, way 40 px | 1.0 px | 1.4 px | 10 of 10 |
-| Weak comet | 1.9 px | 3.2 px | 10 of 10 |
+| Weak comet, way 60 px | 1.9 px | 3.2 px | 10 of 10, 3 of them more than 2 px wrong |
 | Way 20 px | 1.3 px | 5.5 px | 8 of 10 |
-| 10 photos, way 30 px | 1.8 px | 5.4 px | 8 of 10 |
-| Very weak comet | 4.9 px | 6.7 px | 0 of 10, the marks stay |
+| 10 photos, way 30 px | 1.8 px | 5.4 px | 8 of 10, 1 of them more than 2 px wrong |
+| Very weak comet, way 60 px | 4.9 px | 6.7 px | 0 of 10, the marks stay |
 
 Limits:
 
