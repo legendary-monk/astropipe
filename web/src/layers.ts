@@ -15,7 +15,9 @@ export type Effect =
   | { kind: "banding"; rows: number; columns: number }
   | { kind: "halo"; size: number; amount: number }
   | { kind: "detail"; fine: number; medium: number; large: number; fade: number }
-  | { kind: "stars"; size: number; light: number }
+  | { kind: "stars"; size: number; light: number; colour: number }
+  | { kind: "nebula"; lift: number; contrast: number; colour: number; stars: number }
+  | { kind: "core"; amount: number; contrast: number }
   | { kind: "spikes"; length: number; width: number; rays: number; angle: number; count: number };
 export type Kind = Effect["kind"];
 export type Blend = "normal" | "lighten" | "darken" | "screen" | "multiply" | "overlay" | "light" | "colour";
@@ -64,7 +66,7 @@ export const KINDS: Record<Kind, Info> = {
   },
   colour: {
     label: "Colour", help: "The brightness stays the same.",
-    start: () => ({ kind: "colour", saturation: 0, vibrance: 0, hue: 0, warmth: 0, tint: 0 }),
+    start: () => ({ kind: "colour", saturation: 0.3, vibrance: 0.3, hue: 0, warmth: 0, tint: 0 }),
     fields: [
       { key: "saturation", label: "Saturation", ...both }, { key: "vibrance", label: "Pale colours", ...both },
       { key: "hue", label: "Hue shift", ...both, unit: 180 }, { key: "warmth", label: "Blue to orange", ...both }, { key: "tint", label: "Green to magenta", ...both },
@@ -104,16 +106,32 @@ export const KINDS: Record<Kind, Info> = {
   },
   detail: {
     label: "Sharpen or soften", help: "Right sharpens, left softens. Stars get no dark rings.",
-    start: () => ({ kind: "detail", fine: 0.3, medium: 0.3, large: 0, fade: 0 }),
+    start: () => ({ kind: "detail", fine: 0.5, medium: 0.4, large: 0, fade: 0.3 }),
     fields: [
       { key: "fine", label: "Fine detail", ...both }, { key: "medium", label: "Medium structures", ...both }, { key: "large", label: "Large structures", ...both },
       { key: "fade", label: "Mostly lighter", help: "Holds back the darkening." },
     ],
   },
   stars: {
-    label: "Star size and light", help: "Zero brightness removes the stars.",
-    start: () => ({ kind: "stars", size: 0.4, light: 1 }),
-    fields: [{ key: "size", label: "Shrink" }, { key: "light", label: "Brightness" }],
+    label: "Stars", help: "Zero brightness removes the stars.",
+    start: () => ({ kind: "stars", size: 0.5, light: 1, colour: 0 }),
+    fields: [
+      { key: "size", label: "Shrink" }, { key: "light", label: "Brightness" },
+      { key: "colour", label: "Colour", help: "Fills white centres with the colour of the rim." },
+    ],
+  },
+  nebula: {
+    label: "Nebula", help: "Takes the stars away, works on the nebula alone, then puts the stars back.",
+    start: () => ({ kind: "nebula", lift: 0.5, contrast: 0.4, colour: 0.4, stars: 0.8 }),
+    fields: [
+      { key: "lift", label: "Lift faint parts" }, { key: "contrast", label: "Contrast" }, { key: "colour", label: "Colour" },
+      { key: "stars", label: "Star brightness", help: "Zero shows the nebula without stars." },
+    ],
+  },
+  core: {
+    label: "Bright core", help: "Brings back the structure in a core that looks burnt out.",
+    start: () => ({ kind: "core", amount: 0.6, contrast: 0.5 }),
+    fields: [{ key: "amount", label: "Hold back the light" }, { key: "contrast", label: "Structure" }],
   },
   spikes: {
     label: "Star spikes", help: "Decoration: these rays are drawn, not photographed.",
@@ -152,8 +170,6 @@ export function layer(effect: Effect, name = KINDS[effect.kind].label, rest: Par
 }
 
 const all = (points: Point[]): Effect => ({ kind: "curves", points: [points, line(), line(), line()] });
-const lift = (y: number) => all([[0, 0], [0.3, 0.3 + y], [1, 1]]);
-const colour = (change: object): Effect => ({ ...KINDS.colour.start(), ...change }) as Effect;
 const spikes = (name: string, length: number, width: number, count: number) => () => [layer({ kind: "spikes", length, width, rays: 4, angle: 0, count }, name)];
 
 /** Each action adds ordinary layers, so every step stays open to change. A number is the width of
@@ -170,31 +186,27 @@ export const ACTIONS: { group: string; items: [string, () => Layer[] | number][]
   ] },
   { group: "Noise and banding", items: [
     ["Light noise reduction", () => [layer({ kind: "noise", light: 0.3, colour: 0.5, blotch: 0 }, "Noise")]],
-    ["Deep noise reduction", () => [layer({ kind: "noise", light: 0.8, colour: 1, blotch: 0.4 }, "Deep noise")]],
+    ["Deep noise reduction", () => [layer({ kind: "noise", light: 0.65, colour: 1, blotch: 0.5 }, "Deep noise")]],
     ["Colour blotch reduction", () => [layer({ kind: "noise", light: 0, colour: 0.4, blotch: 0.8 }, "Colour blotches")]],
     ["Horizontal banding reduction", () => [layer({ kind: "banding", rows: 1, columns: 0 }, "Horizontal banding")]],
     ["Vertical banding reduction", () => [layer({ kind: "banding", rows: 0, columns: 1 }, "Vertical banding")]],
     ["Less crunchy, more fuzzy", () => [layer({ kind: "detail", fine: -0.8, medium: -0.2, large: 0, fade: 0 }, "Softer")]],
   ] },
   { group: "Nebulae and galaxies", items: [
-    ["Local contrast", () => [layer({ kind: "detail", fine: 0, medium: 0.4, large: 0.5, fade: 0 }, "Local contrast")]],
-    ["Sharpen, mostly lighter", () => [layer({ kind: "detail", fine: 0.6, medium: 0.3, large: 0, fade: 0.7 }, "Sharpen")]],
-    ["Lighten nebulae, dim stars", () => [
-      layer(lift(0.12), "Lighter nebulae", { area: "nebula", blend: "light" }),
-      layer({ kind: "stars", size: 0.1, light: 0.7 }, "Dimmer stars"),
-    ]],
+    ["Local contrast", () => [layer({ kind: "detail", fine: 0.2, medium: 0.5, large: 0.4, fade: 0.3 }, "Local contrast")]],
+    ["Sharpen, mostly lighter", () => [layer({ kind: "detail", fine: 0.8, medium: 0.5, large: 0, fade: 0.7 }, "Sharpen")]],
+    ["Lighten nebulae, dim stars", () => [layer({ kind: "nebula", lift: 0.6, contrast: 0.1, colour: 0.2, stars: 0.6 }, "Lighter nebulae")]],
     ["Enhance nebulae, reduce stars", () => [
-      layer({ kind: "detail", fine: 0.2, medium: 0.4, large: 0.5, fade: 0.3 }, "Nebula detail", { area: "nebula" }),
-      layer(lift(0.08), "Lighter nebulae", { area: "nebula", blend: "light" }),
-      layer(colour({ saturation: 0.2, vibrance: 0.3 }), "Nebula colour", { area: "nebula" }),
-      layer({ kind: "stars", size: 0.5, light: 0.85 }, "Smaller stars"),
+      layer({ kind: "nebula", lift: 0.6, contrast: 0.5, colour: 0.5, stars: 0.9 }, "Nebula detail and colour"),
+      layer({ kind: "stars", size: 0.6, light: 0.85, colour: 0 }, "Smaller stars"),
     ]],
-    ["Protect a bright core", () => [layer(all([[0, 0], [0.5, 0.42], [1, 0.72]]), "Darker core", { area: "bright", blend: "light" })]],
+    ["Remove the stars", () => [layer({ kind: "stars", size: 0, light: 0, colour: 0 }, "No stars")]],
+    ["Protect a bright core", () => [layer({ kind: "core", amount: 0.7, contrast: 0.6 }, "Bright core")]],
   ] },
   { group: "Stars", items: [
-    ["Make stars smaller", () => [layer({ kind: "stars", size: 0.5, light: 1 }, "Smaller stars")]],
-    ["Increase star colour", () => [layer(colour({ saturation: 0.6, vibrance: 0.4 }), "Star colour", { area: "stars" })]],
-    ["Adjust bright stars", () => [layer(all([[0, 0], [0.5, 0.42], [1, 1]]), "Bright stars", { area: "giants" })]],
+    ["Make stars smaller", () => [layer({ kind: "stars", size: 0.6, light: 1, colour: 0 }, "Smaller stars")]],
+    ["Increase star colour", () => [layer({ kind: "stars", size: 0, light: 1, colour: 0.7 }, "Star colour")]],
+    ["Adjust bright stars", () => [layer({ kind: "stars", size: 0.8, light: 0.75, colour: 0.3 }, "Bright stars", { area: "giants" })]],
     ["Remove small blue halos", () => [layer({ kind: "halo", size: 0.1, amount: 1 }, "Small halos")]],
     ["Remove large blue halos", () => [layer({ kind: "halo", size: 0.7, amount: 1 }, "Large halos")]],
   ] },
@@ -206,10 +218,10 @@ export const ACTIONS: { group: string; items: [string, () => Layer[] | number][]
     ["Negative black and white", () => [layer({ kind: "mono", mix: [0.3, 0.5, 0.2], colour: [1, 1, 1], negative: true }, "Negative")]],
   ] },
   { group: "Spikes and border", items: [
-    ["Tiny star spikes", spikes("Tiny spikes", 0.06, 0.1, 0.4)],
-    ["Small star spikes", spikes("Small spikes", 0.15, 0.2, 0.25)],
-    ["Medium star spikes", spikes("Medium spikes", 0.35, 0.3, 0.15)],
-    ["Fat star spikes", spikes("Fat spikes", 0.4, 0.9, 0.1)],
+    ["Tiny star spikes", spikes("Tiny spikes", 0.12, 0.2, 0.7)],
+    ["Small star spikes", spikes("Small spikes", 0.25, 0.3, 0.5)],
+    ["Medium star spikes", spikes("Medium spikes", 0.5, 0.45, 0.35)],
+    ["Fat star spikes", spikes("Fat spikes", 0.6, 1, 0.25)],
     ["Black border with thin line", () => 0.3],
   ] },
 ];
