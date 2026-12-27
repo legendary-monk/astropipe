@@ -1,4 +1,5 @@
-//! Scores of the stacker for all scenes, or for those named on the command line.
+//! Scores of the stacker for all scenes, or for those named on the command line. A number selects another
+//! series of scenes.
 
 use astro_core::session::{Rejection, Settings};
 use astro_lab::{compare, stack};

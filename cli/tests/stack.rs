@@ -1,5 +1,6 @@
 use astro_core::frame::Source;
-use astro_core::session::{Mode, Rejection, Settings};
+use astro_core::register::Reject;
+use astro_core::session::{Mode, Rejection, Settings, Size};
 use astro_core::surface::Surface;
 use astro_pipe::{Options, Session, run};
 use astro_synth::frame_dng;
@@ -126,6 +127,28 @@ fn stars_stay_sharp_and_keep_their_brightness() {
         // The stack must reveal more stars per area.
         let area = (l.width * l.height) as f64 / (scene.width * scene.height) as f64;
         assert!(a.stars.len() as f64 > 1.3 * one.stars.len() as f64 * area);
+    }
+}
+
+/// Exact limits reject the share of good samples that the normal distribution has beyond them.
+#[test]
+fn exact_limits_reject_what_they_say() {
+    let mut scene = Scene::phone(640, 480, 300, 14);
+    (scene.satellite_rate, scene.gradient) = (0.0, 0.0);
+    // Variance of the result on empty sky. It grows when samples are missing.
+    let variance = |n: usize, limits| {
+        let settings = Settings { limits, rejection: Rejection::Off, ..Settings::default() };
+        let mut v = stack(&scene, n, with(settings)).linear.variance[1].clone();
+        let mid = v.len() / 2;
+        *v.select_nth_unstable_by(mid, f32::total_cmp).1
+    };
+    for n in [12, 60] {
+        let all = variance(n, None);
+        for (limits, share) in [([2.0, 9.0], 0.977), ([9.0, 2.0], 0.977), ([1.5, 3.0], 0.932), ([3.0, 1.5], 0.932)] {
+            let kept = all / variance(n, Some(limits));
+            println!("{n} photos, limits {limits:?}: {kept:.3} kept, {share} expected");
+            assert!((kept - share).abs() < 0.035);
+        }
     }
 }
 
@@ -302,6 +325,127 @@ fn star_trails_are_lines_above_a_sharp_landscape() {
     light.sort_by(f32::total_cmp);
     println!("{} places, weak {:.0}, typical {:.0}", light.len(), light[light.len() / 20], light[light.len() / 2]);
     assert!(light[light.len() / 20] > 0.2 * light[light.len() / 2]);
+}
+
+/// Light, position and width of the brightest stars that are not saturated, in sensor pixels of photo `base`.
+/// Returns the typical ratio to the true light, the largest typical offset, and the width.
+fn stars(scene: &Scene, s: &Session, base: usize) -> [f64; 3] {
+    let (l, zoom) = (&s.linear, s.plan.out.zoom);
+    let units = (scene.white - scene.black) as f64;
+    let reach = (5.0 * zoom).ceil() as i64;
+    let mut found = [(); 4].map(|_| Vec::new());
+    for star in scene.stars.iter().filter(|s| (1500.0..5000.0).contains(&s.flux[1])) {
+        let Some(p) = scene.project(star.dir, base) else { continue };
+        let near = |o: &&astro_synth::scene::Star| {
+            scene.project(o.dir, base).is_some_and(|q| (q[0] - p[0]).hypot(q[1] - p[1]) < 14.0)
+        };
+        if scene.stars.iter().filter(near).map(|o| o.flux[1]).sum::<f32>() > 1.1 * star.flux[1] {
+            continue;
+        }
+        let at = [0, 1].map(|k| (p[k] + 0.5) * zoom - 0.5 - l.origin[k] as f64);
+        let [x, y] = at.map(|v| v.round() as i64);
+        let far = reach + 4;
+        if x < far || y < far || x + far >= l.width as i64 || y + far >= l.height as i64 {
+            continue;
+        }
+        let value = |x: i64, y: i64| l.rgb[1][y as usize * l.width + x as usize] as f64;
+        let ring = (-far..=far).flat_map(|d| [value(x + d, y - far), value(x + d, y + far)]);
+        let mut ring: Vec<f64> = ring.collect();
+        ring.sort_by(f64::total_cmp);
+        let base = ring[ring.len() / 2];
+        let mut m = [0f64; 4];
+        for (j, i) in (-reach..=reach).flat_map(|j| (-reach..=reach).map(move |i| (j, i))) {
+            let v = value(x + i, y + j) - base;
+            let d = [(x + i) as f64 - at[0], (y + j) as f64 - at[1]];
+            m = [m[0] + v, m[1] + v * d[0], m[2] + v * d[1], m[3] + v * (d[0] * d[0] + d[1] * d[1]) / 2.0];
+        }
+        found[0].push(m[0] * units / zoom.powi(2) / star.flux[1] as f64);
+        found[1].push(m[1] / m[0] / zoom);
+        found[2].push(m[2] / m[0] / zoom);
+        found[3].push((m[3] / m[0]).max(0.0).sqrt() / zoom);
+    }
+    assert!(found[0].len() > 10, "{} stars", found[0].len());
+    let [light, x, y, wide] = found.map(|mut v| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    });
+    [light, x.abs().max(y.abs()), wide]
+}
+
+#[test]
+fn the_base_photo_sets_the_geometry() {
+    let mut scene = Scene::phone(800, 600, 1200, 22);
+    (scene.satellite_rate, scene.cloudy) = (0.0, vec![3]);
+    let run_with = |settings| run(16, &|i| Ok(frame_dng(&scene, i)), &with(settings), &|_, _| {});
+    let base = |b| run_with(Settings { base: Some(b), ..Settings::default() });
+    for b in [0, 15] {
+        let s = base(b).unwrap();
+        assert_eq!((s.plan.reference, s.plan.base_fault), (b, None));
+        let [light, offset, _] = stars(&scene, &s, b);
+        println!("photo {b}: light {light:.3}, offset {offset:.3} px");
+        assert!((light - 1.0).abs() < 0.03 && offset < 0.1);
+    }
+    // A photo that is not in the stack cannot be the base. The plan says so.
+    let automatic = run_with(Settings::default()).unwrap().plan.reference;
+    let cloudy = base(3).unwrap().plan;
+    assert_eq!((cloudy.reference, cloudy.base_fault), (automatic, Some(Reject::Clouds)));
+    let left = run_with(Settings { base: Some(5), left_out: vec![5], ..Settings::default() }).unwrap().plan;
+    assert_eq!(left.base_fault, Some(Reject::LeftOut));
+    assert!(base(16).is_err());
+}
+
+/// Light, places and noise must fit in all sizes, with a landscape and without one.
+#[test]
+fn sizes_agree_with_the_scene() {
+    for ground in [false, true] {
+        let mut scene = Scene::phone(1024, 768, 1500, 46);
+        (scene.satellite_rate, scene.gradient) = (0.0, 0.0);
+        if ground {
+            scene = scene.with_ground();
+        }
+        let mode = if ground { Mode::Landscape } else { Mode::Sky };
+        for (size, zoom) in [(Size::Half, 0.5), (Size::Full, 1.0), (Size::Double, 2.0)] {
+            let s = stack(&scene, 24, with(Settings { size, mode, soft: true, ..Settings::default() }));
+            let l = &s.linear;
+            assert_eq!((s.mode, s.plan.out.zoom), (mode, zoom));
+            if ground {
+                assert_eq!([l.width, l.height], [1024.0, 768.0].map(|v: f64| (v * zoom) as usize));
+                let same = |i: usize| {
+                    let [x, y] = s.plan.out.place(i);
+                    let d = y - scene.horizon(x);
+                    d.abs() < 6.0 || (d > 0.0) == (l.land[i] > 0.5)
+                };
+                let wrong = (0..l.width * l.height).filter(|i| !same(*i)).count();
+                assert!(wrong < l.width * l.height / 100, "{wrong} pixels on the wrong side");
+            }
+            let [light, offset, wide] = stars(&scene, &s, s.plan.reference);
+            // Noise of single pixels against the variance that the stack claims, on empty sky.
+            let mut d: Vec<f32> = (0..l.width * l.height - 3)
+                .filter(|i| i / l.width < l.height / 2)
+                .map(|i| (l.rgb[1][i + 3] - l.rgb[1][i]).powi(2) / (l.variance[1][i + 3] + l.variance[1][i]))
+                .collect();
+            let mid = d.len() / 2;
+            let claimed = (*d.select_nth_unstable_by(mid, f32::total_cmp).1 / 0.455).sqrt();
+            println!("{size:?} {ground}: light {light:.3}, offset {offset:.3}, sigma {wide:.2}, noise {claimed:.2} of the claim");
+            assert!((light - 1.0).abs() < 0.03 && offset < 0.1);
+            assert!((0.85..1.2).contains(&claimed));
+        }
+    }
+}
+
+#[test]
+fn star_trails_have_no_double_size() {
+    let scene = Scene::phone(640, 480, 1500, 46).with_ground();
+    let run_with = |size| {
+        let options = with(Settings { mode: Mode::Trails, size, ..Settings::default() });
+        run(12, &|i| Ok(frame_dng(&scene, i)), &options, &|_, _| {})
+    };
+    assert!(run_with(Size::Double).is_err_and(|e| e.contains("double size")));
+    let (full, half) = (run_with(Size::Full).unwrap().linear, run_with(Size::Half).unwrap().linear);
+    assert_eq!((half.width, half.height, half.land.len()), (320, 240, 320 * 240));
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let (a, b) = (mean(&full.rgb[1]), mean(&half.rgb[1]));
+    assert!((a - b).abs() < 0.01 * a.abs().max(1e-3), "{a} {b}");
 }
 
 /// Photos that the user does not want must not change the result.

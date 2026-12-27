@@ -37,7 +37,7 @@ fn mapping_error(scene: &Scene, plan: &Plan, ids: &[usize]) -> f64 {
 fn aligns_an_untracked_session() {
     let scene = Scene::phone(1600, 1200, 16000, 3);
     let ids: Vec<usize> = (0..200).step_by(5).collect();
-    let plan = plan(&measure(&scene, ids.iter().copied())).unwrap();
+    let plan = plan(&measure(&scene, ids.iter().copied()), None).unwrap();
     let error = mapping_error(&scene, &plan, &ids);
     println!("error {error:.3} px, drift {:.0} px, {:?}, focal {:.0}", plan.drift, plan.camera, scene.focal);
     assert_eq!(plan.accepted(), ids.len());
@@ -52,7 +52,7 @@ fn recovers_after_the_tripod_moves_and_rejects_clouds() {
     let mut ids: Vec<usize> = (0..12).collect();
     // A long pause moves the sky much further than one frame interval.
     ids.extend(400..412);
-    let plan = plan(&measure(&scene, ids.iter().copied())).unwrap();
+    let plan = plan(&measure(&scene, ids.iter().copied()), None).unwrap();
     let error = mapping_error(&scene, &plan, &ids);
     println!("error {error:.3} px, {:?}", plan.camera);
     for f in &plan.frames {
@@ -76,7 +76,7 @@ fn accepts_files_in_any_order() {
     frames.insert(0, odd);
     ids.insert(0, 5);
 
-    let plan = plan(&frames).unwrap();
+    let plan = plan(&frames, None).unwrap();
     let error = mapping_error(&scene, &plan, &ids);
     println!("error {error:.3} px");
     assert!(matches!(plan.frames[0], Err(Reject::TooFewStars)));
@@ -91,7 +91,7 @@ fn aligns_long_exposures_over_two_hours() {
     let mut scene = Scene::phone(2000, 1500, 20000, 8);
     (scene.exposure_s, scene.interval_s) = (16.0, 18.0);
     let ids: Vec<usize> = (0..370).step_by(12).collect();
-    let plan = plan(&measure(&scene, ids.iter().copied())).unwrap();
+    let plan = plan(&measure(&scene, ids.iter().copied()), None).unwrap();
     let error = mapping_error(&scene, &plan, &ids);
     println!("error {error:.3} px, drift {:.0} px", plan.drift);
     assert_eq!(plan.accepted(), ids.len());
@@ -101,6 +101,6 @@ fn aligns_long_exposures_over_two_hours() {
 #[test]
 fn reports_frames_without_stars() {
     let scene = Scene::phone(640, 480, 0, 5);
-    assert!(plan(&measure(&scene, 0..3)).is_err());
-    assert!(plan(&[]).is_err());
+    assert!(plan(&measure(&scene, 0..3), None).is_err());
+    assert!(plan(&[], None).is_err());
 }

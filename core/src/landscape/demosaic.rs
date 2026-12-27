@@ -1,5 +1,8 @@
 //! Full colour from one value per pixel. Runs once, on a finished stack with little noise.
 
+use super::compose::Rgb;
+use crate::raster::Raster;
+
 /// Directional interpolation with Laplacian correction (Hamilton and Adams 1997). `balance` makes
 /// grey equal in all channels. `data` must have no gaps.
 pub fn directional(data: &[f32], w: usize, h: usize, pattern: [u8; 4], balance: [f32; 3]) -> [Vec<f32>; 3] {
@@ -123,8 +126,13 @@ pub fn bilinear(data: &[f32], w: usize, h: usize, pattern: [u8; 4]) -> [Vec<f32>
     out
 }
 
-/// Moves a picture by a part of a pixel: `out(p) = plane(p - by)`, with cubic interpolation.
-pub fn moved(plane: &[f32], w: usize, h: usize, by: [f64; 2]) -> Vec<f32> {
+/// Moves a picture on the sensor to the pixels of the result: `out(p) = plane(p - by)`, with cubic
+/// interpolation. Pixels of half size are the mean of four sensor pixels.
+pub fn moved(plane: &[f32], w: usize, h: usize, by: [f64; 2], out: &Raster) -> Vec<f32> {
+    if out.zoom < 1.0 {
+        let full = moved(plane, w, h, by, &Raster { width: w, height: h, zoom: 1.0 });
+        return halved(&full, w, out);
+    }
     let kernel = |t: f32| {
         // Catmull-Rom.
         [
@@ -134,19 +142,51 @@ pub fn moved(plane: &[f32], w: usize, h: usize, by: [f64; 2]) -> Vec<f32> {
             0.5 * t * t * (t - 1.0),
         ]
     };
-    let split = |b: f64| ((-b).floor() as i64, (-b - (-b).floor()) as f32);
-    let ((ix, fx), (iy, fy)) = (split(by[0]), split(by[1]));
-    let (kx, ky) = (kernel(fx), kernel(fy));
-    let hold = |p: i64, n: usize| p.clamp(0, n as i64 - 1) as usize;
-    let mut rows = vec![0f32; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            rows[y * w + x] = (0..4).map(|k| kx[k] * plane[y * w + hold(x as i64 + ix + k as i64 - 1, w)]).sum();
-        }
+    // The four pixels around a position, and their weights.
+    let taps = |p: f64, n: usize| {
+        let k = kernel((p - p.floor()) as f32);
+        ([0, 1, 2, 3].map(|j| (p.floor() as i64 + j - 1).clamp(0, n as i64 - 1) as usize), k)
+    };
+    let across: Vec<_> = (0..out.width).map(|x| taps(out.sensor(x as f64, 0.0)[0] - by[0], w)).collect();
+    let mut rows = Vec::with_capacity(out.width * h);
+    for row in plane.chunks(w) {
+        rows.extend(across.iter().map(|(at, k)| (0..4).map(|j| k[j] * row[at[j]]).sum::<f32>()));
     }
-    (0..w * h)
-        .map(|i| (0..4).map(|k| ky[k] * rows[hold((i / w) as i64 + iy + k as i64 - 1, h) * w + i % w]).sum())
+    let mut result = Vec::with_capacity(out.width * out.height);
+    for y in 0..out.height {
+        let (at, k) = taps(out.sensor(0.0, y as f64)[1] - by[1], h);
+        let near = at.map(|y| &rows[y * out.width..][..out.width]);
+        result.extend((0..out.width).map(|x| (0..4).map(|j| k[j] * near[j][x]).sum::<f32>()));
+    }
+    result
+}
+
+/// Mean of 2x2 pixels.
+pub fn halved(plane: &[f32], w: usize, out: &Raster) -> Vec<f32> {
+    let pair = |row: &[f32], x: usize| row[2 * x] + row[2 * x + 1];
+    (0..out.height)
+        .flat_map(|y| {
+            let (a, b) = (&plane[2 * y * w..][..w], &plane[(2 * y + 1) * w..][..w]);
+            (0..out.width).map(move |x| 0.25 * (pair(a, x) + pair(b, x)))
+        })
         .collect()
+}
+
+/// Variance of a developed ground in the pixels of the result.
+pub fn moved_variance(planes: Rgb, w: usize, out: &Raster) -> Rgb {
+    /// Variance of the mean of 2x2 pixels after bilinear interpolation, for noise of one.
+    const SHARE: [f32; 3] = [0.391, 0.196, 0.391];
+    if out.zoom == 1.0 {
+        return planes;
+    }
+    if out.zoom < 1.0 {
+        return [0, 1, 2].map(|c| halved(&planes[c], w, out).into_iter().map(|v| v * SHARE[c]).collect());
+    }
+    // Interpolation gives no new information, so all pixels inside a sensor pixel have its variance.
+    planes.map(|p| {
+        let at = |i: usize| out.place(i).map(|p| p.round() as usize);
+        (0..out.width * out.height).map(at).map(|[x, y]| p[y * w + x]).collect()
+    })
 }
 
 #[cfg(test)]

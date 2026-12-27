@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::analyse::median;
+use crate::raster::Raster;
 use crate::register::Plan;
 
 use super::mask::SkyMask;
@@ -30,6 +31,15 @@ impl Field {
     /// Values from the left to the right, then from the top to the bottom, one per `size` pixels.
     pub fn new(size: usize, cols: usize, v: Vec<f32>) -> Self {
         Field { size, cols, v }
+    }
+
+    /// The same values with another size of the blocks.
+    pub fn resized(&self, size: usize) -> Self {
+        Field { size, ..self.clone() }
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
     }
 
     pub fn scaled(&self, k: f32) -> Self {
@@ -102,12 +112,12 @@ pub fn excess(plan: &Plan, i: usize, mean: &[Field; 3]) -> Option<[Field; 3]> {
     }))
 }
 
-/// Smooth sky light that the sky stack does not contain, in the reference frame. `offset` is the
-/// position of the ground there.
+/// Smooth sky light that the sky stack does not contain, in pixels of the result. `offset` is the
+/// position of the ground in the reference frame.
 pub fn removed_light(plan: &Plan, mean: &[Field; 3], offset: [f64; 2]) -> [Field; 3] {
     let (w, h) = (plan.width, plan.height);
     // The light is smooth, so a coarse grid is enough.
-    let size = w.div_ceil(96).max(LEVEL);
+    let size = w.div_ceil(96).max(LEVEL).next_multiple_of(2);
     let cols = w.div_ceil(size);
     [0, 1, 2].map(|c| {
         let v = (0..cols * h.div_ceil(size))
@@ -118,7 +128,7 @@ pub fn removed_light(plan: &Plan, mean: &[Field; 3], offset: [f64; 2]) -> [Field
                 mean[c].read((x - offset[0]) as f32, (y - offset[1]) as f32) - kept
             })
             .collect();
-        Field { size, cols, v }
+        plan.out.field(&Field { size, cols, v })
     })
 }
 
@@ -238,15 +248,15 @@ pub fn compose(
     mask: &SkyMask,
     cover: &Field,
     offset: [f64; 2],
-    w: usize,
+    out: &Raster,
     settings: &Settings,
 ) -> (Rgb, Vec<f32>) {
     let m = settings.blend;
-    let border = |i: usize| mask.distance((i % w) as f64 - offset[0], (i / w) as f64 - offset[1]);
-    let n = alpha.len();
+    let (w, n) = (out.width, alpha.len());
     let weight: Vec<f32> = (0..n)
         .map(|i| {
-            let near = smooth((border(i) - 0.5 * m) / (m + 1.0));
+            let [x, y] = out.place(i);
+            let near = smooth((mask.distance(x - offset[0], y - offset[1]) - 0.5 * m) / (m + 1.0));
             // Next to branches the part of the sky is noisy, so a hard limit would give dots.
             let open = smooth((alpha[i] - 0.4) / 0.4);
             if open == 0.0 {
@@ -254,7 +264,7 @@ pub fn compose(
             }
             // A place that few frames show has much noise. There, and next to the border, only the
             // clear light of a star counts. It comes from frames that saw the star further away.
-            let part = cover.at(i % w, i / w);
+            let part = cover.read(x as f32, y as f32);
             let shown = part * settings.frames;
             let clear = if shown < 5.0 {
                 0.0

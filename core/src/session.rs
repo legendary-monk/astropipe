@@ -12,13 +12,15 @@ use crate::analyse::{Analysis, Residual, analyse};
 use crate::defects::{Defects, SensorStats};
 use crate::frame::Frame;
 use crate::landscape::compose::{self, Field, Rgb};
-use crate::landscape::ground::{Ground, View};
+use crate::landscape::ground::{self, Ground, View};
 use crate::landscape::trails::{Finish, Light};
 use crate::landscape::{Cues, Problem, SkyMask, Stroke, Tripod, demosaic, mask, relevel};
 use crate::linear::{Linear, Rect, covered_area};
+use crate::raster::Raster;
 use crate::register::{Kind, Plan, Reject, plan};
 use crate::skymap::cell_size;
-use crate::stack::{CLIP, FEW, Pass, Strip};
+use crate::sharpen::sharpen;
+use crate::stack::{CLIP, Pass, Strip};
 use crate::streaks::{self, Streak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -180,6 +182,9 @@ pub struct Job {
 /// Rounds to whole pieces of the coverage map and of the sky model.
 const ALIGN: usize = 16;
 
+/// Smallest limit for outliers. Below it more good samples get lost than stay.
+const LEAST: f32 = 1.0;
+
 /// Distance from a hot pixel to pixels without its light, after a camera has developed the photo.
 const BLOB: usize = 6;
 
@@ -204,16 +209,30 @@ impl Job {
                 *a = Analysis::default();
             }
         }
-        let mut plan = plan(&chosen)?;
+        if settings.base.is_some_and(|b| b >= analyses.len()) {
+            return Err("The base photo is not in the session.".into());
+        }
+        if settings.limits.is_some_and(|l| !l.iter().all(|l| *l >= LEAST)) {
+            return Err(format!("The limits for outliers must be at least {LEAST} standard deviations."));
+        }
+        if settings.mode == Mode::Trails && settings.size == Size::Double {
+            return Err("Star trails have no detail for a double size. Select the full size.".into());
+        }
+        let mut plan = plan(&chosen, settings.base)?;
         for &i in &settings.left_out {
             if let Some(f) = plan.frames.get_mut(i) {
                 *f = Err(Reject::LeftOut);
+                if settings.base == Some(i) {
+                    plan.base_fault = Some(Reject::LeftOut);
+                }
             }
         }
-        plan.clip = match settings.rejection {
-            Rejection::Off => 1e9,
-            Rejection::Standard => CLIP,
-            Rejection::Strong => 0.6 * CLIP,
+        plan.out = Raster::new(plan.width, plan.height, settings.size);
+        (plan.clip, plan.ground_clip) = match (settings.limits, settings.rejection) {
+            (Some(limits), _) => (limits, limits),
+            (None, Rejection::Off) => ([1e9; 2], [1e9; 2]),
+            (None, Rejection::Standard) => ([CLIP; 2], [ground::CLIP; 2]),
+            (None, Rejection::Strong) => ([0.6 * CLIP; 2], [ground::CLIP; 2]),
         };
         if settings.equal {
             plan.frames.iter_mut().flatten().for_each(|p| p.weight = 1.0);
@@ -230,7 +249,7 @@ impl Job {
                 if mask.has_ground() {
                     relevel(&mut job.plan, &chosen, &mask);
                 }
-                let fwhm = chosen[job.plan.reference].fwhm;
+                let fwhm = chosen[job.plan.standard].fwhm;
                 let [margin, blend] = [0.3, 1.9].map(|k| k * fwhm + 0.5 * mask.cell as f32);
                 job.land = Some(Land { mask, tripod, margin, blend });
             }
@@ -294,14 +313,14 @@ impl Job {
 
     /// Height of the pieces for this number of them.
     pub fn piece_height(&self, pieces: usize) -> usize {
-        self.plan.height.div_ceil(pieces.max(1)).next_multiple_of(ALIGN)
+        self.plan.out.height.div_ceil(pieces.max(1)).next_multiple_of(ALIGN)
     }
 
     /// Number of planes that [`Piece::planes`] returns.
     pub fn planes(&self) -> usize {
         match self.mode {
-            Mode::Landscape => 8,
-            Mode::Trails => 4,
+            Mode::Landscape => 6 + self.plan.out.packed(2),
+            Mode::Trails => self.plan.out.packed(4),
             _ => 6,
         }
     }
@@ -310,24 +329,28 @@ impl Job {
     pub fn area(&self, cover: &[f32]) -> Rect {
         match self.mode {
             // The ground covers what the sky leaves empty.
-            Mode::Landscape | Mode::Trails => Rect { x: 0, y: 0, width: self.plan.width, height: self.plan.height },
-            _ => covered_area(cover, self.plan.width),
+            Mode::Landscape | Mode::Trails => Rect { x: 0, y: 0, width: self.plan.out.width, height: self.plan.out.height },
+            _ => covered_area(cover, self.plan.out.width),
         }
     }
 
     /// Makes the result from the planes of all pieces.
     pub fn finish(&self, area: &Rect, planes: Vec<Vec<f32>>) -> Linear {
-        let mut out = Linear::new(area, self.plan.accepted(), self.plan.source.clone());
+        let mut out = Linear::new(area, self.plan.accepted(), self.plan.out.source(&self.plan.source));
         let mut planes = planes.into_iter();
         let mut next = || planes.next().unwrap_or_default();
         if self.mode != Mode::Trails {
             out.rgb = [next(), next(), next()];
             out.variance = [next(), next(), next()];
-            if !self.settings.soft && self.plan.accepted() >= FEW {
-                sharpen(&mut out);
+            let blur = self.plan.sampling().blur() * (self.plan.out.zoom as f32).powi(2);
+            if !self.settings.soft && blur > 0.0 {
+                sharpen(&mut out.rgb, &mut out.variance, out.width, blur);
             }
         }
         if let Some(land) = &self.land {
+            let n = if self.mode == Mode::Trails { 4 } else { 2 };
+            let mut planes = self.plan.out.unpack(planes.collect(), n, self.plan.width, self.plan.height).into_iter();
+            let mut next = || planes.next().unwrap_or_default();
             let ground = [next(), next()];
             if self.mode == Mode::Trails {
                 self.finish_trails(&mut out, land, ground, [next(), next()]);
@@ -344,7 +367,7 @@ impl Job {
     fn develop_ground(&self, land: &Land, [mosaic, weight]: [Vec<f32>; 2]) -> (Rgb, Vec<f32>, [Field; 3], Rgb) {
         let plan = &self.plan;
         let (w, h) = (plan.width, plan.height);
-        let grain = plan.frames[plan.reference].as_ref().map(|p| p.grain).unwrap_or_default();
+        let grain = plan.frames[plan.standard].as_ref().map(|p| p.grain).unwrap_or_default();
         let frames = plan.accepted().max(1) as f32;
         let noise = |c: usize, v: f32| (grain[c].variance(v, 0.9) / frames).sqrt();
         let rgb = demosaic::careful(&mosaic, w, h, plan.source.pattern, plan.source.wb, noise);
@@ -362,17 +385,19 @@ impl Job {
         let offset = land.tripod.shift[plan.reference];
         let (mut rgb, alpha, mean, variance) = self.develop_ground(land, ground);
         let light = compose::removed_light(plan, &mean, offset);
-        rgb.iter_mut().for_each(|p| *p = demosaic::moved(p, w, h, offset));
-        compose::to_sky_zero(&mut rgb, w, &light);
-        let alpha: Vec<f32> = demosaic::moved(&alpha, w, h, offset).into_iter().map(|a| a.clamp(0.0, 1.0)).collect();
+        let shown = &plan.out;
+        rgb.iter_mut().for_each(|p| *p = demosaic::moved(p, w, h, offset, shown));
+        let variance = demosaic::moved_variance(variance, w, shown);
+        compose::to_sky_zero(&mut rgb, shown.width, &light);
+        let alpha: Vec<f32> = demosaic::moved(&alpha, w, h, offset, shown).into_iter().map(|a| a.clamp(0.0, 1.0)).collect();
         let cover = compose::coverage(plan, &land.mask, &land.tripod, land.margin);
         let settings = compose::Settings {
             frames: plan.accepted() as f32,
-            noise: plan.frames[plan.reference].as_ref().map_or([1e-3; 3], |p| p.noise),
+            noise: plan.frames[plan.standard].as_ref().map_or([1e-3; 3], |p| p.noise),
             blend: land.blend,
             match_level: true,
         };
-        let (joined, weight) = compose::compose(&out.rgb, &rgb, &alpha, &land.mask, &cover, offset, w, &settings);
+        let (joined, weight) = compose::compose(&out.rgb, &rgb, &alpha, &land.mask, &cover, offset, shown, &settings);
         for c in 0..3 {
             for (i, v) in out.variance[c].iter_mut().enumerate() {
                 let (k, sky) = (weight[i], if v.is_finite() { *v } else { 0.0 });
@@ -386,7 +411,7 @@ impl Job {
 
     fn finish_trails(&self, out: &mut Linear, land: &Land, ground: [Vec<f32>; 2], [peak, from]: [Vec<f32>; 2]) {
         let plan = &self.plan;
-        let (rgb, alpha, mean, variance) = self.develop_ground(land, ground);
+        let (rgb, mut alpha, mean, variance) = self.develop_ground(land, ground);
         let from = from.into_iter().map(|v| v as u16).collect();
         let light = Light { width: plan.width, height: plan.height, peak, from };
         let how = Finish { fill: true, clean: self.settings.rejection != Rejection::Off };
@@ -396,54 +421,16 @@ impl Job {
             plane.iter_mut().zip(stars).zip(&alpha).for_each(|((v, s), a)| *v += a * s);
         }
         let light = compose::removed_light(plan, &mean, [0.0; 2]);
-        compose::to_sky_zero(&mut out.rgb, plan.width, &light);
-        out.variance = variance;
+        out.variance = demosaic::moved_variance(variance, plan.width, &plan.out);
+        if plan.out.zoom < 1.0 {
+            out.rgb.iter_mut().chain([&mut alpha]).for_each(|p| *p = demosaic::halved(p, plan.width, &plan.out));
+        }
+        compose::to_sky_zero(&mut out.rgb, plan.out.width, &light);
         out.light = Some(light);
         out.trails = true;
         if land.mask.has_ground() {
             out.land = alpha.into_iter().map(|a| 1.0 - a).collect();
         }
-    }
-}
-
-/// Removes a part of the known blur of the sampling kernel: `out = v + (v - k * v) / 2`. The kernel is the
-/// quadratic B-spline of [`crate::stack`], so this step adds no detail that the frames do not have.
-/// Next to a bright star the result stays at the level of the pixels around it. Otherwise the star
-/// would get a dark ring, which shows after a strong stretch.
-fn sharpen(out: &mut Linear) {
-    /// Value of the kernel one pixel away from its middle.
-    const SIDE: f32 = 0.125;
-    /// The full correction gives narrower stars with the same depth, but 24 % more grain. Half of it
-    /// has 12 % more grain, and the stars are only 6 % wider.
-    const STRENGTH: f32 = 0.5;
-    /// Growth of the variance of a single pixel.
-    const NOISE: f32 = 1.25;
-    /// A darker correction than this, in noise units, comes from a star.
-    const STAR: f32 = 3.0;
-    let (w, h) = (out.width, out.height);
-    let k = [SIDE, 1.0 - 2.0 * SIDE, SIDE];
-    let near = |i: usize| [i - w - 1, i - w, i - w + 1, i - 1, i, i + 1, i + w - 1, i + w, i + w + 1];
-    let inner = || (1..h.saturating_sub(1)).flat_map(|y| (1..w.saturating_sub(1)).map(move |x| y * w + x));
-    for c in 0..3 {
-        let v = &out.rgb[c];
-        let mut change = vec![0f32; v.len()];
-        for i in inner() {
-            let row = |r: &[f32]| k[0] * r[0] + k[1] * r[1] + k[2] * r[2];
-            let soft = k[0] * row(&v[i - w - 1..]) + k[1] * row(&v[i - 1..]) + k[2] * row(&v[i + w - 1..]);
-            if soft.is_finite() {
-                change[i] = STRENGTH * (v[i] - soft);
-            }
-        }
-        let star = |i: usize| change[i] < -STAR * out.variance[c][i].sqrt();
-        let mut sharp = v.clone();
-        for i in inner() {
-            sharp[i] += change[i];
-            if change[i] < 0.0 && near(i).into_iter().any(star) {
-                sharp[i] = sharp[i].max(near(i).into_iter().map(|j| v[j]).fold(f32::INFINITY, f32::min));
-            }
-        }
-        out.rgb[c] = sharp;
-        out.variance[c].iter_mut().for_each(|v| *v *= NOISE);
     }
 }
 
@@ -458,17 +445,19 @@ pub struct Piece {
 impl Piece {
     pub fn new(job: &Job, y0: usize, y1: usize) -> Piece {
         let trails = job.mode == Mode::Trails;
+        let out = &job.plan.out;
+        let row = |y: usize| if y == out.height { job.plan.height } else { out.on_sensor(y) };
         Piece {
             y0,
             y1,
             sky: (!trails).then(|| Strip::new(&job.plan, y0, y1)),
-            ground: job.land.as_ref().map(|_| Ground::new(&job.plan, y0, y1, trails)),
+            ground: job.land.as_ref().map(|_| Ground::new(&job.plan, row(y0), row(y1), trails)),
         }
     }
 
     /// All pieces of a job.
     pub fn split(job: &Job, pieces: usize) -> Vec<Piece> {
-        let (h, step) = (job.plan.height, job.piece_height(pieces));
+        let (h, step) = (job.plan.out.height, job.piece_height(pieces));
         (0..h).step_by(step).map(|y| Piece::new(job, y, (y + step).min(h))).collect()
     }
 
@@ -512,8 +501,8 @@ impl Piece {
             out.extend(planes);
         }
         if let Some(ground) = &self.ground {
-            out.extend(ground.planes());
-            out.extend(ground.trail_planes().into_iter().flatten());
+            let planes = ground.planes().into_iter().chain(ground.trail_planes().into_iter().flatten());
+            out.extend(job.plan.out.pack(planes.collect(), ground.width));
         }
         (row, out)
     }
