@@ -35,36 +35,55 @@ KAPPA, ITERATIONS = 3.0, 3
 cv2.setNumThreads(1)  # frames already run in parallel
 
 
-def clean_hot_pixels(cfa):
-    """Replaces single bright photosites. A star also lights the neighbours, a hot pixel does not."""
-    data = cfa.astype(np.float32)
-    padded = np.pad(data, 2, mode="reflect")
-    h, w = data.shape
-    at = lambda dy, dx: padded[2 + dy : 2 + dy + h, 2 + dx : 2 + dx + w]
-    same = np.median([at(y, x) for y in (-2, 0, 2) for x in (-2, 0, 2) if y or x], axis=0)
-    excess = data - same
+def is_fits(path):
+    return path.lower().endswith(FITS)
+
+
+def read_fits(path):
+    with fits.open(path) as hdus:
+        hdu = next(h for h in hdus if h.data is not None)
+        cfa = np.clip(hdu.data.astype(np.float32), 0, 65535).astype(np.uint16)
+        return cfa, hdu.header.get("BAYERPAT", "RGGB").strip()
+
+
+def surroundings(cfa):
+    """Median of the eight nearest photosites of the same colour."""
+    h, w = cfa.shape
+    p = np.pad(cfa, 2, mode="reflect")
+    return np.median([p[y : y + h, x : x + w] for y in (0, 2, 4) for x in (0, 2, 4) if (y, x) != (2, 2)], axis=0)
+
+
+def find_hot_pixels(paths):
+    """Single bright photosites that stay in place. A star also lights the direct neighbours."""
+    picked = [paths[i] for i in sorted({round(i) for i in np.linspace(0, len(paths) - 1, 15)})]
+    frames = []
+    for path in picked:
+        if is_fits(path):
+            frames.append(read_fits(path)[0])
+        else:
+            with rawpy.imread(path) as raw:
+                frames.append(raw.raw_image_visible.copy())
+    still = np.median(frames, axis=0).astype(np.float32)
+    excess = still - surroundings(still)
     noise = 1.4826 * np.median(np.abs(excess))
-    # Excess of the direct neighbours over their own surroundings.
+    h, w = excess.shape
     p = np.pad(excess, 1, mode="reflect")
-    near = np.max([p[1 + y : 1 + y + h, 1 + x : 1 + x + w] for y in (-1, 0, 1) for x in (-1, 0, 1) if y or x], axis=0)
-    hot = (excess > 8 * noise) & (near < 0.25 * excess + 2 * noise)
-    cfa[hot] = same[hot].astype(cfa.dtype)
-    return cfa
+    near = np.max([p[y : y + h, x : x + w] for y in (0, 1, 2) for x in (0, 1, 2) if (y, x) != (1, 1)], axis=0)
+    return (excess > 6 * noise) & (near < 0.25 * excess + 2 * noise)
 
 
-def load(path):
+def load(path, hot):
     """Linear RGB, 16 bit, camera colour."""
-    if path.lower().endswith(FITS):
-        with fits.open(path) as hdus:
-            hdu = next(h for h in hdus if h.data is not None)
-            cfa = clean_hot_pixels(np.clip(hdu.data.astype(np.float32), 0, 65535).astype(np.uint16))
-            pattern = hdu.header.get("BAYERPAT", "RGGB").strip()
+    if is_fits(path):
+        cfa, pattern = read_fits(path)
+        cfa[hot] = surroundings(cfa)[hot]
         # OpenCV names a pattern after its second row, second and third column.
         code = {"RGGB": cv2.COLOR_BayerBG2RGB_EA, "BGGR": cv2.COLOR_BayerRG2RGB_EA,
                 "GRBG": cv2.COLOR_BayerGB2RGB_EA, "GBRG": cv2.COLOR_BayerGR2RGB_EA}[pattern]
-        return cv2.cvtColor(np.ascontiguousarray(cfa), code)
+        return cv2.cvtColor(cfa, code)
     with rawpy.imread(path) as raw:
-        raw.raw_image_visible[:] = clean_hot_pixels(raw.raw_image_visible.copy())
+        cfa = raw.raw_image_visible
+        cfa[hot] = surroundings(cfa)[hot]
         return raw.postprocess(
             gamma=(1, 1), no_auto_bright=True, output_bps=16, user_wb=[1, 1, 1, 1], user_flip=0,
             output_color=rawpy.ColorSpace.raw, demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
@@ -165,7 +184,10 @@ def main():
         sys.exit("needs four or more images")
     workers = os.cpu_count() or 1
     middle = len(files) // 2
-    base = load(os.path.join(args.input, files[middle]))
+    paths = [os.path.join(args.input, f) for f in files]
+    hot = find_hot_pixels(paths)
+    print(f"hot pixels: {hot.sum()}")
+    base = load(paths[middle], hot)
     h, w = base.shape[:2]
     sky = None
     if args.mask:
@@ -180,7 +202,7 @@ def main():
         still = cube("ground.npy") if sky is not None else None
 
         def one(i):
-            rgb = load(os.path.join(args.input, files[i]))
+            rgb = load(paths[i], hot)
             if still is not None:
                 still[i] = np.maximum(rgb, 1)
             if i == middle:

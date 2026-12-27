@@ -65,6 +65,8 @@ impl Cues {
         }
     }
 
+    /// Joins the sums of two workers.
+    #[allow(dead_code)] // The bench runs in one process.
     pub fn merge(&mut self, other: &Cues) {
         for k in 0..3 {
             self.frames[k] += other.frames[k];
@@ -166,6 +168,20 @@ impl SkyMask {
         let total = (xs.len() * ys.len()).max(1) as f32;
         ys.map(|y| self.ground[y * self.cols..][xs.clone()].iter().filter(|g| **g).count()).sum::<usize>() as f32
             / total
+    }
+
+    /// Clears the sensor offsets on the ground and next to it. There the offsets hold the texture of
+    /// the ground and the error of the coarse sky model at the border, not the sensor. `cell` is the
+    /// cell size of the analysis. Hot pixels stay in their own list.
+    pub fn free_offsets(&self, offset: &mut [i8], width: usize, cell: usize) {
+        if self.has_ground() {
+            let near = 2.0 * cell as f32;
+            for (i, o) in offset.iter_mut().enumerate() {
+                if self.distance((i % width) as f64, (i / width) as f64) < near {
+                    *o = 0;
+                }
+            }
+        }
     }
 
     /// Removes the ground from a frame before it enters the sky stack. `shift` is the position of

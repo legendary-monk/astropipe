@@ -27,7 +27,7 @@ impl Grid {
         [(x + 0.5) / self.zoom - 0.5, (y + 0.5) / self.zoom - 0.5]
     }
 
-    pub fn from_sensor(self, p: [f64; 2]) -> [f64; 2] {
+    pub fn to_grid(self, p: [f64; 2]) -> [f64; 2] {
         p.map(|v| (v + 0.5) * self.zoom - 0.5)
     }
 }
@@ -202,10 +202,8 @@ impl<const N: usize> Slow<N> {
     fn new(width: usize, height: usize, f: impl Fn(f64, f64) -> [f32; N] + Sync) -> Self {
         let cols = width.div_ceil(BLOCK) + 1;
         let rows = height.div_ceil(BLOCK) + 1;
-        let table = (0..cols * rows)
-            .into_par_iter()
-            .map(|i| f((i % cols * BLOCK) as f64, (i / cols * BLOCK) as f64))
-            .collect();
+        let table =
+            (0..cols * rows).into_par_iter().map(|i| f((i % cols * BLOCK) as f64, (i / cols * BLOCK) as f64)).collect();
         Slow { cols, table }
     }
 
@@ -252,24 +250,14 @@ impl Picture {
     pub fn image(&self) -> astro_lab::Image {
         let plane = |c: usize| self.rgb.iter().map(|v| v[c]).collect();
         let zoom = self.grid.zoom.round() as usize;
-        astro_lab::Image {
-            width: self.grid.width,
-            height: self.grid.height,
-            rgb: [plane(0), plane(1), plane(2)],
-            zoom,
-        }
+        astro_lab::Image { width: self.grid.width, height: self.grid.height, rgb: [plane(0), plane(1), plane(2)], zoom }
     }
 }
 
 #[inline]
 fn cubic(t: f32) -> [f32; 4] {
     let (t2, t3) = (t * t, t * t * t);
-    [
-        0.5 * (-t + 2.0 * t2 - t3),
-        0.5 * (2.0 - 5.0 * t2 + 3.0 * t3),
-        0.5 * (t + 4.0 * t2 - 3.0 * t3),
-        0.5 * (-t2 + t3),
-    ]
+    [0.5 * (-t + 2.0 * t2 - t3), 0.5 * (2.0 - 5.0 * t2 + 3.0 * t3), 0.5 * (t + 4.0 * t2 - 3.0 * t3), 0.5 * (-t2 + t3)]
 }
 
 /// Removes sky and brightness differences from a frame, and also `model` where it is given.
@@ -287,7 +275,7 @@ pub fn clean<'a>(plan: &Plan, frame: &Frame, place: &'a Placement, model: Option
             let level = place.gradient[c].at(here.0, here.1) + camera_sky.at(c, x, y);
             (level * place.scale as f64 - plan.gradient[c].at(common.0, common.1)) as f32
         };
-        let g = model.map_or([0.0; 2], |m| m.grid.from_sensor(there));
+        let g = model.map_or([0.0; 2], |m| m.grid.to_grid(there));
         [sky(0), sky(1), sky(2), g[0] as f32, g[1] as f32]
     });
     let mut data = vec![0f32; w * h];

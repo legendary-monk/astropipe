@@ -8,9 +8,10 @@
 set -euo pipefail
 astap=$1 input=$(realpath "$2") work=$3 output=$4
 
-rm -rf "$work"
-mkdir -p "$work/lights" "$work/home/.config/astap"
+mkdir -p "$work"
 work=$(realpath "$work")
+[ -z "$(ls -A "$work")" ] || { echo "$work must be empty" >&2; exit 1; }
+mkdir -p "$work/lights" "$work/home/.config/astap"
 # ASTAP writes converted files next to the input, so it gets its own folder of links.
 find "$input" -maxdepth 1 -type f | sort | while read -r f; do ln -s "$f" "$work/lights/"; done
 
@@ -21,7 +22,7 @@ find "$input" -maxdepth 1 -type f | sort | while read -r f; do ln -s "$f" "$work
     printf 'osc_color_convert=1\ndemosaic_method2=0\nconv_progr=1\nosc_al=0\nosc_cs=0\n'
     # Star size above 0.8 keeps hot pixels out of the star list.
     printf 'align_method=2\nmaximum_stars=%s\nmin_star_size_stacking=%s\nquad_tolerance=%s\n' \
-        "${ASTAP_STARS:-500}" "${ASTAP_HFD:-0.8}" "${ASTAP_TOLERANCE:-0.007}"
+        "${ASTAP_STARS:-500}" "${ASTAP_HFD:-1.2}" "${ASTAP_TOLERANCE:-0.007}"
     printf '[files]\n'
     i=0
     for f in "$work"/lights/*; do
@@ -51,6 +52,6 @@ timeout "${ASTAP_TIMEOUT:-3600}" xvfb-run -a -s "-screen 0 1600x1000x24" bash -c
 '
 result=$(ls "$work"/lights/*_stacked.fits)
 # The file name holds "frames x seconds".
-echo "frames used: $(basename "$result" | grep -oE '[0-9]+x[0-9]+' | tail -1 | cut -dx -f1) of $(ls "$input" | wc -l)"
+total=$(find "$input" -maxdepth 1 -type f | wc -l)
+echo "frames used: $(basename "$result" | grep -oE '[0-9]+x[0-9]+' | tail -1 | cut -dx -f1) of $total"
 cp "$result" "$output"
-rm -rf "$work"

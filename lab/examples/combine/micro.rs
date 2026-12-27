@@ -1,6 +1,5 @@
 //! Estimators on single cells: normal noise with sd 1, true level 0, bright outliers.
 
-use astro_core::stack::{Pass, Strip};
 use astro_synth::rng::Rng;
 
 use crate::estimate::{Centre, Offline, State};
@@ -46,16 +45,15 @@ impl Old {
     }
 }
 
-// The port must stay equal to the original.
-const _: fn(&mut Strip) = |s| {
-    let _ = (s.cells_mut().len(), Pass::Prune);
-};
-
 pub enum Rule {
     Offline(Offline),
     Old(usize),
     /// Centre, number of clip passes, limit in sigma.
     Stream(Centre, usize, f32),
+    /// Seeded centre and clip. Without a majority, both again in reverse order.
+    Reverse(f32),
+    /// Mean without the two brightest, as in `robust.rs`.
+    Plain(f32),
 }
 
 pub fn estimate(rule: &Rule, s: &mut [Sample], buffer: &mut Vec<f32>) -> f32 {
@@ -67,28 +65,45 @@ pub fn estimate(rule: &Rule, s: &mut [Sample], buffer: &mut Vec<f32>) -> f32 {
             (0..*prunes).for_each(|_| s.iter().for_each(|s| cell.prune(s)));
             cell.value()
         }
+        Rule::Reverse(k) => {
+            let round = |s: &mut dyn Iterator<Item = &Sample>, all: &[Sample]| {
+                let mut state = State::default();
+                s.for_each(|s| Centre::Seeded.add(&mut state, *s));
+                clip(all, Centre::Seeded.finish(&state, 1.0), *k)
+            };
+            let (a, kept) = round(&mut s.iter(), s);
+            if 2 * kept >= s.len() { a } else { round(&mut s.iter().rev(), s).0 }
+        }
+        Rule::Plain(k) => {
+            let (mut sum, mut top) = (0f32, [f32::NEG_INFINITY; 2]);
+            for s in s.iter() {
+                sum += s.v;
+                top = [top[0].max(s.v), top[1].max(top[0].min(s.v))];
+            }
+            clip(s, (sum - top[0] - top[1]) / (s.len() - 2) as f32, *k).0
+        }
         Rule::Stream(centre, passes, k) => {
             let mut state = State::default();
             s.iter().for_each(|s| centre.add(&mut state, *s));
             let mut c = centre.finish(&state, s[0].sd);
             for _ in 0..*passes {
-                let (mut sum, mut w) = (0f32, 0f32);
-                for s in s.iter().filter(|s| (s.v - c).abs() <= k * s.sd * (1.0 + 1.0 / n_of(s)).sqrt() + s.half) {
-                    sum += s.w * (s.v - c);
-                    w += s.w;
-                }
-                if w > 0.0 {
-                    c += sum / w;
-                }
+                c = clip(s, c, *k).0;
             }
             c
         }
     }
 }
 
-fn n_of(_: &Sample) -> f32 {
-    // The noise of the centre is small against one sample.
-    1e9
+/// Mean of the samples near `c`, and their number.
+fn clip(s: &[Sample], c: f32, k: f32) -> (f32, usize) {
+    let k = k * (1.0 + 1.0 / s.len() as f32).sqrt();
+    let (mut sum, mut w, mut n) = (0f32, 0f32, 0);
+    for s in s.iter().filter(|s| (s.v - c).abs() <= k * s.sd + s.half) {
+        sum += s.w * (s.v - c);
+        w += s.w;
+        n += 1;
+    }
+    (if w > 0.0 { c + sum / w } else { c }, n)
 }
 
 pub fn run() {
@@ -117,6 +132,9 @@ pub fn run() {
         ("seeded, known 3", Rule::Stream(Seeded, 1, 3.0)),
         ("seeded, known 3, 3p", Rule::Stream(Seeded, 2, 3.0)),
         ("groups, known 3", Rule::Stream(Groups, 1, 3.0)),
+        ("seeded, reverse, k 3", Rule::Reverse(3.0)),
+        ("seeded, reverse, k 4", Rule::Reverse(4.0)),
+        ("prototype (k 5)", Rule::Plain(5.0)),
         ("drop 3, no 2nd pass", Rule::Stream(Drop(3), 0, 3.0)),
     ];
     let shares = [0.0, 0.03, 0.1, 0.2, 0.3];

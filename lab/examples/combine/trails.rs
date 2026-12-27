@@ -18,6 +18,7 @@ const MOST: usize = 12;
 
 /// A trail in pixel coordinates of its frame.
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)] // The score is printed only.
 pub struct Trail {
     pub from: [f32; 2],
     pub to: [f32; 2],
@@ -135,9 +136,8 @@ impl Line {
 
     /// Mean value beside the line, over some rows.
     fn mean(&self, p: &Plane, rows: std::ops::Range<usize>, beside: f32) -> (f32, f32) {
-        let (sum, n) = rows
-            .filter_map(|y| p.at(self.x(y as f32) + beside, y))
-            .fold((0f32, 0f32), |s, v| (s.0 + v, s.1 + 1.0));
+        let (sum, n) =
+            rows.filter_map(|y| p.at(self.x(y as f32) + beside, y)).fold((0f32, 0f32), |s, v| (s.0 + v, s.1 + 1.0));
         (if n > 0.0 { sum / n } else { 0.0 }, n)
     }
 }

@@ -140,7 +140,7 @@ pub fn matte(mask: &SkyMask, ground: &Rgb, w: usize, h: usize) -> Vec<f32> {
         .map(|i| mask.distance(((i % cols) * cell + cell / 2) as f64 - 0.5, ((i / cols) * cell + cell / 2) as f64 - 0.5))
         .collect();
     let side = |x: usize, y: usize, sky: bool| {
-        for r in [5usize, 9, 16] {
+        for r in [5usize, 9, 16, 30] {
             let mut near = Vec::new();
             for j in y.saturating_sub(r)..(y + r + 1).min(rows) {
                 for i in x.saturating_sub(r)..(x + r + 1).min(cols) {
@@ -180,6 +180,9 @@ pub fn matte(mask: &SkyMask, ground: &Rgb, w: usize, h: usize) -> Vec<f32> {
 }
 
 pub struct Settings {
+    /// Frames in the stack, and the noise of one frame per channel.
+    pub frames: f32,
+    pub noise: [f32; 3],
     /// Pixels next to the border that the sky stack does not have.
     pub margin: f32,
     /// Matches the sky of both stacks before they are mixed.
@@ -204,8 +207,21 @@ pub fn compose(
     let weight: Vec<f32> = (0..n)
         .map(|i| {
             let near = smooth((border(i) - 0.5 * m) / (m + 1.0));
-            // A place that few frames show has much noise and doubtful stars.
-            near * smooth((cover.at(i % w, i / w) - 0.05) / 0.25)
+            if alpha[i] < 0.5 {
+                return 0.0;
+            }
+            // A place that few frames show has much noise. There, and next to the border, only the
+            // clear light of a star counts. It comes from frames that saw the star further away.
+            let part = cover.at(i % w, i / w);
+            let shown = part * settings.frames;
+            let clear = if shown < 5.0 {
+                0.0
+            } else {
+                // One sample in four is red or blue.
+                let z = |c: usize| (sky[c][i] - ground[c][i]) / settings.noise[c] * (shown * [0.25, 0.5, 0.25][c]).sqrt();
+                smooth(((0..3).map(z).fold(0.0, f32::max) - 3.0) / 2.0)
+            };
+            (near * smooth((part - 0.05) / 0.25)).max(clear * alpha[i] * alpha[i])
         })
         .collect();
     [0, 1, 2].map(|c| {

@@ -1,8 +1,9 @@
 //! The recommended design in the form of `astro_core::stack`: same strips, same block corners,
-//! same two passes and same 36 bytes per output pixel. One kernel for every number of frames.
+//! same two passes and same 36 bytes per output pixel.
 //!
 //! Each output pixel takes the 3x3 sensor pixels around its position, each for its own colour,
 //! with quadratic B-spline weights. A 3x3 window of a Bayer sensor always holds all colours.
+//! Below [`FEW`] frames the window is 5x5 with a Gaussian, because red and blue have few samples.
 
 use astro_core::frame::Frame;
 use astro_core::register::{Placement, Plan};
@@ -45,7 +46,8 @@ impl Cell {
         // The outlier itself is part of the spread, so its distance has an upper limit.
         let limit2 = (0.72 * (n - s.u) / s.u).min(9.0);
         let d = s.v - self.mean;
-        if n < 4.0 || limit2 <= 0.0 || rest <= 1e-3 * n || d * d * s.w * s.w * n <= limit2 * s.u * self.spread.max(floor * n) {
+        let believable = d * d * s.w * s.w * n <= limit2 * s.u * self.spread.max(floor * n);
+        if n < 4.0 || limit2 <= 0.0 || rest <= 1e-3 * n || believable {
             return;
         }
         let mean = self.mean - d * s.w / rest;
@@ -55,14 +57,28 @@ impl Cell {
     }
 }
 
-/// Quadratic B-spline at the three pixels around a position `t` from the middle one.
+/// Fewer frames than this use the wide kernel.
+pub const FEW: usize = 16;
+
+/// Weights of the `N` pixels around a position `t` from the middle one, from -0.5 to 0.5.
 #[inline(always)]
-fn spline(t: f32) -> [f32; 3] {
-    [0.5 * (0.5 - t) * (0.5 - t), 0.75 - t * t, 0.5 * (0.5 + t) * (0.5 + t)]
+fn kernel<const N: usize>(t: f32) -> [f32; N] {
+    std::array::from_fn(|i| {
+        let d = i as f32 - (N / 2) as f32 - t;
+        match (N, i) {
+            // Quadratic B-spline, sigma 0.5.
+            (3, 1) => 0.75 - d * d,
+            (3, _) => 0.5 * (1.5 - d.abs()) * (1.5 - d.abs()),
+            // Gaussian, sigma 0.7.
+            _ => (-d * d / 0.98).exp(),
+        }
+    })
 }
 
-/// `(integral k / integral k^2)^2` of that kernel in two dimensions: `(20 / 11)^2`.
-const COUNT: f32 = 400.0 / 121.0;
+/// `(integral k / integral k^2)^2` of the kernel. With it the weights count raw samples.
+const fn count<const N: usize>() -> f32 {
+    if N == 3 { 400.0 / 121.0 } else { 2.0 }
+}
 
 pub struct Strip {
     pub width: usize,
@@ -78,20 +94,31 @@ impl Strip {
         Strip { width, y0, y1, cells: vec![[Cell::default(); 3]; width * (y1 - y0)] }
     }
 
-    pub fn visit(&mut self, frame: &Frame, plan: &Plan, place: &Placement, pass: Pass) {
-        match pass {
-            Pass::Add => self.run(frame, plan, place, Cell::add),
-            Pass::Prune => self.run(frame, plan, place, Cell::prune),
+    /// `frames`: how many frames the whole stack has.
+    pub fn visit(&mut self, frame: &Frame, plan: &Plan, place: &Placement, frames: usize, pass: Pass) {
+        match (pass, frames < FEW) {
+            (Pass::Add, false) => self.run::<3>(frame, plan, place, Cell::add),
+            (Pass::Prune, false) => self.run::<3>(frame, plan, place, Cell::prune),
+            (Pass::Add, true) => self.run::<5>(frame, plan, place, Cell::add),
+            (Pass::Prune, true) => self.run::<5>(frame, plan, place, Cell::prune),
         }
     }
 
     #[inline(always)]
-    fn run(&mut self, frame: &Frame, plan: &Plan, place: &Placement, op: impl Fn(&mut Cell, Sample, f32) + Copy) {
+    fn run<const N: usize>(
+        &mut self,
+        frame: &Frame,
+        plan: &Plan,
+        place: &Placement,
+        op: impl Fn(&mut Cell, Sample, f32) + Copy,
+    ) {
+        let (count, reach) = (count::<N>(), N / 2);
         let (w, h) = (frame.width, frame.height);
-        // Colour of each of the nine pixels, for the four positions of the middle one.
-        let colours: [[usize; 9]; 4] = std::array::from_fn(|at| {
-            std::array::from_fn(|k| frame.channel_at((at & 1) + k % 3 + 1, (at >> 1) + k / 3 + 1))
+        // Colour of each pixel in the window, for the four Bayer phases of its first pixel.
+        let colours: [[[usize; N]; N]; 4] = std::array::from_fn(|at| {
+            std::array::from_fn(|j| std::array::from_fn(|i| frame.channel_at((at & 1) + i, (at >> 1) + j)))
         });
+        let edge = reach as f32;
         let camera_sky = plan.rounding.background(&plan.camera_sky, &place.gradient, &plan.source, w, h);
         let corners = |y: usize| -> Vec<Option<Corner>> {
             (0..=self.width.div_ceil(BLOCK))
@@ -116,19 +143,21 @@ impl Strip {
                     for (i, cell) in self.cells[start..start + columns].iter_mut().enumerate() {
                         let at = |k: usize| left[k] + step[k] * i as f32;
                         let (sx, sy) = (at(0) + 0.5, at(1) + 0.5);
-                        if !(sx >= 1.0 && sy >= 1.0 && sx < (w - 1) as f32 && sy < (h - 1) as f32) {
+                        if !(sx >= edge && sy >= edge && sx < (w - reach) as f32 && sy < (h - reach) as f32) {
                             continue;
                         }
                         let (ix, iy) = (sx as usize, sy as usize);
-                        let (kx, ky) = (spline(sx - ix as f32 - 0.5), spline(sy - iy as f32 - 0.5));
-                        let colour = &colours[(iy & 1) * 2 + (ix & 1)];
+                        let kx = kernel::<N>(sx - ix as f32 - 0.5);
+                        let ky = kernel::<N>(sy - iy as f32 - 0.5);
+                        let (x0, y0) = (ix - reach, iy - reach);
+                        let colour = &colours[(y0 & 1) * 2 + (x0 & 1)];
                         let mut sum = [[0f32; 3]; 3];
-                        for j in 0..3 {
-                            let row = &frame.data[(iy + j - 1) * w + ix - 1..][..3];
-                            for i in 0..3 {
+                        for j in 0..N {
+                            let row = &frame.data[(y0 + j) * w + x0..][..N];
+                            for i in 0..N {
                                 let k = kx[i] * ky[j];
                                 if row[i].is_finite() {
-                                    let s = &mut sum[colour[j * 3 + i]];
+                                    let s = &mut sum[colour[j][i]];
                                     *s = [s[0] + k * row[i], s[1] + k, s[2] + k * k];
                                 }
                             }
@@ -137,8 +166,8 @@ impl Strip {
                             if k > 1e-6 {
                                 let s = Sample {
                                     v: v / k * place.scale - at(2 + c),
-                                    w: COUNT * place.weight * k,
-                                    u: COUNT * COUNT * place.weight * k2,
+                                    w: count * place.weight * k,
+                                    u: count * count * place.weight * k2,
                                 };
                                 op(&mut cell[c], s, a.1[c] * place.weight);
                             }
@@ -158,9 +187,7 @@ impl Corner {
     fn new(plan: &Plan, camera_sky: &SkyMap, place: &Placement, frame: &Frame, at: [f64; 2]) -> Option<Self> {
         let p = place.pose.map(&plan.camera, at)?;
         let (w, h) = (frame.width as f64, frame.height as f64);
-        let unit = |p: [f64; 2]| {
-            ((2.0 * p[0] / w - 1.0).clamp(-1.1, 1.1), (2.0 * p[1] / h - 1.0).clamp(-1.1, 1.1))
-        };
+        let unit = |p: [f64; 2]| ((2.0 * p[0] / w - 1.0).clamp(-1.1, 1.1), (2.0 * p[1] / h - 1.0).clamp(-1.1, 1.1));
         let (here, there) = (unit(at), unit(p));
         let sky = |c: usize| {
             let level = place.gradient[c].at(there.0, there.1) + camera_sky.at(c, p[0], p[1]);
@@ -180,7 +207,7 @@ pub fn stack(p: &Prepared, passes: &[Pass]) -> Image {
     for &pass in passes {
         strips.par_iter_mut().for_each(|s| {
             for (_, frame, place) in p.used() {
-                s.visit(frame, &p.plan, place, pass);
+                s.visit(frame, &p.plan, place, p.plan.accepted(), pass);
             }
         });
     }

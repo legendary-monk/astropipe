@@ -51,9 +51,7 @@ impl<'a> Judge<'a> {
             .map(|i| {
                 let (x, y) = (i % w, i / w);
                 let at = [x as f64, y as f64];
-                let inside = |q: [f64; 2]| {
-                    q[0] >= 5.0 && q[1] >= 5.0 && q[0] < w as f64 - 6.0 && q[1] < h as f64 - 6.0
-                };
+                let inside = |q: [f64; 2]| q[0] >= 5.0 && q[1] >= 5.0 && q[0] < w as f64 - 6.0 && q[1] < h as f64 - 6.0;
                 let edge = x < 14 || y < 14 || x + 14 >= w || y + 14 >= h;
                 let seen = used.iter().filter(|(_, _, f)| f.pose.map(&p.plan.camera, at).is_some_and(inside));
                 !edge && 2 * seen.count() >= used.len()
@@ -65,8 +63,7 @@ impl<'a> Judge<'a> {
                 .into_par_iter()
                 .map(|i| {
                     let (x, y) = (i % w, i / w);
-                    covered[i]
-                        && (y - 5..=y + 5).all(|j| (x - 5..=x + 5).all(|k| (t[j * w + k] - t[i]).abs() < 1.0))
+                    covered[i] && (y - 5..=y + 5).all(|j| (x - 5..=x + 5).all(|k| (t[j * w + k] - t[i]).abs() < 1.0))
                 })
                 .collect()
         });
@@ -90,13 +87,35 @@ impl<'a> Judge<'a> {
     /// Values within `R` sensor pixels of a sensor position: offset and value.
     fn patch(&self, plane: &[f32], pic: &Picture, at: [f64; 2]) -> Vec<(f64, f64, f32)> {
         let g = pic.grid;
-        let [cx, cy] = g.from_sensor(at);
+        let [cx, cy] = g.to_grid(at);
         let r = R * g.zoom;
         let range = |c: f64, n: usize| (c - r).ceil().max(0.0) as usize..=((c + r).floor() as usize).min(n - 1);
         range(cy, g.height)
             .flat_map(|y| range(cx, g.width).map(move |x| (x, y)))
             .map(|(x, y)| ((x as f64 - cx) / g.zoom, (y as f64 - cy) / g.zoom, plane[y * g.width + x]))
             .collect()
+    }
+
+    /// Red against green in the cores of bright stars, divided by the true ratio: for the third of
+    /// the stars with the least red, and for the third with the most.
+    pub fn colours(&self, pic: &Picture) -> (f32, f32) {
+        let plane = |c: usize| pic.rgb.iter().map(|v| v[c]).collect::<Vec<f32>>();
+        let (red, green) = (plane(0), plane(1));
+        let limit = 0.6 * self.p.units() * 9.0;
+        let mut bright: Vec<_> = self.stars.iter().filter(|s| s.1[1] < limit).collect();
+        bright.sort_by(|a, b| b.1[1].total_cmp(&a.1[1]));
+        bright.truncate(150);
+        let core = |plane: &[f32], q: [f64; 2]| {
+            let v = self.patch(plane, pic, q);
+            let mut rim: Vec<f32> = v.iter().filter(|p| p.0.hypot(p.1) > 5.0).map(|p| p.2).collect();
+            let base = median(&mut rim);
+            v.iter().filter(|p| p.0.hypot(p.1) < 1.0).map(|p| p.2 - base).sum::<f32>()
+        };
+        bright.sort_by(|a, b| (a.1[0] / a.1[1]).total_cmp(&(b.1[0] / b.1[1])));
+        let ratio = |s: &&([f64; 2], [f32; 3])| core(&red, s.0) / core(&green, s.0) * s.1[1] / s.1[0];
+        let third = |part: &[&([f64; 2], [f32; 3])]| median(&mut part.iter().map(ratio).collect::<Vec<_>>());
+        let n = bright.len() / 3;
+        (third(&bright[..n]), third(&bright[2 * n..]))
     }
 
     pub fn marks(&self, pic: &Picture, c: usize) -> Marks {
@@ -114,9 +133,8 @@ impl<'a> Judge<'a> {
                 v[c] * self.p.units() / scene.transmission(c, u, t)
             })
             .collect();
-        let place = |i: usize| {
-            [((i % g.width) as f64 + 0.5) / g.zoom - 0.5, ((i / g.width) as f64 + 0.5) / g.zoom - 0.5]
-        };
+        let place =
+            |i: usize| [((i % g.width) as f64 + 0.5) / g.zoom - 0.5, ((i / g.width) as f64 + 0.5) / g.zoom - 0.5];
         let near = |q: [f64; 2]| (q[1].round() as usize).min(h - 1) * w + (q[0].round() as usize).min(w - 1);
 
         // Bright but not saturated.
@@ -142,7 +160,7 @@ impl<'a> Judge<'a> {
 
         let mut widths: Vec<f32> = bright
             .iter()
-            .filter_map(|(q, _)| crate::deconv::shape(pic, g.from_sensor(*q)))
+            .filter_map(|(q, _)| crate::deconv::shape(pic, g.to_grid(*q)))
             .map(|s| 2.355 * (s[0] * s[1] - s[2] * s[2]).max(0.0).powf(0.25) as f32 / g.zoom as f32)
             .collect();
         let fwhm = median(&mut widths);

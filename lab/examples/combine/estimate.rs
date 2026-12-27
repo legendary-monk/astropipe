@@ -130,7 +130,11 @@ impl Offline {
                     let r = down.max(up) / dev.max(least);
                     let nf = left as f64;
                     let t = student(alpha as f64 / nf, nf - 2.0);
-                    if up >= down { hi -= 1 } else { lo += 1 }
+                    if up >= down {
+                        hi -= 1
+                    } else {
+                        lo += 1
+                    }
                     if r as f64 > (nf - 1.0) * t / ((nf - 2.0 + t * t) * nf).sqrt() {
                         keep = (lo, hi);
                     }
@@ -205,8 +209,7 @@ fn student(p: f64, n: f64) -> f64 {
         let y = (((((0.4 * y + 6.3) * y + 36.0) * y + 94.5) / c - y - 3.0) / b + 1.0) * x;
         (a * y * y).exp_m1()
     } else {
-        ((1.0 / (((n + 6.0) / (n * y) - 0.089 * d - 0.822) * (n + 2.0) * 3.0) + 0.5 / (n + 4.0)) * y - 1.0)
-            * (n + 1.0)
+        ((1.0 / (((n + 6.0) / (n * y) - 0.089 * d - 0.822) * (n + 2.0) * 3.0) + 0.5 / (n + 4.0)) * y - 1.0) * (n + 1.0)
             / (n + 2.0)
             + 1.0 / y
     };

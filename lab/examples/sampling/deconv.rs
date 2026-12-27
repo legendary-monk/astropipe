@@ -23,7 +23,7 @@ pub fn measure(p: &Prepared, pic: &Picture) -> Shape {
                 d == 0.0 || d > 10.0 || *e < 0.05 * f
             })
         })
-        .filter_map(|(q, _)| shape(pic, g.from_sensor(*q)))
+        .filter_map(|(q, _)| shape(pic, g.to_grid(*q)))
         .take(100)
         .collect();
     [0, 1, 2].map(|i| median(&mut shapes.iter().map(|s| s[i] as f32).collect::<Vec<_>>()) as f64)
@@ -41,8 +41,9 @@ pub fn shape(pic: &Picture, [mut cx, mut cy]: [f64; 2]) -> Option<Shape> {
             return None;
         }
         let at = |x: i64, y: i64| pic.rgb[y as usize * g.width + x as usize][1];
-        let mut rim: Vec<f32> =
-            (-r..=r).flat_map(|k| [at(ix + k, iy - r), at(ix + k, iy + r), at(ix - r, iy + k), at(ix + r, iy + k)]).collect();
+        let mut rim: Vec<f32> = (-r..=r)
+            .flat_map(|k| [at(ix + k, iy - r), at(ix + k, iy + r), at(ix - r, iy + k), at(ix + r, iy + k)])
+            .collect();
         let base = median(&mut rim);
         let (mut sum, mut sx, mut sy, mut top) = (0.0, 0.0, 0.0, 0f32);
         m = [0.0; 3];
@@ -148,7 +149,15 @@ pub struct Plan {
 }
 
 /// One Richardson-Lucy step from the mean difference between data and `blurred` model.
-fn step(x: &mut Picture, blurred: &[[f32; 3]], difference: &[[f32; 3]], noise: &Cells, blur: &Blur, sky: [f32; 3], damp: f32) {
+fn step(
+    x: &mut Picture,
+    blurred: &[[f32; 3]],
+    difference: &[[f32; 3]],
+    noise: &Cells,
+    blur: &Blur,
+    sky: [f32; 3],
+    damp: f32,
+) {
     let part: Vec<[f32; 3]> = (0..blurred.len())
         .into_par_iter()
         .map(|i| {
@@ -201,8 +210,7 @@ pub fn finished(p: &Prepared, stack: &Picture, noise: &Cells, plan: Plan) -> Pic
     let mut x = stack.clone();
     for _ in 0..plan.rounds {
         let model = blur.apply(&x.rgb, x.grid);
-        let d: Vec<[f32; 3]> =
-            (0..model.len()).map(|i| [0, 1, 2].map(|c| stack.rgb[i][c] - model[i][c])).collect();
+        let d: Vec<[f32; 3]> = (0..model.len()).map(|i| [0, 1, 2].map(|c| stack.rgb[i][c] - model[i][c])).collect();
         step(&mut x, &model, &d, noise, &blur, sky, plan.damp);
     }
     x

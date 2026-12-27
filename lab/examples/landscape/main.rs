@@ -1,6 +1,6 @@
 //! Landscape sessions on a tripod: sky mask, ground stack, composite and star trails.
 //!
-//! `cargo run --release -p astro-lab --example landscape -- [mask|strokes|shift|ground|seam|trails|sky|pictures] [scene]`
+//! `cargo run --release -p astro-lab --example landscape -- [mask|strokes|shift|plans|ground|seam|trails|sky|pictures|debug] [scene]`
 
 mod alt;
 mod bench;
@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use bench::{Event, Seam, Session, Shape, World, save, score_mask, score_seam};
 use compose::Rgb;
 use ground::GroundStack;
-use mask::{Problem, SkyMask, Stroke};
+use mask::{SkyMask, Stroke};
 use tripod::Tripod;
 
 /// Computing time of this thread, because other programs share the machine.
@@ -104,6 +104,8 @@ fn landscapes() -> Vec<(&'static str, World, usize)> {
         w.turn = turn;
         out.push((name, w, 40));
     }
+    // For comparison: the sensor offsets of the app, which also learn the ground.
+    out.iter_mut().for_each(|s| s.1.plain = std::env::var("PLAIN").is_ok());
     out
 }
 
@@ -148,8 +150,8 @@ fn masks() {
     for (name, world, n) in landscapes().into_iter().chain(skies()).filter(|s| wanted(s.0)) {
         let s = Session::new(world, n);
         let (w, h) = (s.p.plan.width, s.p.plan.height);
-        let tripod = Tripod::new(&s.p.plan);
-        let problem = Problem::new(&s.cues, &s.p.analyses, &s.p.plan, &tripod);
+        let tripod = &s.tripod;
+        let problem = &s.problem;
         let row = |ground: Vec<bool>| {
             let m = SkyMask::new(problem.cell, problem.cols, problem.rows, ground, 0.0);
             let q = score_mask(&full(&m, w, h), &s.rest, w);
@@ -165,7 +167,7 @@ fn masks() {
         let mask = problem.solve(&[]);
         let time = began.seconds();
         let q = score_mask(&full(&mask, w, h), &s.rest, w);
-        let land = stack_ground(&s, &tripod).0;
+        let land = stack_ground(&s, tripod).0;
         let alpha = compose::matte(&mask, &land, w, h);
         let fine = score_mask(&alpha.iter().map(|a| *a < 0.5).collect::<Vec<_>>(), &s.rest, w);
         println!(
@@ -225,9 +227,9 @@ fn stack_sky_as(s: &Session, plan: &Plan, hidden: Option<(&SkyMask, &Tripod, f32
     Image { width, height, rgb, zoom: 1 }
 }
 
-struct Result {
-    tripod: Tripod,
-    mask: SkyMask,
+struct Result<'a> {
+    tripod: &'a Tripod,
+    mask: &'a SkyMask,
     plan: Plan,
     sky: Image,
     stack: GroundStack,
@@ -242,17 +244,16 @@ struct Result {
     margin: f32,
 }
 
-fn process(s: &Session) -> Result {
+fn process(s: &Session) -> Result<'_> {
     let (w, h) = (s.p.plan.width, s.p.plan.height);
-    let tripod = Tripod::new(&s.p.plan);
-    let problem = Problem::new(&s.cues, &s.p.analyses, &s.p.plan, &tripod);
-    let mask = problem.solve(&[]);
-    let plan = level::relevel(&s.p.plan, &s.p.analyses, &mask);
+    let tripod = &s.tripod;
+    let mask = &s.mask;
+    let plan = level::relevel(&s.p.plan, &s.p.analyses, mask);
     let fwhm = s.p.analyses[plan.reference].fwhm;
     let margin = 1.2 * fwhm + 0.5 * mask.cell as f32;
-    let sky = stack_sky(s, &plan, Some((&mask, &tripod, margin)));
-    let (land, stack, mosaic) = stack_ground(s, &tripod);
-    let alpha = compose::matte(&mask, &land, w, h);
+    let sky = stack_sky(s, &plan, Some((mask, tripod, margin)));
+    let (land, stack, mosaic) = stack_ground(s, tripod);
+    let alpha = compose::matte(mask, &land, w, h);
     let offset = tripod.shift[plan.reference];
     let mean = compose::mean_level(&plan, &vec![1.0; plan.frames.len()]);
     let mut placed = land.clone();
@@ -263,10 +264,15 @@ fn process(s: &Session) -> Result {
 }
 
 fn join(r: &Result, match_level: bool) -> Rgb {
-    let cover = compose::coverage(&r.plan, &r.mask, &r.tripod, r.margin);
-    let settings = compose::Settings { margin: r.margin, match_level };
+    let cover = compose::coverage(&r.plan, r.mask, r.tripod, r.margin);
+    let settings = compose::Settings {
+        frames: r.plan.accepted() as f32,
+        noise: r.plan.frames[r.plan.reference].as_ref().map_or([1e-3; 3], |p| p.noise),
+        margin: r.margin,
+        match_level,
+    };
     compose::compose(
-        &r.sky.rgb, &r.placed, &r.placed_alpha, &r.mask, &cover, r.offset, r.plan.width, &settings,
+        &r.sky.rgb, &r.placed, &r.placed_alpha, r.mask, &cover, r.offset, r.plan.width, &settings,
     )
 }
 
@@ -276,7 +282,7 @@ fn shifts() {
     for (name, world, n) in landscapes().into_iter().filter(|s| wanted(s.0) && s.1.turn == 0) {
         let s = Session::new(world, n);
         let plan = &s.p.plan;
-        let tripod = Tripod::new(plan);
+        let tripod = &s.tripod;
         let mean = s.world.mean_shift(plan);
         let raw: Vec<[f64; 2]> = plan.frames.iter().map(|f| f.as_ref().map_or([0.0; 2], |p| p.pose.shift)).collect();
         let used: Vec<usize> = (0..n).filter(|&i| plan.frames[i].is_ok()).collect();
@@ -306,7 +312,6 @@ fn seams() {
         show("app today", &old.rgb);
         show("freeze (emulation)", &alt::freeze_ground(&s.p, &r.plan, &s.alpha));
         show("ours", &join(&r, true));
-        show("ours, no level match", &join(&r, false));
         // Same parts, joined at the border without the transition.
         let hard = [0, 1, 2].map(|c| {
             (0..s.alpha.len())
@@ -314,6 +319,25 @@ fn seams() {
                 .collect::<Vec<f32>>()
         });
         show("ours, hard border", &hard);
+    }
+}
+
+/// Quality of the sky far from the ground, with the measure of the bench.
+fn sky_scores() {
+    println!("                                  {}", astro_lab::Score::HEADER);
+    for (name, world, n) in landscapes().into_iter().filter(|s| wanted(s.0)) {
+        if !matches!(world.shape, Shape::Hills) || world.turn != 0 {
+            continue;
+        }
+        let s = Session::new(world, n);
+        let r = process(&s);
+        let truth = s.p.scene.truth(s.p.plan.reference, 1);
+        let show = |label: &str, image: &Image| {
+            println!("{name:10} {}", astro_lab::score_against(&s.p, image, &truth).row(label));
+        };
+        show("app today", &stack_sky(&s, &s.p.plan, None));
+        show("level without ground", &stack_sky(&s, &r.plan, None));
+        show("and ground hidden", &r.sky);
     }
 }
 
@@ -348,9 +372,9 @@ fn grounds() {
         }
         let s = Session::new(world, n);
         let truth = s.truth();
-        let tripod = Tripod::new(&s.p.plan);
-        let mask = Problem::new(&s.cues, &s.p.analyses, &s.p.plan, &tripod).solve(&[]);
-        let plan = &level::relevel(&s.p.plan, &s.p.analyses, &mask);
+        let tripod = &s.tripod;
+        let mask = &s.mask;
+        let plan = &level::relevel(&s.p.plan, &s.p.analyses, mask);
         let (w, h) = (plan.width, plan.height);
         let offset = tripod.shift[plan.reference];
         let mean = compose::mean_level(plan, &vec![1.0; plan.frames.len()]);
@@ -378,7 +402,7 @@ fn grounds() {
         let m = alt::prune_mean(&s.p, noise);
         show("add + prune, directional", &place(colours(&m)), t.seconds());
         let t = Clock::now();
-        let (land, stack, m) = stack_ground(&s, &tripod);
+        let (land, stack, m) = stack_ground(&s, tripod);
         println!(
             "{name:10} noise of one green pixel, ground {:.2} (true {:.2}), sky {:.2} (true {:.2})",
             stack.noise(1, 9.0 / units) * units, (9.0 * 2.0 + 17.0f32).sqrt(),
@@ -387,7 +411,7 @@ fn grounds() {
         let seconds = t.seconds();
         show("3 parts + clip, directional", &place(colours(&m)), 0.0);
         show("3 parts + clip, careful (ours)", &place(land), seconds);
-        show("ours, not moved", &{ let mut l = stack_ground(&s, &tripod).0; compose::to_sky_zero(&mut l, plan, &mean, offset); l }, 0.0);
+        show("ours, not moved", &{ let mut l = stack_ground(&s, tripod).0; compose::to_sky_zero(&mut l, plan, &mean, offset); l }, 0.0);
         // Three colours per pixel, aligned to parts of a pixel with the stacker of the app.
         for (label, sampling) in [("aligned, 36 B, drizzle", Sampling::Drizzle), ("aligned, 36 B, interpolate", Sampling::Interpolate)] {
             let mut fixed = plan.clone();
@@ -418,8 +442,7 @@ fn strokes() {
     for (name, world, n) in landscapes().into_iter().filter(|s| wanted(s.0)) {
         let s = Session::new(world, n);
         let (w, h) = (s.p.plan.width, s.p.plan.height);
-        let tripod = Tripod::new(&s.p.plan);
-        let problem = Problem::new(&s.cues, &s.p.analyses, &s.p.plan, &tripod);
+        let problem = &s.problem;
         let mut list: Vec<Stroke> = Vec::new();
         print!("{name:12}");
         for round in 0..=8 {
@@ -503,7 +526,7 @@ fn trail_scores() {
         for (label, fill, clean) in [("star light", false, false), ("star light, clean", false, true), ("clean, filled", true, true), ("kept planes, filled", true, false)] {
             let how = trails::Finish { fill, clean };
             let t = Clock::now();
-            let light = run(&|_| 1.0).finish(&r.stack, &plan.camera, &r.tripod, balance(plan), how);
+            let light = run(&|_| 1.0).finish(&r.stack, &plan.camera, r.tripod, balance(plan), how);
             let seconds = t.seconds();
             show(label, &add(&light), fill);
             if fill && clean {
@@ -511,7 +534,7 @@ fn trail_scores() {
             }
         }
         let light = run(&|i| ((i + 1) as f32 / n as f32).powf(1.5)).finish(
-            &r.stack, &plan.camera, &r.tripod, balance(plan), trails::Finish { fill: true, clean: true },
+            &r.stack, &plan.camera, r.tripod, balance(plan), trails::Finish { fill: true, clean: true },
         );
         show("comet", &add(&light), true);
     }
@@ -538,8 +561,7 @@ fn debug() {
     for (name, world, n) in landscapes().into_iter().filter(|s| wanted(s.0)) {
         let s = Session::new(world, n);
         let w = s.p.plan.width;
-        let tripod = Tripod::new(&s.p.plan);
-        let p = Problem::new(&s.cues, &s.p.analyses, &s.p.plan, &tripod);
+        let p = &s.problem;
         let real: Vec<bool> = (0..p.cols * p.rows)
             .map(|i| s.rest[(i / p.cols * p.cell + p.cell / 2) * w + i % p.cols * p.cell + p.cell / 2] < 0.5)
             .collect();
@@ -604,7 +626,8 @@ fn main() {
         Some("pictures") => pictures(),
         Some("ground") => grounds(),
         Some("strokes") => strokes(),
+        Some("sky") => sky_scores(),
         Some("trails") => trail_scores(),
-        _ => println!("mask, strokes, shift, ground, seam, trails, sky or pictures"),
+        _ => println!("mask, strokes, shift, plans, ground, seam, trails, sky, pictures or debug"),
     }
 }

@@ -169,6 +169,10 @@ fn fit_noise(v: &[(f32, f32)]) -> [f64; 2] {
                 (n, x, y, xx, xy) = (n + 1.0, x + a, y + b, xx + a * a, xy + a * b);
             }
         }
+        // Rounded values without visible noise do not follow a line.
+        if n < 0.2 * v.len() as f64 {
+            return [typical, 0.0];
+        }
         use_all = false;
         let det = n * xx - x * x;
         let slope = if det > 1e-12 * n * n { ((n * xy - x * y) / det).max(0.0) } else { 0.0 };

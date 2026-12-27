@@ -75,6 +75,7 @@ pub enum Source {
 /// Interpolates a plane whose samples are `step` apart, first one at `(ox, oy)`.
 /// Returns the weighted sum and the weight.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn resample(
     data: &[f32],
     w: i32,
@@ -130,10 +131,9 @@ fn prepare(f: Clean, source: Source, curve: Curve) -> Ready {
         fill(&mut f);
     }
     let (mut planes, layout): (_, Vec<_>) = match source {
-        Source::Lattices => (
-            vec![f.data],
-            (0..4).map(|i| (f.pattern[i] as usize, 0, 2, (i as i32 & 1, i as i32 >> 1))).collect(),
-        ),
+        Source::Lattices => {
+            (vec![f.data], (0..4).map(|i| (f.pattern[i] as usize, 0, 2, (i as i32 & 1, i as i32 >> 1))).collect())
+        }
         Source::Malvar => (malvar(&f), (0..3).map(|c| (c, c, 1, (0, 0))).collect()),
         Source::Guided => (guided(&f), (0..3).map(|c| (c, c, 1, (0, 0))).collect()),
     };
@@ -153,13 +153,7 @@ impl Ready {
                 sum[c] = (sum[c].0 + v, sum[c].1 + n);
             }
         }
-        sum.map(|(v, n)| {
-            if n > 0.3 {
-                Sample { v: v / n, w: self.weight, u: self.weight }
-            } else {
-                Sample::default()
-            }
-        })
+        sum.map(|(v, n)| if n > 0.3 { Sample { v: v / n, w: self.weight, u: self.weight } } else { Sample::default() })
     }
 }
 
@@ -248,7 +242,15 @@ fn prefilter(plane: &mut [f32], w: usize, step: usize) {
 /// Reads with mirrored borders, which keep the Bayer phase.
 fn reader<'a>(f: &'a Clean) -> impl Fn(i32, i32) -> f32 + Sync + 'a {
     let (w, h) = (f.width as i32, f.height as i32);
-    let fold = |v: i32, n: i32| if v < 0 { -v } else if v >= n { 2 * (n - 1) - v } else { v };
+    let fold = |v: i32, n: i32| {
+        if v < 0 {
+            -v
+        } else if v >= n {
+            2 * (n - 1) - v
+        } else {
+            v
+        }
+    };
     move |x, y| f.data[(fold(y, h) * w + fold(x, w)) as usize]
 }
 
@@ -313,7 +315,15 @@ fn guided(f: &Clean) -> Vec<Vec<f32>> {
         (value(1, 0) * b + value(0, 1) * a) / (a + b)
     });
     let g = |x: i32, y: i32| {
-        let fold = |v: i32, n: i32| if v < 0 { -v } else if v >= n { 2 * (n - 1) - v } else { v };
+        let fold = |v: i32, n: i32| {
+            if v < 0 {
+                -v
+            } else if v >= n {
+                2 * (n - 1) - v
+            } else {
+                v
+            }
+        };
         green[(fold(y, h) * w + fold(x, w)) as usize]
     };
     let one = |c: usize| {

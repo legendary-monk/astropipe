@@ -37,6 +37,13 @@ fn app(p: &Prepared, sampling: Sampling) -> Picture {
     from_image(p, baseline(p, sampling, &BOTH))
 }
 
+/// The recommended design with one round of [`after::unblur`]. The kernel at one pixel follows
+/// from its variance: half of 0.25 or of 0.49.
+fn shipped(p: &Prepared) -> Picture {
+    let side = if p.plan.accepted() < ship::FEW { 0.245 } else { 0.125 };
+    after::unblur(&from_image(p, ship::stack(p, &BOTH)), side, 1)
+}
+
 fn from_image(p: &Prepared, i: Image) -> Picture {
     let rgb = (0..i.rgb[0].len()).map(|k| [i.rgb[0][k], i.rgb[1][k], i.rgb[2][k]]).collect();
     Picture { grid: Grid::new(p, 1.0), rgb }
@@ -98,6 +105,7 @@ fn methods(experiment: &str) -> Vec<Run<'static>> {
     let mut add = |name: String, f: Box<dyn Fn(&Prepared) -> Picture>| out.push((name, f));
     match experiment {
         "kernels" => {
+            add("nearest, sum weight".into(), Box::new(splat(Kernel::Nearest, Sum, 1.0)));
             for pf in [0.5, 0.7, 1.0] {
                 add(format!("drizzle pixfrac {pf}"), Box::new(splat(drizzle(pf, 1.0), Sum, 1.0)));
             }
@@ -128,12 +136,27 @@ fn methods(experiment: &str) -> Vec<Run<'static>> {
         "ship" => {
             add("spline2, engine".into(), Box::new(splat(Kernel::Spline2, Sum, 1.0)));
             add("ship".into(), Box::new(|p| from_image(p, ship::stack(p, &BOTH))));
-            add("ship, unblur 1".into(), Box::new(|p| after::unblur(&from_image(p, ship::stack(p, &BOTH)), 0.125, 1)));
+            add("ship, unblur".into(), Box::new(shipped));
+        }
+        "colour" => {
+            let spline = splat(Kernel::Spline2, Sum, 1.0);
+            add("spline2".into(), Box::new(spline));
+            for blurs in [1, 2, 4] {
+                let spline = splat(Kernel::Spline2, Sum, 1.0);
+                add(format!("spline2, share {blurs}"), Box::new(move |p| after::share(&spline(p), blurs)));
+            }
+            for s in [Source::Malvar, Source::Guided] {
+                let name = format!("{s:?} Lanczos(3)");
+                add(name, Box::new(move |p| classic::stack(p, Grid::new(p, 1.0), s, Curve::Lanczos(3))));
+            }
         }
         "lend" => {
             add("gauss 0.7".into(), Box::new(splat(Kernel::gauss(0.7), Sum, 1.0)));
             for own in [0.0, 0.5, 1.0, 2.0, 4.0] {
-                add(format!("spline2, lend {own}"), Box::new(move |p| after::lend(&cells(p, 1.0), Grid::new(p, 1.0), own)));
+                add(
+                    format!("spline2, lend {own}"),
+                    Box::new(move |p| after::lend(&cells(p, 1.0), Grid::new(p, 1.0), own)),
+                );
             }
             for own in [1.0, 2.0] {
                 add(
@@ -145,7 +168,10 @@ fn methods(experiment: &str) -> Vec<Run<'static>> {
         "fewer" => {
             add("spline2".into(), Box::new(splat(Kernel::Spline2, Sum, 1.0)));
             add("spline2, lend 2".into(), Box::new(|p| after::lend(&cells(p, 1.0), Grid::new(p, 1.0), 2.0)));
-            add("spline2, unblur 1".into(), Box::new(|p| after::unblur(&splat(Kernel::Spline2, Sum, 1.0)(p), 0.125, 1)));
+            add(
+                "spline2, unblur 1".into(),
+                Box::new(|p| after::unblur(&splat(Kernel::Spline2, Sum, 1.0)(p), 0.125, 1)),
+            );
             for h in [0.6, 0.7, 0.85] {
                 let k = Kernel::Gauss { h, reach: 2 };
                 add(format!("gauss {h}"), Box::new(splat(k, Sum, 1.0)));
@@ -159,12 +185,15 @@ fn methods(experiment: &str) -> Vec<Run<'static>> {
             for (name, k) in [
                 ("drizzle 1.0", drizzle(1.0, 1.0)),
                 ("gauss 0.35", Kernel::gauss(0.35)),
+                ("gauss 0.4", Kernel::gauss(0.4)),
+                ("gauss 0.5", Kernel::gauss(0.5)),
                 ("spline2", Kernel::Spline2),
                 ("gauss 0.7", Kernel::gauss(0.7)),
             ] {
                 add(name.into(), Box::new(splat(k, Sum, 1.0)));
             }
-            add("spline2, unblur 1".into(), Box::new(|p| after::unblur(&splat(Kernel::Spline2, Sum, 1.0)(p), 0.125, 1)));
+            add("ship".into(), Box::new(|p| from_image(p, ship::stack(p, &BOTH))));
+            add("ship, unblur".into(), Box::new(shipped));
         }
         "unblur" => {
             let s = Sampler::new(Kernel::Spline2, Sum);
@@ -192,7 +221,10 @@ fn methods(experiment: &str) -> Vec<Run<'static>> {
         }
         "zoom" => {
             add("1x spline2".into(), Box::new(splat(Kernel::Spline2, Sum, 1.0)));
-            add("1x spline2 unblur 1".into(), Box::new(|p| after::unblur(&splat(Kernel::Spline2, Sum, 1.0)(p), 0.125, 1)));
+            add(
+                "1x spline2 unblur 1".into(),
+                Box::new(|p| after::unblur(&splat(Kernel::Spline2, Sum, 1.0)(p), 0.125, 1)),
+            );
             for z in [1.5, 2.0] {
                 for pf in [0.5, 0.7, 1.0] {
                     add(format!("{z}x drizzle pixfrac {pf}"), Box::new(splat(drizzle(pf, z), Sum, z)));
@@ -210,9 +242,15 @@ fn methods(experiment: &str) -> Vec<Run<'static>> {
                 (picture(Grid::new(p, z), &cells), cells)
             };
             add("spline2".into(), Box::new(move |p| start(p, 1.0).0));
-            for (target, rounds, damp) in
-                [(0.8, 5, 0.0), (0.65, 5, 0.0), (0.65, 5, 2.0), (0.65, 20, 0.0), (0.65, 20, 2.0), (0.65, 20, 4.0), (0.0, 20, 2.0)]
-            {
+            for (target, rounds, damp) in [
+                (0.8, 5, 0.0),
+                (0.65, 5, 0.0),
+                (0.65, 5, 2.0),
+                (0.65, 20, 0.0),
+                (0.65, 20, 2.0),
+                (0.65, 20, 4.0),
+                (0.0, 20, 2.0),
+            ] {
                 let plan = deconv::Plan { target, rounds, damp };
                 add(
                     format!("stack t{target} r{rounds} d{damp}"),
@@ -263,7 +301,7 @@ fn table(sessions: &[(String, usize, u64)], methods: &[Run]) {
         let judge = Judge::new(&p);
         println!("\n{name} n={n} seed={seed}: {} frames used", p.plan.accepted());
         println!(
-            "{}|  depth  faint found   dRed  fwhm | noise nRed  lag  tailR holes% ring%  time",
+            "{}|  depth  faint found   dRed  fwhm | noise nRed  lag  tailR holes% ring%  time  R/G of the least and most red stars",
             Score::HEADER
         );
         for (label, run) in methods {
@@ -273,8 +311,9 @@ fn table(sessions: &[(String, usize, u64)], methods: &[Run]) {
             let whole = pic.grid.zoom.fract() == 0.0;
             let row = if whole { score_against(&p, &pic.image(), &truth).row(label) } else { format!("{label:87}") };
             let (g, r) = (judge.marks(&pic, 1), judge.marks(&pic, 0));
+            let colours = judge.colours(&pic);
             println!(
-                "{row} | {:6.1} {:6.1} {:5.3} {:6.1} {:5.2} | {:5.2} {:5.2} {:4.2} {:5.2} {:6.3} {:5.2} {seconds:5.1}",
+                "{row} | {:6.1} {:6.1} {:5.3} {:6.1} {:5.2} | {:5.2} {:5.2} {:4.2} {:5.2} {:6.3} {:5.2} {seconds:5.1} {:5.2} {:5.2}",
                 g.depth,
                 g.faint,
                 g.found,
@@ -286,31 +325,46 @@ fn table(sessions: &[(String, usize, u64)], methods: &[Run]) {
                 r.tail,
                 100.0 * r.holes.max(g.holes),
                 100.0 * g.ring,
+                colours.0,
+                colours.1,
             );
         }
     }
 }
 
+type Timed<'a> = (&'a str, Box<dyn Fn(&[Pass]) + Sync + 'a>);
+
 /// Seconds per million output pixels and frame on one thread: the fastest of several runs.
 fn speed() {
     let p = Prepared::new(scene("phone", 41), 8);
+    let many = Prepared::new(scene("phone", 41), 16);
     let grid = Grid::new(&p, 1.0);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("one thread");
     let work = p.plan.accepted() as f64 * (grid.width * grid.height) as f64 / 1e6;
     let s = |k| Sampler::new(k, Weight::Sum);
     let bspline = s(Kernel::Spline2);
     let model = stack(&p, grid, bspline);
-    let runs: Vec<(&str, Box<dyn Fn(&[Pass]) + Sync>)> = vec![
+    let runs: Vec<Timed> = vec![
         ("app nearest", Box::new(|a| drop(baseline(&p, Sampling::Drizzle, a)))),
         ("app bilinear", Box::new(|a| drop(baseline(&p, Sampling::Interpolate, a)))),
-        ("ship (3x3 spline)", Box::new(|a| drop(ship::stack(&p, a)))),
+        ("ship, 3x3 (16 frames)", Box::new(|a| drop(ship::stack(&many, a)))),
+        ("ship, 5x5 (8 frames)", Box::new(|a| drop(ship::stack(&p, a)))),
         ("lab engine, 3x3 spline", Box::new(|_| drop(first(&p, grid, bspline)))),
         ("lab engine, 3x3 gauss", Box::new(|_| drop(first(&p, grid, s(Kernel::gauss(0.5)))))),
         ("lab engine, 5x5 gauss", Box::new(|_| drop(first(&p, grid, s(Kernel::gauss(0.7)))))),
-        ("refinement pass", Box::new(|_| drop(residual(&p, bspline, &model, &vec![Default::default(); model.rgb.len()])))),
+        (
+            "refinement pass",
+            Box::new(|_| drop(residual(&p, bspline, &model, &vec![Default::default(); model.rgb.len()]))),
+        ),
         ("unblur, whole picture", Box::new(|_| drop(after::unblur(&model, 0.125, 1)))),
-        ("Malvar + Lanczos3 (2 passes)", Box::new(|_| drop(classic::stack(&p, grid, Source::Malvar, Curve::Lanczos(3))))),
-        ("guided + Lanczos3 (2 passes)", Box::new(|_| drop(classic::stack(&p, grid, Source::Guided, Curve::Lanczos(3))))),
+        (
+            "Malvar + Lanczos3 (2 passes)",
+            Box::new(|_| drop(classic::stack(&p, grid, Source::Malvar, Curve::Lanczos(3)))),
+        ),
+        (
+            "guided + Lanczos3 (2 passes)",
+            Box::new(|_| drop(classic::stack(&p, grid, Source::Guided, Curve::Lanczos(3)))),
+        ),
     ];
     println!("milliseconds per megapixel and frame, one thread: add pass, both passes");
     for (name, run) in &runs {
@@ -323,6 +377,7 @@ fn speed() {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
+        let work = if name.contains("16 frames") { 2.0 * work } else { work };
         println!("{name:30} {:7.1} {:7.1}", 1e3 * time(&BOTH[..1]) / work, 1e3 * time(&BOTH) / work);
     }
 }

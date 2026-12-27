@@ -4,6 +4,7 @@ mod bench;
 mod estimate;
 mod micro;
 mod noise;
+mod robust;
 mod trails;
 mod warp;
 
@@ -65,24 +66,30 @@ fn sweep(sampling: Sampling) -> List {
 
 fn duel(sampling: Sampling) -> List {
     let row = |name: &str, mask, method| (name.to_string(), mask, sampling, method);
-    let local = Stream { local: true, ..STREAM };
     let stream = |s| Method::Stream(s);
+    let seeded = Stream { centre: Centre::Seeded, ..STREAM };
     vec![
         row("mean", Mask::None, Method::Old(&[Pass::Add])),
         row("app", Mask::None, Method::Old(BOTH)),
         row("oracle", Mask::TruthGround, Method::Offline(Offline::Mean)),
+        row("winsorised 3", Mask::None, Method::Offline(Offline::Winsor(3.0))),
         row("mean, known", Mask::None, stream(Stream { centre: Centre::Mean, ..STREAM })),
-        row("drop1, known", Mask::None, stream(Stream { centre: Centre::Drop(1), ..STREAM })),
+        row("seeded, known", Mask::None, stream(seeded)),
         row("drop2, known", Mask::None, stream(STREAM)),
-        row("drop2, known, local", Mask::None, stream(local)),
-        row("drop2, patch", Mask::None, stream(Stream { patch: 5.0, ..local })),
-        row("found, app", Mask::Found, Method::Old(BOTH)),
-        row("found, mean, known", Mask::Found, stream(Stream { centre: Centre::Mean, ..STREAM })),
-        row("found, drop1, known", Mask::Found, stream(Stream { centre: Centre::Drop(1), ..STREAM })),
-        row("found, drop2, known", Mask::Found, stream(STREAM)),
-        row("found, drop2, local", Mask::Found, stream(local)),
-        row("found, drop2, patch", Mask::Found, stream(Stream { patch: 5.0, ..local })),
+        row("drop2, known, k 5", Mask::None, stream(Stream { kappa: 5.0, ..STREAM })),
+        row("drop2, known, local", Mask::None, stream(Stream { local: true, ..STREAM })),
+        row("drop2, patch", Mask::None, stream(Stream { local: true, patch: 5.0, ..STREAM })),
+        row("prototype, no trails", Mask::None, Method::Robust(64)),
+        row("trails, app", Mask::Found, Method::Old(BOTH)),
+        row("trails, seeded", Mask::Found, stream(seeded)),
+        row("trails, prototype", Mask::Found, Method::Robust(64)),
     ]
+}
+
+/// Only the rows that decide.
+fn short(sampling: Sampling) -> List {
+    let wanted = ["mean", "app", "oracle", "seeded, known", "prototype, no trails", "trails, prototype"];
+    duel(sampling).into_iter().filter(|r| wanted.contains(&r.0.as_str())).collect()
 }
 
 fn detect(sampling: Sampling) -> List {
@@ -106,10 +113,15 @@ fn main() {
         _ => &[Sampling::Drizzle, Sampling::Interpolate],
     };
     let both = |f: fn(Sampling) -> List| {
-        let each = |s: &Sampling| f(*s).into_iter().map(|mut row| {
-            row.0 = format!("{} {}", if *s == Sampling::Drizzle { "D" } else { "I" }, row.0);
-            row
-        }).collect::<Vec<_>>();
+        let each = |s: &Sampling| {
+            f(*s)
+                .into_iter()
+                .map(|mut row| {
+                    row.0 = format!("{} {}", if *s == Sampling::Drizzle { "D" } else { "I" }, row.0);
+                    row
+                })
+                .collect::<Vec<_>>()
+        };
         samplings.iter().flat_map(each).collect::<List>()
     };
     match args.first().map(String::as_str) {
@@ -117,7 +129,11 @@ fn main() {
         Some("overview") => bench::table(&names, &counts, seeds, junk, || both(overview)),
         Some("sweep") => bench::table(&names, &counts, seeds, junk, || both(sweep)),
         Some("duel") => bench::table(&names, &counts, seeds, junk, || both(duel)),
+        Some("short") => bench::table(&names, &counts, seeds, junk, || both(short)),
+        Some("strips") => bench::strips(names[0]),
         Some("detect") => bench::table(&names, &counts, seeds, junk, || both(detect)),
-        _ => eprintln!("usage: combine micro | detect | overview [--scenes a,b] [--frames 12,60] [--seeds 2] [--sampling drizzle]"),
+        _ => eprintln!(
+            "usage: combine micro | strips | overview | sweep | duel | short | detect [--scenes a,b] [--frames 12,60] [--seeds 2] [--sampling drizzle]"
+        ),
     }
 }

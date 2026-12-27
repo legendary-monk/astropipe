@@ -78,9 +78,8 @@ impl Noise {
             .collect();
         let n = groups.len() as f32;
         let (mx, my) = groups.iter().fold((0.0, 0.0), |s, g| (s.0 + g.0 / n, s.1 + g.1 / n));
-        let (xx, xy) = groups.iter().fold((0f32, 0f32), |s, g| {
-            (s.0 + (g.0 - mx).powi(2), s.1 + (g.0 - mx) * (g.1 - my))
-        });
+        let (xx, xy) =
+            groups.iter().fold((0f32, 0f32), |s, g| (s.0 + (g.0 - mx).powi(2), s.1 + (g.0 - mx) * (g.1 - my)));
         let gain = if xx > 0.0 { (xy / xx).clamp(0.0, my / mx.max(1e-9)) } else { 0.0 };
         // Rounding alone gives step^2 / 12.
         Noise { dark: (my - gain * mx).max(step * step / 12.0), gain, step }

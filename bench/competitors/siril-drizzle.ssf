@@ -1,0 +1,11 @@
+# Siril 1.4 with Bayer drizzle: no debayer, each photosite is dropped on the output grid.
+# Same preparation and rejection as siril.ssf. Scale 1 keeps the size comparable.
+requires 1.4.0
+cd lights
+convert light -out=../process
+cd ../process
+seqfind_cosme_cfa light 50 30
+register cc_light -2pass -maxstars=2000
+seqapplyreg cc_light -drizzle -scale=1.0 -pixfrac=1.0 -kernel=square
+stack r_cc_light rej g 0.3 0.05 -norm=addscale -weight=noise -32b -out=../result
+close

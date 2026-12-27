@@ -61,7 +61,7 @@ pub enum Sky {
 pub enum Camera {
     /// Always subtracted, as in the app.
     Always,
-    /// Only when it changes by more than 10 % of the sky level. Below, nebulae and star clouds
+    /// Only when it changes by more than 20 % of the sky level. Below, nebulae and star clouds
     /// look the same as lens shading.
     Strong,
     Never,
@@ -138,6 +138,8 @@ pub struct Model<'a> {
     /// Common sky, in reference coordinates.
     pub common: [Spline; 3],
     pub noise: [[f64; 2]; 3],
+    /// Smallest believable variance of a sample, per frame of the session.
+    pub floor: Vec<[f64; 3]>,
     /// Makes a typical weight 1.
     pub unit: f64,
 }
@@ -178,7 +180,7 @@ impl<'a> Model<'a> {
                 };
             out.sky[c] = raw * scale - self.common[c].at(u[0], u[1]);
             let [base, slope] = self.noise[c];
-            out.variance[c] = (base + slope * raw.max(0.0)) * scale * scale;
+            out.variance[c] = (base + slope * raw.max(0.0)).max(self.floor[f.index][c]) * scale * scale;
         }
         out.weight = f.weight / self.unit * if f.local { 1.0 / out.variance[1] } else { 1.0 };
         out
@@ -224,7 +226,12 @@ impl<'a> Model<'a> {
             })
             .collect();
         let exact = (r.scale == Scale::Truth).then_some((&s.p.scene, r.sky == Sky::Truth));
-        let mut model = Model { exact, hidden: r.hidden.clone(), frames, camera_sky, common, noise: s.noise, unit: 1.0 };
+        if show() {
+            println!("noise model {:?}", s.noise);
+        }
+        // The noise model must not differ much from the measured noise of the frame.
+        let floor = s.p.analyses.iter().map(|a| a.noise.map(|n| 0.25 * (n as f64).powi(2))).collect();
+        let mut model = Model { exact, hidden: r.hidden.clone(), frames, camera_sky, common, noise: s.noise, floor, unit: 1.0 };
         model.set_weights(s, r);
         model
     }
@@ -495,8 +502,22 @@ fn transparency(s: &Session, used: &[(usize, &Placement)], shape: Option<Shape>)
             }
         });
     }
-    // A plain factor puts the clearest frames at 1, like the maps.
-    t
+    // Without cloud a map only adds its own noise. Then one factor per frame is better.
+    const UNEVEN: f64 = 0.06;
+    let spread = |t: &Spline| {
+        let mean = mean_of(t);
+        let at = |i: usize| (i as f64 + 0.5) / 4.0 - 1.0;
+        (0..64).map(|i| (t.at(at(i % 8), at(i / 8)) - mean).powi(2)).sum::<f64>() / 64.0
+    };
+    let rms = (t.iter().map(spread).sum::<f64>() / t.len() as f64).sqrt();
+    if show() && shape.is_some() {
+        println!("transparency changes by {rms:.3} inside the frames");
+    }
+    if shape.is_some() && rms < UNEVEN { transparency(s, used, None) } else { t }
+}
+
+fn show() -> bool {
+    std::env::var("SHOW").is_ok()
 }
 
 fn shape_is_map(s: Shape) -> bool {
@@ -571,10 +592,10 @@ fn clean_maps(s: &Session, used: &[(usize, &Placement)], ground: Option<&[bool]>
             (hi - lo) / median(&mut maps.iter().map(|m| median(&mut m.layers[c].clone())).collect::<Vec<_>>())
         })
         .fold(0.0, f32::max);
-    if std::env::var("SHOW").is_ok() {
+    if show() {
         println!("camera sky: {strength:.3} of the level");
     }
-    if camera == Camera::Never || camera == Camera::Strong && strength < 0.1 {
+    if camera == Camera::Never || camera == Camera::Strong && strength < 0.2 {
         fixed_sky.layers.iter_mut().for_each(|l| l.fill(0.0));
     }
     let camera = fixed_sky;

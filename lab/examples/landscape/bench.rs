@@ -3,7 +3,6 @@
 use astro_core::analyse::{Analysis, analyse, median};
 use astro_core::decode::decode;
 use astro_core::defects::SensorStats;
-use astro_core::register::plan;
 use astro_lab::Prepared;
 use astro_synth::PATTERN;
 use astro_synth::dng;
@@ -12,7 +11,8 @@ use astro_synth::scene::{Ground, Scene};
 use rayon::prelude::*;
 
 use crate::compose::Rgb;
-use crate::mask::{Cues, distance};
+use crate::mask::{Cues, Problem, SkyMask, distance};
+use crate::tripod::Tripod;
 
 pub enum Shape {
     /// Nothing but sky.
@@ -41,13 +41,13 @@ pub struct World {
     pub event: Event,
     /// Quarter turns of the camera.
     pub turn: usize,
-    /// Use the alignment of the app without changes.
-    pub plain_plan: bool,
+    /// Keep the sensor offsets of the app on the ground.
+    pub plain: bool,
 }
 
 impl World {
     pub fn new(sky: Scene, shape: Shape) -> Self {
-        World { sky, shape, event: Event::Nothing, turn: 0, plain_plan: false }
+        World { sky, shape, event: Event::Nothing, turn: 0, plain: false }
     }
 
     fn land(&self) -> Scene {
@@ -149,7 +149,9 @@ fn clone(s: &Scene) -> Scene {
 pub struct Session {
     pub world: World,
     pub p: Prepared,
-    pub cues: Cues,
+    pub tripod: Tripod,
+    pub problem: Problem,
+    pub mask: SkyMask,
     /// Part of sky per pixel in the geometry of the reference frame, turned like the frames.
     pub alpha: Vec<f32>,
     /// The same at the mean position of the ground.
@@ -232,8 +234,15 @@ impl Session {
                 analyses.push(analysis);
             }
         }
-        let plan = if world.plain_plan { plan(&analyses) } else { crate::still::plan_moving(&analyses) }.expect("the scene can be aligned");
-        let defects = stats.finish(plan.moving(), plan.certainty());
+        let plan = crate::still::plan_moving(&analyses).expect("the scene can be aligned");
+        let cues = cues.expect("at least one frame");
+        let tripod = Tripod::new(&plan);
+        let problem = Problem::new(&cues, &analyses, &plan, &tripod);
+        let mask = problem.solve(&[]);
+        let mut defects = stats.finish(plan.moving(), plan.certainty());
+        if !world.plain {
+            mask.free_offsets(&mut defects.offset, plan.width, analyses[plan.reference].map.cell);
+        }
         for (frame, place) in frames.iter_mut().zip(&plan.frames) {
             if let Ok(place) = place {
                 defects.correct(frame, place.noise);
@@ -243,7 +252,7 @@ impl Session {
         let alpha = turned(mix(world.sky.shift(plan.reference)));
         let rest = turned(mix(world.mean_shift(&plan)));
         let p = Prepared { scene: clone(&world.sky), analyses, plan, frames };
-        Session { world, p, cues: cues.expect("at least one frame"), alpha, rest }
+        Session { world, p, tripod, problem, mask, alpha, rest }
     }
 
     /// Exact picture in the geometry of the reference frame, zero at the mean sky level, in sensor

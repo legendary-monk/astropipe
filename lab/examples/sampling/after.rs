@@ -18,9 +18,8 @@ fn blur3(v: &[[f32; 3]], g: Grid, side: f32) -> Vec<[f32; 3]> {
             if x == 0 || y == 0 || x + 1 == w || y + 1 == g.height {
                 return v[i];
             }
-            let sum = [0, 1, 2].map(|c| {
-                (0..9).map(|j| k[j / 3] * k[j % 3] * v[(y + j / 3 - 1) * w + x + j % 3 - 1][c]).sum::<f32>()
-            });
+            let sum = [0, 1, 2]
+                .map(|c| (0..9).map(|j| k[j / 3] * k[j % 3] * v[(y + j / 3 - 1) * w + x + j % 3 - 1][c]).sum::<f32>());
             [0, 1, 2].map(|c| if sum[c].is_finite() { sum[c] } else { v[i][c] })
         })
         .collect()
@@ -103,4 +102,14 @@ pub fn lend(cells: &Cells, g: Grid, own: f32) -> Picture {
         })
         .collect();
     Picture { grid: g, rgb }
+}
+
+/// Fine detail from all colours together: `c' = B c + (1 - B)(r + 2 g + b) / 4`, where `B` is a
+/// blur with a variance of `blurs / 2` pixels. This is what debayering before the stack does with
+/// the noise. It is right only where all colours have the same detail.
+pub fn share(s: &Picture, blurs: usize) -> Picture {
+    let soft = (0..blurs).fold(s.rgb.clone(), |v, _| blur3(&v, s.grid, 0.25));
+    let detail = |v: &[f32; 3], b: &[f32; 3]| (v[0] - b[0] + 2.0 * (v[1] - b[1]) + v[2] - b[2]) / 4.0;
+    let rgb = s.rgb.iter().zip(&soft).map(|(v, b)| b.map(|x| x + detail(v, b))).collect();
+    Picture { grid: s.grid, rgb }
 }

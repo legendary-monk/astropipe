@@ -12,6 +12,7 @@ use rayon::prelude::*;
 
 use crate::estimate::{Centre, Offline, State};
 use crate::noise::Noise;
+use crate::robust;
 use crate::trails::{self, Trail};
 use crate::warp::{self, Sample};
 
@@ -70,6 +71,8 @@ pub enum Method {
     Old(&'static [Pass]),
     Offline(Offline),
     Stream(Stream),
+    /// The recommended prototype, all three colours, in strips of this many rows.
+    Robust(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,7 +90,15 @@ pub struct Stream {
     pub local: bool,
 }
 
-pub const STREAM: Stream = Stream { centre: Centre::Drop(2), passes: 1, kappa: 4.0, slope: 1.0, share: 0.5, patch: f32::INFINITY, local: false };
+pub const STREAM: Stream = Stream {
+    centre: Centre::Drop(2),
+    passes: 1,
+    kappa: 4.0,
+    slope: 1.0,
+    share: 0.5,
+    patch: f32::INFINITY,
+    local: false,
+};
 
 /// Adds things that the scenes do not have: particle hits, short streaks, aircraft with strobe
 /// lights on a curved path, and soft spots (insects, dew).
@@ -111,7 +122,8 @@ fn add_junk(frame: &mut Frame, unit: f32, seed: u64) {
     for _ in 0..3 {
         let (x, y, a) = (rng.uniform() * wf, rng.uniform() * hf, 6.283 * rng.uniform());
         let (level, length) = (20.0 + 150.0 * rng.uniform(), 15.0 + 30.0 * rng.uniform());
-        (0..(2.0 * length) as usize).for_each(|k| spot(x + a.cos() * k as f64 / 2.0, y + a.sin() * k as f64 / 2.0, 0.8, 0.25 * level));
+        (0..(2.0 * length) as usize)
+            .for_each(|k| spot(x + a.cos() * k as f64 / 2.0, y + a.sin() * k as f64 / 2.0, 0.8, 0.25 * level));
     }
     if rng.uniform() < 0.33 {
         let (y0, y1, bow) = (rng.uniform() * hf, rng.uniform() * hf, 24.0 * (rng.uniform() - 0.5));
@@ -147,7 +159,9 @@ impl Case {
         let mut points = Vec::new();
         p.used().step_by(p.plan.accepted().div_ceil(8)).for_each(|(_, f, _)| Noise::measure(f, &mut points));
         let noise = Noise::fit(&mut points, p.frames[0].step());
-        let found: Vec<Vec<Trail>> = p.frames.par_iter().map(trails::find).collect();
+        let began = std::time::Instant::now();
+        let found: Vec<Vec<Trail>> = p.frames.iter().map(trails::find).collect();
+        eprintln!("trail search: {:.3} s per frame, one core", began.elapsed().as_secs_f32() / p.frames.len() as f32);
         let trails = trails::vet(&found, &p.plan);
         let originals = p.frames.clone();
         Case { p, noise, truth, trails, originals, state: Mask::None }
@@ -191,6 +205,9 @@ impl Case {
         if let Method::Old(passes) = method {
             return baseline(p, sampling, passes);
         }
+        if let Method::Robust(rows) = method {
+            return self.robust(sampling, rows);
+        }
         const ROWS: usize = 64;
         let parts: Vec<Vec<f32>> = (0..height.div_ceil(ROWS))
             .into_par_iter()
@@ -199,13 +216,30 @@ impl Case {
                 match method {
                     Method::Offline(o) => self.offline(sampling, o, rows),
                     Method::Stream(s) => self.stream(sampling, s, rows),
-                    Method::Old(_) => unreachable!(),
+                    Method::Old(_) | Method::Robust(_) => unreachable!(),
                 }
             })
             .collect();
         // The score uses only green.
         let green = parts.concat();
         Image { width, height, rgb: [green.clone(), green.clone(), green], zoom: 1 }
+    }
+
+    fn robust(&self, sampling: Sampling, rows: usize) -> Image {
+        let p = &self.p;
+        let (width, height) = (p.plan.width, p.plan.height);
+        let strips: Vec<_> = (0..height.div_ceil(rows))
+            .into_par_iter()
+            .map(|i| {
+                let mut strip = robust::Strip::new(&p.plan, i * rows, ((i + 1) * rows).min(height), sampling);
+                p.used().for_each(|(_, f, place)| strip.first(f, &p.plan, place, &self.noise, sampling));
+                strip.turn();
+                p.used().for_each(|(_, f, place)| strip.second(f, &p.plan, place, &self.noise, sampling));
+                strip.finish()
+            })
+            .collect();
+        let rgb = [0, 1, 2].map(|c| strips.iter().flat_map(|s| s[c].0.iter().copied()).collect());
+        Image { width, height, rgb, zoom: 1 }
     }
 
     fn offline(&self, sampling: Sampling, method: Offline, rows: (usize, usize)) -> Vec<f32> {
@@ -380,9 +414,13 @@ pub fn table(names: &[&str], counts: &[Option<usize>], seeds: u64, junk: bool, l
                 );
                 recall(&case);
                 for (i, (_, mask, sampling, method)) in list.iter().enumerate() {
+                    case.set_mask(*mask);
+                    let began = std::time::Instant::now();
                     let image = case.run(*mask, *sampling, *method);
+                    let seconds = began.elapsed().as_secs_f32();
                     let s = score_against(&case.p, &image, &case.truth);
                     let e = sums.entry(i).or_default();
+                    e.1 += seconds;
                     e.0.depth += s.depth;
                     e.0.fwhm += s.fwhm;
                     e.0.elongation += s.elongation;
@@ -395,7 +433,7 @@ pub fn table(names: &[&str], counts: &[Option<usize>], seeds: u64, junk: bool, l
                     e.0.error += s.error;
                 }
             }
-            println!("\n{head}\n{}", Score::HEADER);
+            println!("\n{head}\n{}  time", Score::HEADER);
             for (i, (label, ..)) in list.iter().enumerate() {
                 let (s, k) = (&sums[&i].0, seeds as f32);
                 let mean = Score {
@@ -410,7 +448,7 @@ pub fn table(names: &[&str], counts: &[Option<usize>], seeds: u64, junk: bool, l
                     uneven: s.uneven / k,
                     error: s.error / k,
                 };
-                println!("{}", mean.row(label));
+                println!("{} {:5.2}", mean.row(label), sums[&i].1 / k);
             }
         }
     }
@@ -426,9 +464,8 @@ fn recall(case: &Case) {
         let off = |t: &Trail| {
             let Some(r) = truth else { return f64::INFINITY };
             let (dx, dy) = (r.to[0] - r.from[0], r.to[1] - r.from[1]);
-            let far = |p: [f32; 2]| {
-                ((p[0] as f64 - r.from[0]) * dy - (p[1] as f64 - r.from[1]) * dx).abs() / dx.hypot(dy)
-            };
+            let far =
+                |p: [f32; 2]| ((p[0] as f64 - r.from[0]) * dy - (p[1] as f64 - r.from[1]) * dx).abs() / dx.hypot(dy);
             far(t.from).max(far(t.to))
         };
         let length = |t: &Trail| (t.to[0] - t.from[0]).hypot(t.to[1] - t.from[1]);
@@ -446,10 +483,40 @@ fn recall(case: &Case) {
         if std::env::var("VERBOSE").is_ok() {
             for t in found.iter().filter(|t| off(t) >= 4.0) {
                 let r = truth.map(|r| (r.from[0].round(), r.to[0].round()));
-                eprintln!("    {i}: {:.0?} {:.0?} bow {:.1} reach {:.1} score {:.1} truth {r:?} off {:.1}", t.from, t.to, t.bow, t.reach, t.score, off(t));
+                eprintln!(
+                    "    {i}: {:.0?} {:.0?} bow {:.1} reach {:.1} score {:.1} truth {r:?} off {:.1}",
+                    t.from,
+                    t.to,
+                    t.bow,
+                    t.reach,
+                    t.score,
+                    off(t)
+                );
             }
         }
         wrong += found.iter().filter(|t| off(t) >= 4.0).count();
     }
     eprintln!("  trails: {hit} of {real} found, {wrong} wrong, missed (frame, level, length found) {missed:?}");
+}
+
+/// The result must not depend on the division into strips.
+pub fn strips(name: &str) {
+    let mut case = Case::new(name, Some(12), 0, false);
+    for sampling in [Sampling::Drizzle, Sampling::Interpolate] {
+        let results = [768, 64, 48].map(|rows| case.run(Mask::Found, sampling, Method::Robust(rows)).rgb);
+        for (r, rows) in results.iter().zip([768, 64, 48]).skip(1) {
+            let differ = (0..3).flat_map(|c| r[c].iter().zip(&results[0][c]));
+            let (n, most) =
+                differ.fold(
+                    (0, 0f32),
+                    |t, (a, b)| {
+                        if a.to_bits() == b.to_bits() { t } else { (t.0 + 1, t.1.max((a - b).abs())) }
+                    },
+                );
+            println!(
+                "{sampling:?}, strips of {rows} rows: {n} values differ, at most {:.2e} units",
+                most * case.p.units()
+            );
+        }
+    }
 }

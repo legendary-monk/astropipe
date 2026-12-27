@@ -1,7 +1,7 @@
 //! Experiments with frame weights, transparency maps, sky matching, frame selection and brackets.
 //! See `docs/research/lab-weights.md`.
 //!
-//! `cargo run --release -p astro-lab --example weights -- <experiment> [seeds]`
+//! `cargo run --release -p astro-lab --example weights -- <experiment> [seeds] [part of a case name]`
 
 mod bench;
 mod combine;
@@ -17,12 +17,12 @@ use astro_synth::rng::Rng;
 use astro_synth::scene::Scene;
 use bench::{Judge, Table, accepted};
 use combine::{Clip, combine};
-use model::{Model, Noise, Recipe, Scale, Sky, Width};
+use model::{Camera, Model, Noise, Recipe, Scale, Sky, Width};
 use session::Session;
 
 const BOTH: [Pass; 2] = [Pass::Add, Pass::Prune];
 const OLD: Sky = Sky::Today;
-const MAP: Scale = Scale::Map(8, 6, 0.2);
+const MAP: Scale = Scale::Map(8, 6, 0.4);
 const MATCH: Sky = Sky::Match(8, 6, 0.05);
 
 /// Changes of one frame against the clean scene.
@@ -58,6 +58,11 @@ fn cloud(seed: u64) -> Scene {
     let mut s = phone(seed);
     (s.haze, s.seeing) = (0.6, 0.25);
     s
+}
+
+/// The recommended design.
+fn best() -> Recipe {
+    recipe(MAP, Width::Best, Noise::Local, MATCH).camera(Camera::Strong)
 }
 
 fn recipe(scale: Scale, width: Width, noise: Noise, sky: Sky) -> Recipe {
@@ -99,16 +104,16 @@ impl Run {
 }
 
 /// Which formula is best when width, transparency and sky change between frames.
-fn weights(seeds: u64) {
+fn weights(seeds: u64, only: &str) {
     let cases = [
         ("steady", Vary::default(), 60),
         ("seeing 0.3", Vary { seeing: 0.3, ..Default::default() }, 60),
         ("haze 0.3", Vary { haze: 0.3, ..Default::default() }, 60),
         ("sky 0.5", Vary { sky: 0.5, ..Default::default() }, 60),
-        ("all 0.3", Vary { seeing: 0.3, haze: 0.3, sky: 0.3 }, 60),
+        ("all 0.3, 60 frames", Vary { seeing: 0.3, haze: 0.3, sky: 0.3 }, 60),
         ("all 0.3, 15 frames", Vary { seeing: 0.3, haze: 0.3, sky: 0.3 }, 15),
     ];
-    for (name, vary, count) in cases {
+    for (name, vary, count) in cases.into_iter().filter(|c| c.0.contains(only)) {
         let mut runs = [Run::new(Sampling::Drizzle), Run::new(Sampling::Interpolate)];
         for seed in 0..seeds {
             let mut s = Session::new(&|i| vary.apply(phone(100 + seed), i), count);
@@ -134,30 +139,8 @@ fn weights(seeds: u64) {
     }
 }
 
-/// Nothing changes between the frames. Shows what the sky models do to nebulae.
-fn steady(seeds: u64) {
-    let mut run = Run::new(Sampling::Interpolate);
-    for seed in 0..seeds {
-        run.next_session();
-        let mut s = Session::new(&|_| phone(if seed == 0 { 41 } else { 200 + seed }), 60);
-        run.old(&mut s);
-        let best = Width::Best;
-        for (label, r) in [
-            ("cubic", recipe(Scale::Frame, best, Noise::Frame, OLD)),
-            ("cubic, no camera sky", recipe(Scale::Frame, best, Noise::Frame, OLD).no_camera()),
-            ("match, no camera sky", recipe(Scale::Frame, best, Noise::Frame, MATCH).no_camera()),
-            ("map, match, no camera sky", recipe(MAP, best, Noise::Local, MATCH).no_camera()),
-            ("map 8x6 0.1, match, no cam", recipe(Scale::Map(8, 6, 0.1), best, Noise::Local, MATCH).no_camera()),
-            ("exact map and sky", recipe(Scale::Truth, best, Noise::Local, Sky::Truth)),
-        ] {
-            run.new_row(label, &s, &r);
-        }
-    }
-    run.table.print("phone, interpolate, 60 frames", false);
-}
-
 /// The background that belongs to the camera, with and without lens shading in the files.
-fn camera_sky(seeds: u64) {
+fn camera_sky(seeds: u64, only: &str) {
     let shaded = |seed: u64, k: f32, map: bool| {
         let mut s = Scene::real_phone(1024, 768, 1500, seed);
         s.shading = s.shading.map(|v| v * k);
@@ -176,17 +159,17 @@ fn camera_sky(seeds: u64) {
             s
         }),
     ];
-    for (name, scene) in cases {
+    let old = || recipe(Scale::Frame, Width::Best, Noise::Frame, OLD);
+    for (name, scene) in cases.into_iter().filter(|c| c.0.contains(only)) {
         let mut run = Run::new(Sampling::Interpolate);
         for seed in 0..seeds {
             run.next_session();
             let mut s = Session::new(&|_| scene(300 + seed), 40);
             run.old(&mut s);
             for (label, r) in [
-                ("cubic", recipe(Scale::Frame, Width::Best, Noise::Frame, OLD)),
-                ("cubic, no camera sky", recipe(Scale::Frame, Width::Best, Noise::Frame, OLD).no_camera()),
-                ("match", recipe(Scale::Frame, Width::Best, Noise::Frame, MATCH)),
-                ("match, no camera sky", recipe(Scale::Frame, Width::Best, Noise::Frame, MATCH).no_camera()),
+                ("camera sky always", old()),
+                ("camera sky never", old().camera(Camera::Never)),
+                ("camera sky above 10 %", old().camera(Camera::Strong)),
             ] {
                 run.new_row(label, &s, &r);
             }
@@ -204,19 +187,20 @@ fn clouds(seeds: u64) {
             let mut s = Session::new(&|_| cloud(if seed == 0 { 44 } else { 200 + seed }), count);
             println!("seed {seed}: {}", accepted(&s));
             run.old(&mut s);
-            let best = Width::Best;
+            let width = Width::Best;
+            let map = |scale, sky| recipe(scale, width, Noise::Local, sky).camera(Camera::Never);
             for (label, r) in [
-                ("scale in sensor units", recipe(Scale::Frame, best, Noise::Frame, OLD).no_camera()),
-                ("8x6 0.2, match 8x6 .05", recipe(MAP, best, Noise::Local, MATCH).no_camera()),
-                ("8x6 0.2, match 8x6 .1", recipe(MAP, best, Noise::Local, Sky::Match(8, 6, 0.1)).no_camera()),
-                ("8x6 0.2, match 8x6 .2", recipe(MAP, best, Noise::Local, Sky::Match(8, 6, 0.2)).no_camera()),
-                ("8x6 0.2, match 12x9 .1", recipe(MAP, best, Noise::Local, Sky::Match(12, 9, 0.1)).no_camera()),
-                ("4x4 0.4, match 8x6 .1", recipe(Scale::Map(4, 4, 0.4), best, Noise::Local, Sky::Match(8, 6, 0.1)).no_camera()),
-                ("6x5 0.2, match 8x6 .1", recipe(Scale::Map(6, 5, 0.2), best, Noise::Local, Sky::Match(8, 6, 0.1)).no_camera()),
-                ("8x6 0.4, match 8x6 .1", recipe(Scale::Map(8, 6, 0.4), best, Noise::Local, Sky::Match(8, 6, 0.1)).no_camera()),
-                ("12x9 0.2, match 8x6 .1", recipe(Scale::Map(12, 9, 0.2), best, Noise::Local, Sky::Match(8, 6, 0.1)).no_camera()),
-                ("exact map, match 8x6 .1", recipe(Scale::Truth, best, Noise::Local, Sky::Match(8, 6, 0.1)).no_camera()),
-                ("exact map, exact sky", recipe(Scale::Truth, best, Noise::Local, Sky::Truth)),
+                ("today's formulas, no camera sky", recipe(Scale::Today, Width::Today, Noise::Frame, OLD).camera(Camera::Never)),
+                ("scale in sensor units", recipe(Scale::Frame, width, Noise::Frame, OLD).camera(Camera::Never)),
+                ("map 4x4 0.4, match", map(Scale::Map(4, 4, 0.4), MATCH)),
+                ("map 8x6 0.2, match", map(Scale::Map(8, 6, 0.2), MATCH)),
+                ("map 8x6 0.4, match", map(MAP, MATCH)),
+                ("map 12x9 0.2, match", map(Scale::Map(12, 9, 0.2), MATCH)),
+                ("map 8x6 0.4, cubic sky", map(MAP, OLD)),
+                ("map 8x6 0.4, match 0.2", map(MAP, Sky::Match(8, 6, 0.2))),
+                ("map 8x6 0.4, frame weight", recipe(MAP, width, Noise::Frame, MATCH).camera(Camera::Never)),
+                ("exact map, match", map(Scale::Truth, MATCH)),
+                ("exact map, exact sky", recipe(Scale::Truth, width, Noise::Local, Sky::Truth)),
             ] {
                 run.new_row(label, &s, &r);
             }
@@ -225,43 +209,47 @@ fn clouds(seeds: u64) {
     }
 }
 
-/// Dark ground in the frame.
+/// Dark ground in the frame, without and with lens shading.
 fn landscape(seeds: u64) {
-    let mut run = Run::new(Sampling::Interpolate);
-    for seed in 0..seeds {
-        run.next_session();
-        let scene = move |_| {
-            let mut s = phone(if seed == 0 { 46 } else { 400 + seed }).with_ground();
-            s.satellite_rate = 0.3;
-            s
-        };
-        let mut s = Session::new(&scene, 60);
-        run.old(&mut s);
-        let (truth, found) = (ground::exact(&s), ground::detect(&s));
-        let (hit, lost) = ground::compare(&found, &truth);
-        println!("seed {seed}: {:.1}% of the ground cells found, {:.1}% of the sky cells lost", hit * 100.0, lost * 100.0);
-        let old = || recipe(Scale::Frame, Width::Best, Noise::Frame, OLD);
-        let new = || recipe(Scale::Frame, Width::Best, Noise::Frame, MATCH).no_camera();
-        for (label, r) in [
-            ("cubic", old()),
-            ("cubic, no camera sky", old().no_camera()),
-            ("cubic, true cells", old().with_ground(&truth)),
-            ("cubic, true cells, no camera", old().with_ground(&truth).no_camera()),
-            ("the same, true pixels hidden", old().with_ground(&truth).no_camera().hide(ground::exact_pixels(&s))),
-            ("cubic, found cells, no camera", old().with_ground(&found).no_camera()),
-            ("the same, found cells hidden", old().with_ground(&found).no_camera().hide(ground::pixels(&s, &found))),
-            ("match, no mask", new()),
-            ("match, true cells + pixels", new().with_ground(&truth).hide(ground::exact_pixels(&s))),
-            ("match, found cells hidden", new().with_ground(&found).hide(ground::pixels(&s, &found))),
-        ] {
-            run.new_row(label, &s, &r);
+    for shaded in [false, true] {
+        let mut run = Run::new(Sampling::Interpolate);
+        for seed in 0..seeds {
+            run.next_session();
+            let scene = move |_| {
+                let id = if seed == 0 { 46 } else { 400 + seed };
+                let s = if shaded { Scene::real_phone(1024, 768, 1500, id) } else { phone(id) };
+                let mut s = s.with_ground();
+                s.satellite_rate = 0.3;
+                s
+            };
+            let mut s = Session::new(&scene, 40);
+            run.old(&mut s);
+            let (truth, found) = (ground::exact(&s), ground::detect(&s));
+            let (hit, lost) = ground::compare(&found, &truth);
+            println!("seed {seed}: {:.1}% of the ground cells found, {:.1}% of the sky cells lost", hit * 100.0, lost * 100.0);
+            let old = || recipe(Scale::Frame, Width::Best, Noise::Frame, OLD);
+            let hidden = || ground::exact_pixels(&s);
+            for (label, r) in [
+                ("cubic, camera sky never", old().camera(Camera::Never)),
+                ("cubic, always, true cells", old().with_ground(&truth)),
+                ("cubic, above 10 %, no mask", old().camera(Camera::Strong)),
+                ("cubic, above 10 %, true cells", old().camera(Camera::Strong).with_ground(&truth)),
+                ("cubic, above 10 %, found cells", old().camera(Camera::Strong).with_ground(&found)),
+                ("final, no mask", best()),
+                ("final, true cells and pixels", best().with_ground(&truth).hide(hidden())),
+                ("final, found cells", best().with_ground(&found)),
+                ("final, found cells hidden", best().with_ground(&found).hide(ground::pixels(&s, &found))),
+            ] {
+                run.new_row(label, &s, &r);
+            }
         }
+        let name = if shaded { "landscape with lens shading" } else { "landscape" };
+        run.table.print(&format!("{name}, interpolate, 40 frames"), false);
     }
-    run.table.print("landscape, interpolate, 60 frames", false);
 }
 
 /// Is a bad frame better than no frame?
-fn select(seeds: u64) {
+fn select(seeds: u64, only: &str) {
     // (name, star width, transparency, sky level) of the bad frames, and how many of 5 are bad.
     let cases = [
         ("blur 1.5x, 1 of 5", 1.5, 1.0, 1.0, 1),
@@ -273,7 +261,7 @@ fn select(seeds: u64) {
         ("T 0.2, sky 2x, 3 of 5", 1.0, 0.2, 2.0, 3),
         ("T 0.6, sky 1x, 3 of 5", 1.0, 0.6, 1.0, 3),
     ];
-    for (name, blur, t, sky, of) in cases {
+    for (name, blur, t, sky, of) in cases.into_iter().filter(|c| c.0.contains(only)) {
         let bad = |i: usize| i % 5 < of;
         let mut run = Run::new(Sampling::Interpolate);
         for seed in 0..seeds {
@@ -298,7 +286,7 @@ fn select(seeds: u64) {
                 ("all, today's width factor", Width::Today, false),
                 ("all, 2/(1+(f/f0)^2)", Width::Best, false),
             ] {
-                run.new_row(label, &s, &recipe(Scale::Frame, width, Noise::Frame, OLD).no_camera().without(without(drop)));
+                run.new_row(label, &s, &recipe(Scale::Frame, width, Noise::Frame, OLD).camera(Camera::Never).without(without(drop)));
             }
         }
         run.table.print(&format!("{name}, interpolate, 40 frames"), false);
@@ -306,14 +294,14 @@ fn select(seeds: u64) {
 }
 
 /// Exposure brackets and saturated stars.
-fn brackets(seeds: u64) {
+fn brackets(seeds: u64, only: &str) {
     let cases: [(&str, &[f32], usize); 4] = [
         ("single exposure", &[], 40),
         ("1, 0.25", &[1.0, 0.25], 40),
         ("1, 1, 1, 0.25", &[1.0, 1.0, 1.0, 0.25], 40),
         ("1, 0.25, 0.06", &[1.0, 0.25, 0.06], 60),
     ];
-    for (name, steps, count) in cases {
+    for (name, steps, count) in cases.into_iter().filter(|c| c.0.contains(only)) {
         let mut runs = [Run::new(Sampling::Drizzle), Run::new(Sampling::Interpolate)];
         for seed in 0..seeds {
             let scene = |_| {
@@ -323,7 +311,7 @@ fn brackets(seeds: u64) {
             };
             let mut s = Session::new(&scene, count);
             println!("{name}, seed {seed}: {}, poses for {}", accepted(&s), s.p.plan.accepted());
-            let r = recipe(Scale::Frame, Width::Best, Noise::Frame, OLD).no_camera();
+            let r = recipe(Scale::Frame, Width::Best, Noise::Frame, OLD).camera(Camera::Never);
             let long: Vec<bool> = s.exposure.iter().map(|e| *e < 0.9).collect();
             let m = Model::build(&s, &r);
             for k in [0.25, 0.06] {
@@ -344,11 +332,8 @@ fn brackets(seeds: u64) {
                 run.new_with("long frames only", &s, &r.clone().without(long.clone()), Clip::Keep);
                 run.new_with("all, saturated samples count", &s, &r, Clip::Keep);
                 run.new_with("saturated samples missing", &s, &r, Clip::Near(0.0));
-                run.new_with("and 1 px around", &s, &r, Clip::Near(1.0));
                 run.new_with("and 2.3 px around", &s, &r, Clip::Near(2.3));
-                run.new_with("group rule, 0 px", &s, &r, Clip::Group(0.0));
                 run.new_with("group rule, 1.5 px", &s, &r, Clip::Group(1.5));
-                run.new_with("group rule, 2.3 px", &s, &r, Clip::Group(2.3));
             }
         }
         for (run, mode) in runs.iter().zip(["drizzle", "interpolate"]) {
@@ -357,19 +342,56 @@ fn brackets(seeds: u64) {
     }
 }
 
+/// The recommended design on the scenes of the bench, with other seeds too.
+fn finale(seeds: u64, only: &str) {
+    for (index, (name, _, count)) in astro_lab::scenes().into_iter().enumerate().filter(|c| c.1.0.contains(only)) {
+        let mut runs = [Run::new(Sampling::Drizzle), Run::new(Sampling::Interpolate)];
+        for seed in 0..seeds {
+            let make = |_| {
+                let mut s = astro_lab::scenes().swap_remove(index).1;
+                if seed > 0 {
+                    // The same kind of scene with other stars.
+                    let id = 700 + 10 * index as u64 + seed;
+                    let mut other = match name {
+                        "tracked" => Scene::tracked(1024, 768, 1200, id),
+                        "smooth-raw" => Scene::real_phone(1024, 768, 1500, id),
+                        _ => phone(id),
+                    };
+                    (other.satellite_rate, other.satellite_level) = (s.satellite_rate, s.satellite_level);
+                    (other.haze, other.seeing, other.ground) = (s.haze, s.seeing, s.ground.take());
+                    s = other;
+                }
+                s
+            };
+            let mut s = Session::new(&make, count);
+            let found = ground::detect(&s);
+            for run in &mut runs {
+                run.next_session();
+                run.old(&mut s);
+                run.new_row("final", &s, &best().with_ground(&found));
+            }
+        }
+        for (run, mode) in runs.iter().zip(["drizzle", "interpolate"]) {
+            run.table.print(&format!("{name}, {mode}, {count} frames"), false);
+        }
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let what = args.next().unwrap_or_default();
+    // Only cases whose name contains the third argument.
+    let only = std::env::args().nth(3).unwrap_or_default();
     let seeds = args.next().and_then(|v| v.parse().ok()).unwrap_or(3);
     match what.as_str() {
         "theory" => theory::run(),
-        "phone" => steady(seeds),
-        "camera" => camera_sky(seeds),
+        "camera" => camera_sky(seeds, &only),
         "sky" => landscape(seeds),
-        "select" => select(seeds),
-        "brackets" => brackets(seeds),
-        "weights" => weights(seeds),
+        "select" => select(seeds, &only),
+        "brackets" => brackets(seeds, &only),
+        "final" => finale(seeds, &only),
+        "weights" => weights(seeds, &only),
         "cloud" => clouds(seeds),
-        _ => println!("Experiments: theory, weights, cloud, sky, select, brackets, final"),
+        _ => println!("Experiments: theory, weights, cloud, camera, sky, select, brackets, final"),
     }
 }

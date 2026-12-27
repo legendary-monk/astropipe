@@ -44,15 +44,16 @@ pub fn visit(
             .map(|i| Corner::new(plan, &sky, place, noise, frame, [(i * BLOCK) as f64, y as f64]))
             .collect()
     };
-    let mut top = corners(y0);
-    for by in (y0..y1).step_by(BLOCK) {
+    // The blocks keep their place in the picture, wherever the rows start.
+    let mut top = corners(y0 / BLOCK * BLOCK);
+    for by in (y0 / BLOCK * BLOCK..y1).step_by(BLOCK) {
         let low = corners(by + BLOCK);
         for (bx, (upper, lower)) in top.windows(2).zip(low.windows(2)).enumerate() {
             let (Some(a), Some(b), Some(c), Some(d)) = (&upper[0], &upper[1], &lower[0], &lower[1]) else {
                 continue;
             };
             let x0 = bx * BLOCK;
-            for y in by..(by + BLOCK).min(y1) {
+            for y in by.max(y0)..(by + BLOCK).min(y1) {
                 let t = (y - by) as f32 / BLOCK as f32;
                 let mix = |p: f32, q: f32| p + (q - p) * t;
                 let left: [f32; 5] = std::array::from_fn(|i| mix(a.at[i], c.at[i]));
@@ -112,14 +113,7 @@ struct Corner {
 }
 
 impl Corner {
-    fn new(
-        plan: &Plan,
-        sky: &SkyMap,
-        place: &Placement,
-        noise: &Noise,
-        frame: &Frame,
-        at: [f64; 2],
-    ) -> Option<Corner> {
+    fn new(plan: &Plan, sky: &SkyMap, place: &Placement, noise: &Noise, frame: &Frame, at: [f64; 2]) -> Option<Corner> {
         let p = place.pose.map(&plan.camera, at)?;
         let level = |c: usize| level(plan, sky, place, frame, c, at, p);
         let local = |c: usize| frame.source.transmission(c, p[0], p[1]) as f32;
@@ -137,15 +131,7 @@ fn sky_level(sky: &SkyMap, place: &Placement, frame: &Frame, c: usize, p: [f64; 
 }
 
 /// Value to subtract from the scaled frame at frame position `p`, output position `at`.
-pub fn level(
-    plan: &Plan,
-    sky: &SkyMap,
-    place: &Placement,
-    frame: &Frame,
-    c: usize,
-    at: [f64; 2],
-    p: [f64; 2],
-) -> f32 {
+pub fn level(plan: &Plan, sky: &SkyMap, place: &Placement, frame: &Frame, c: usize, at: [f64; 2], p: [f64; 2]) -> f32 {
     let u = |p: f64, n: usize| (2.0 * p / n as f64 - 1.0).clamp(-1.1, 1.1);
     let common = plan.gradient[c].at(u(at[0], frame.width), u(at[1], frame.height));
     sky_level(sky, place, frame, c, p) * place.scale - common as f32
