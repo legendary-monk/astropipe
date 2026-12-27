@@ -257,6 +257,9 @@ function progress(p: Progress) {
   $<HTMLProgressElement>("bar").value = share;
   $("left").textContent = p.minutesLeft === null || p.step === "finish" ? "" : `${minutes(p.minutesLeft).replace(/^./, (c) => c.toUpperCase())} left`;
   listRejected($("rejects"), p.rejected);
+  const tip = state.session?.summary.advice;
+  $("advice").hidden = !tip;
+  $("advice").textContent = tip ?? "";
 }
 
 async function work(action: (r: Runner) => Promise<void>) {
@@ -338,8 +341,9 @@ function describe(r: Result) {
   const s = r.summary;
   const exposure = s.exposure >= 60 ? `, ${plural(Math.round(s.exposure / 60), "minute")} of light` : "";
   $("facts").textContent = `${r.imported ? `${r.imported}, ${r.width} x ${r.height} pixels.` : `${NAMES[s.mode ?? "sky"]}Made from ${s.used} of ${plural(s.selected, "photo")}${exposure}.`} The editor shows a reduced copy. Saved files have the full size.`;
-  $("note").hidden = !s.note;
-  $("note").textContent = s.note ?? "";
+  const notes = [s.note, s.advice].filter(Boolean).join(" ");
+  $("note").hidden = !notes;
+  $("note").textContent = notes;
   listRejected($("result-rejects"), s.rejected);
   const facts = localStorage.getItem("report");
   $("tech").hidden = !facts || !!r.imported;

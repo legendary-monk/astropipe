@@ -567,12 +567,11 @@ fn bytes<T: Plain>(v: &mut [T]) -> &mut [u8] {
 }
 
 impl Job {
-    /// Path of the sky: where each photo sees the centre of the picture, against the photo that sets the
-    /// geometry. Nothing for a photo that is not in the stack.
-    pub fn path(&self) -> Vec<Option<[f64; 2]>> {
+    /// Path of the sky: the distance from the place `at` in the picture to the place where each photo
+    /// sees it. Nothing for a photo that is not in the stack.
+    pub fn path(&self, at: [f64; 2]) -> Vec<Option<[f64; 2]>> {
         let plan = &self.plan;
-        let middle = [plan.width as f64 / 2.0, plan.height as f64 / 2.0];
-        let place = |p: &Placement| p.pose.map(&plan.camera, middle).map(|p| [p[0] - middle[0], p[1] - middle[1]]);
+        let place = |p: &Placement| p.pose.map(&plan.camera, at).map(|p| [p[0] - at[0], p[1] - at[1]]);
         plan.frames.iter().map(|f| f.as_ref().ok().and_then(place)).collect()
     }
 

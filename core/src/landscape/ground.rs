@@ -197,7 +197,7 @@ impl Ground {
                 let sky = [0, 1, 2].map(|c| level[c].at(x0, y));
                 for (x, cell) in row.iter().enumerate().skip(x0).take(step) {
                     let c = colour(x);
-                    block.sum[c] += value(cell) - sky[c] + stars.map_or(0.0, |s| s[x]);
+                    block.sum[c] += value(cell) - sky[c] + stars.map_or(0.0, |s| s[x].max(0.0));
                     block.count[c] += 1.0;
                 }
                 let x = x0 + usize::from(colour(x0) != 1);

@@ -1,6 +1,8 @@
 // Saved state in the private storage of the browser. One unfinished session and one result.
 import type { Finished } from "./worker";
 
+import type { Guide } from "./insight";
+
 export type FileId = { name: string; size: number };
 export type Rejected = { name: string; reason: string };
 
@@ -53,6 +55,8 @@ export type Summary = {
   note?: string;
   selected: number;
   used: number;
+  /** One sentence for the next night. */
+  advice?: string;
   /** Total exposure time of the used photos in seconds. */
   exposure: number;
   rejected: Rejected[];
@@ -79,6 +83,8 @@ export type Session = {
   settings: Settings;
   measured: Measured;
   photos: Photo[];
+  /** What the live view watches. */
+  guide?: Guide;
   /** The picture that this stack replaces. Its edits stay. */
   from?: string;
 };

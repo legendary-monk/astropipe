@@ -101,10 +101,10 @@ pub fn covered_area(job: &str, cover: &[f32]) -> Outcome<String> {
     json(&parse::<Job>(job)?.area(cover))
 }
 
-/// Path of the sky: two numbers for each photo, see [`Job::path`]. NaN without a place in the stack.
+/// Path of the sky at a place in the picture: two numbers for each photo, see [`Job::path`]. NaN without a place in the stack.
 #[wasm_bindgen]
-pub fn sky_path(job: &str) -> Outcome<Vec<f64>> {
-    Ok(parse::<Job>(job)?.path().into_iter().flat_map(|p| p.unwrap_or([f64::NAN; 2])).collect())
+pub fn sky_path(job: &str, x: f64, y: f64) -> Outcome<Vec<f64>> {
+    Ok(parse::<Job>(job)?.path([x, y]).into_iter().flat_map(|p| p.unwrap_or([f64::NAN; 2])).collect())
 }
 
 /// Joins calibration photos of all kinds.

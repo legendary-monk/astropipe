@@ -22,6 +22,9 @@ const COLUMNS: Column[] = [
   { key: "weight", label: "Weight", of: (p) => (p.out && !p.weight ? NaN : p.weight), text: percent(0), bad: "low" },
 ];
 
+/** The value of a photo, or none for a file that could not be measured. */
+const value = (c: Column, p: Photo) => (p.width ? c.of(p) : NaN);
+
 /** What the user chooses in the table. */
 export type Choice = {
   /** Photos that the user leaves out. */
@@ -47,6 +50,7 @@ export class PhotoTable {
   private scope = element("canvas");
   private title = element("p", { className: "dim" });
   private number = element("output", { id: "worst" });
+  private rule = element("span");
   private say = element("p", { className: "scope-say" });
 
   /** `done` runs when the table closes, `stack` when the user wants a new stack now. */
@@ -71,7 +75,7 @@ export class PhotoTable {
       row("hd", element("h2", { textContent: "Photos" }), this.title, button({ icon: "close", label: "Close table", className: "b sq bare" }, () => this.box.close())),
       row("scope", this.scope, this.say),
       table,
-      row("ft", row("worst", element("span", { textContent: "Leave out the worst" }), less, this.number, more), all, go),
+      row("ft", row("worst", this.rule, less, this.number, more), all, go),
     );
     this.list.onpointerdown = (e) => this.paint(e);
     this.dragLimit();
@@ -147,7 +151,7 @@ export class PhotoTable {
     };
     const r = row("line", row("", element("label", { className: "tick" }, input)), row("", name),
       ...COLUMNS.map((c) => {
-        const v = c.of(p), cell = element("span", { className: "v", textContent: Number.isFinite(v) && (v || c.key === "stars") ? c.text(v) : "" });
+        const v = value(c, p), cell = element("span", { className: "v", textContent: Number.isFinite(v) ? c.text(v) : "" });
         cell.dataset.key = c.key;
         return cell;
       }),
@@ -196,8 +200,8 @@ export class PhotoTable {
 
   /** Photos that the limit can leave out, the worst one first. */
   private worst(): number[] {
-    const { of, bad } = this.by, sign = bad === "low" ? 1 : -1;
-    const own = this.photos.map((p, i) => [i, of(p)] as const).filter(([i, v]) => this.free(i) && !this.before.has(i) && Number.isFinite(v));
+    const sign = this.by.bad === "low" ? 1 : -1;
+    const own = this.photos.map((p, i) => [i, value(this.by, p)] as const).filter(([i, v]) => this.free(i) && !this.before.has(i) && Number.isFinite(v));
     return own.sort((a, b) => sign * (a[1] - b[1])).map(([i]) => i);
   }
 
@@ -252,7 +256,7 @@ export class PhotoTable {
   }
 
   private sort() {
-    const order = this.photos.map((_, i) => i), v = (i: number) => this.by.of(this.photos[i]!);
+    const order = this.photos.map((_, i) => i), v = (i: number) => value(this.by, this.photos[i]!);
     if (this.sorted) order.sort((a, b) => (Number.isFinite(v(b)) ? 1 : 0) - (Number.isFinite(v(a)) ? 1 : 0) || v(a) - v(b));
     if (this.sorted ? !this.upward : this.upward) order.reverse();
     this.list.replaceChildren(...order.map((i) => this.rows[i]!));
@@ -284,14 +288,15 @@ export class PhotoTable {
 
   private draw() {
     if (!this.box.open) return;
-    const marks = (c: Column) => this.photos.map((p, i) => ({ value: c.of(p), tone: this.off(i) ? ("flag" as const) : c === this.by && this.chosen >= 0 && i !== this.chosen ? ("dim" as const) : ("lit" as const) }));
+    const marks = (c: Column) => this.photos.map((p, i) => ({ value: value(c, p), tone: this.off(i) ? ("flag" as const) : c === this.by && this.chosen >= 0 && i !== this.chosen ? ("dim" as const) : ("lit" as const) }));
     for (const c of COLUMNS) {
       const own = this.photos.filter((p) => !p.out || p.out === BY_YOU).map(c.of);
       lane(this.heads.get(c.key)!.querySelector("canvas")!, marks(c), range(own));
     }
     lane(this.scope, marks(this.by), this.span, { limit: this.limit, at: this.chosen });
     const p = this.photos[this.chosen];
-    const { label, of, text, bad } = this.by, v = p && of(p);
+    const { label, text, bad } = this.by, v = p && value(this.by, p);
+    this.rule.textContent = `Leave out the worst by ${label.toLowerCase()}`;
     this.say.textContent = p ? `${p.name}: ${label.toLowerCase()} ${Number.isFinite(v) ? text(v!) : "unknown"}` : `${label}. Drag the line: photos ${bad === "low" ? "below" : "above"} it are left out`;
   }
 }

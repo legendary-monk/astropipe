@@ -10,8 +10,8 @@ type Follow = NonNullable<Settings["follow"]>;
 export type Preview = { image: HTMLCanvasElement | ImageBitmap; toPhoto(x: number, y: number): [number, number] };
 export type PhotoPreview = (file: File, index: number) => Promise<Preview>;
 
-/** Longest side of the photos on this screen. */
-const SIDE = 1600;
+/** Longest side of the photos that the worker reads. Four pixels make one on the screen. */
+const SIDE = 2400;
 const ZOOM = 6, LOUPE = 148;
 
 /** Reads a photo with a worker of its own, so its memory is free again after closing. */
@@ -19,7 +19,14 @@ export const photoPreview: PhotoPreview = async (file) => {
   const worker = new Remote();
   try {
     const bytes = await worker.call("show", file, SIDE);
-    const [width, height, step] = new Float32Array(bytes, 0, 3) as unknown as [number, number, number], rgb = new Float32Array(bytes, 12);
+    const [wide, high, block] = new Float32Array(bytes, 0, 3) as unknown as [number, number, number], raw = new Float32Array(bytes, 12);
+    const [width, height, step] = [wide >> 1, high >> 1, 2 * block], rgb = new Float32Array(width * height * 3);
+    for (let y = 0, i = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const at = 6 * (y * wide + x), below = at + 3 * wide;
+        for (let c = 0; c < 3; c++) rgb[i++] = (raw[at + c]! + raw[at + 3 + c]! + raw[below + c]! + raw[below + 3 + c]!) / 4;
+      }
+    }
     // The middle value is the sky. Half of the pixels are closer to it than 0.67 times the noise.
     const some = (c: number) => Float32Array.from({ length: 4000 }, (_, i) => rgb[Math.floor((i * width * height) / 4000) * 3 + c]!).sort();
     const sky = [0, 1, 2].map((c) => some(c)[2000]!), noise = (some(1)[3000]! - some(1)[1000]!) / 1.35;
@@ -142,7 +149,6 @@ class Side {
     ring(c, x, y, 13 * k, 1.5 * k);
     loupe.width = loupe.height = LOUPE * devicePixelRatio;
     const g = loupe.getContext("2d")!, part = LOUPE / ZOOM * k;
-    g.imageSmoothingEnabled = false;
     g.drawImage(preview.image, x - part / 2, y - part / 2, part, part, 0, 0, loupe.width, loupe.height);
     ring(g, loupe.width / 2, loupe.height / 2, 11 * devicePixelRatio, 1.25 * devicePixelRatio);
     // The loupe leaves the corner of the mark.

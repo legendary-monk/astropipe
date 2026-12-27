@@ -61,6 +61,9 @@ input[type="file"]:focus-visible + label { outline: 2px solid var(--lit); outlin
 input[type="file"]:disabled + label { opacity: .5; cursor: default; }
 summary { min-height: var(--h); line-height: var(--h); cursor: pointer; }
 input[type="radio"], input[type="checkbox"] { flex: none; accent-color: var(--lit); }
+input[type="radio"] { appearance: none; border: 1.5px solid var(--dim); border-radius: 50%; }
+input[type="radio"]:checked { border-color: var(--lit); background: radial-gradient(var(--lit) 0 45%, #0000 52%); }
+input[type="radio"]:disabled { opacity: .35; }
 .dim { color: var(--dim); }
 .flag { color: var(--flag); }
 .red { color: var(--red); }
@@ -129,12 +132,13 @@ input[type="range"]:disabled { opacity: .4; cursor: default; }
 
 /* ------------------------------------------------------------------ start page and live view */
 /* The picture stands at the same place in both. Instruments stand below it and beside it. */
-.bench { --under: 224px; display: grid; grid-template-columns: auto minmax(290px, 360px); gap: 0 36px; justify-content: center; min-height: 100vh; min-height: 100dvh; padding: 20px; }
-.object { width: min(100vw - 366px, (100dvh - 40px - var(--under)) * var(--shape)); }
+.bench { --under: 190px; display: grid; grid-template-columns: auto minmax(280px, 380px); gap: 0 28px; justify-content: center; min-height: 100vh; min-height: 100dvh; padding: 14px; }
+.object { width: min(100vw - 336px, (100dvh - 28px - var(--under)) * var(--shape)); }
 .frame { position: relative; width: 100%; aspect-ratio: var(--shape); overflow: hidden; }
 /* Corners of the picture before there is one. */
 .frame::before { content: ""; position: absolute; inset: 0; z-index: -1; background: conic-gradient(from 90deg at 1px 1px, #0000 90deg, var(--mark) 0) 0 0 / calc(100% - 1px) calc(100% - 1px); -webkit-mask: conic-gradient(from 90deg at 24px 24px, #0000 90deg, #000 0) -12px -12px / calc(100%) calc(100%); mask: conic-gradient(from 90deg at 24px 24px, #0000 90deg, #000 0) -12px -12px; }
 .frame :is(canvas, img) { display: block; width: 100%; height: 100%; object-fit: cover; }
+.frame #callouts { position: absolute; inset: 0; pointer-events: none; }
 #last { display: block; width: 100%; height: 100%; }
 .dropping .frame { outline: 2px solid var(--lit); outline-offset: 4px; }
 .column { display: flex; flex-direction: column; align-items: stretch; min-width: 0; }
@@ -173,18 +177,19 @@ progress::-moz-progress-bar { background: var(--lit); }
 #scale { position: relative; padding-top: 5px; cursor: crosshair; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
 #scale canvas { display: block; width: 100%; }
 #ticks { height: 14px; }
-.lane { position: relative; margin-top: 7px; line-height: 1.25; }
+.lane { position: relative; margin-top: 5px; line-height: 1.2; }
 .lane p { color: var(--dim); font-size: 14.5px; }
 .lane b, .gauge b { color: var(--lit); font-weight: var(--normal); }
 .lane b { margin-left: 5px; }
-.lane canvas { height: 36px; }
+.lane canvas { height: 25px; }
 #needle { position: absolute; top: 0; bottom: 24px; left: -.5px; width: 1px; background: #ffffff59; pointer-events: none; transition: transform .2s ease-out; }
 #needle::before { content: ""; position: absolute; top: 0; left: -6px; width: 13px; height: 8px; background: var(--lit); clip-path: var(--index); }
 #needle.held { background: var(--lit); transition: none; }
 .ends { display: flex; justify-content: space-between; gap: 12px; margin-top: 7px; min-height: 1.25em; color: var(--dim); font-size: 14.5px; line-height: 1.25; white-space: nowrap; }
 .ends #photo { overflow: hidden; text-overflow: ellipsis; color: var(--text); }
 .ends #photo.flag { color: var(--flag); }
-.gauge { position: relative; margin-top: 26px; }
+#advice { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); font-size: 15px; line-height: 1.4; }
+.gauge { position: relative; margin-top: 24px; }
 .gauge figcaption { display: flex; justify-content: space-between; margin-bottom: 8px; }
 .gauge canvas { display: block; width: 100%; height: clamp(110px, 19vh, 180px); }
 #drift-size { position: absolute; bottom: -2px; color: var(--dim); font-size: 14px; }
@@ -194,16 +199,16 @@ progress::-moz-progress-bar { background: var(--lit); }
 #work .quiet { margin: 18px 0 12px; }
 @media (min-width: 1360px) and (pointer: fine) {
   .bench { gap: 0 56px; padding: 28px; }
-  .object { width: min(100vw - 472px, (100dvh - 56px - var(--under)) * var(--shape)); }
+  .object { width: min(100vw - 392px, (100dvh - 56px - var(--under)) * var(--shape)); }
 }
 @media (max-width: 900px), (max-aspect-ratio: 1/1) {
   .bench { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; gap: 22px 0; padding: 16px 16px 24px; }
-  .object { width: min(100%, 60dvh * var(--shape)); }
+  .object { width: min(100%, 56dvh * var(--shape)); }
   .column { width: 100%; }
   #work .column { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(3, auto) auto auto auto 1fr; gap: 0 28px; }
   #work .column > :not(.gauge) { grid-column: 1 / -1; }
   #work .gauge { margin-top: 20px; }
-  .gauge canvas { height: clamp(84px, 14vh, 180px); }
+  .gauge canvas { height: clamp(84px, 10.5vh, 180px); }
   #stop { align-self: end; }
 }
 @media (max-width: 640px) {
@@ -213,6 +218,8 @@ progress::-moz-progress-bar { background: var(--lit); }
   .lane canvas { height: 26px; }
   #work .column { gap: 0 20px; }
   #work .quiet { margin: 12px 0; }
+  /* The button stays in reach when the page is longer than the screen. */
+  #work #stop { position: sticky; bottom: 12px; }
   .gauge figcaption { flex-direction: column; margin-bottom: 4px; line-height: 1.3; }
   .gauge figcaption b { min-height: 1.3em; }
   #back { flex-wrap: wrap; }

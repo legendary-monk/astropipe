@@ -1,23 +1,25 @@
 // Runs one session: measure all photos, align, stack in two passes, finish.
 import { Remote, WorkerError } from "./rpc";
 import { VERSION, readFile, removeFiles, saveState, tidy, writeFile } from "./store";
+import { advice, guide, lonelyStar } from "./insight";
+import type { Guide } from "./insight";
 import type { FileId, Measured, Mode, Photo, Rejected, Session, Settings, State } from "./store";
 
 export type Step = "calibrate" | "measure" | "align" | "stack" | "clean" | "finish";
 export type Progress = { step: Step; done: number; total: number; minutesLeft: number | null; rejected: Rejected[] };
 
 /** A small picture for the screen: three values for each pixel, sky level at zero, colours of the camera. */
-export type Small = { width: number; height: number; rgb: Float32Array; /** Noise of one photo. */ noise: number; colour: Colour };
+export type Small = { width: number; height: number; rgb: Float32Array; /** Noise of one photo. */ noise: number; colour: Colour; /** Difference of two pixels in each block. */ grain?: Float32Array };
 /** How the camera sees colours. */
 export type Colour = { wb: number[]; to_srgb: number[][] | null };
 /** The screen that follows the work. All values are measured, nothing is an animation. */
 export type Watch = {
   /** The work starts with this number of photos. */
   begin(count: number): void;
-  /** Photo `i` is measured. `stars` are positions from 0 to 1, brightest first. */
-  measured(i: number, photo: Photo, small?: Small, stars?: [number, number][]): void;
+  /** Photo `i` is measured. `stars` are positions from 0 to 1, and `star` is one of them with a value. */
+  measured(i: number, photo: Photo, small?: Small, stars?: [number, number][], star?: [number, number]): void;
   /** The photos are aligned. `path` has the position of the sky in each photo, in pixels. */
-  planned(photos: Photo[], path: Float64Array, order: number[]): void;
+  planned(photos: Photo[], path: Float64Array, order: number[], guide: Guide | undefined, trails: boolean): void;
   /** `done` photos of the order are in the stack, in the first or second pass. */
   stacked(done: number, second: boolean): void;
   /** The unfinished stack of `done` photos, with its noise. */
@@ -25,7 +27,7 @@ export type Watch = {
 };
 
 export type Calibrator = { kind: "dark" | "bias" | "flat"; file: File };
-type Analysis = {
+export type Analysis = {
   width: number;
   height: number;
   fwhm: number;
@@ -34,7 +36,9 @@ type Analysis = {
   stars: [number, number, number, number, number][];
   sky: number[];
   noise: number[];
-  source: Colour & { meta: { exposure_s: number | null; taken_at: string | null; black: number; white: number; shading: boolean } };
+  /** Variance of the sensor in the dark, and its growth with the light, per channel. */
+  grain?: { dark: number; gain: number }[];
+  source: Colour & { meta: { developed?: boolean; exposure_s: number | null; taken_at: string | null; black: number; white: number; shading: boolean } };
 };
 type Job = {
   mode: Mode;
@@ -185,13 +189,16 @@ export class Runner {
           const { analysis, small } = await worker.call("measure", files[i]!, i, files.length, see ? SMALL : undefined);
           analyses[i] = analysis;
           const a = JSON.parse(analysis) as Analysis;
-          this.watch.measured(i, facts(files[i]!.name, a), small && single(small, a), a.stars.slice(0, 60).map(([x, y]) => [x / a.width, y / a.height]));
+          const at = ([x, y]: number[]): [number, number] => [x! / a.width, y! / a.height], one = lonelyStar(a);
+          this.watch.measured(i, facts(files[i]!.name, a), small && single(small, a), a.stars.slice(0, 60).map(at), one && at(one));
         } catch (e) {
           if (this.stopped) throw e;
           // Each crash costs memory in the worker.
           if (e instanceof WorkerError && e.crash && ++crashes > 4) {
             throw new Error(`The decoder crashed on several files, for example ${files[i]!.name}. This photo format is not supported yet.`);
           }
+          // The next photo shows itself instead.
+          this.due = 0;
           rejected.push({ name: files[i]!.name, reason: UNREADABLE });
           this.watch.measured(i, { ...facts(files[i]!.name, null), out: UNREADABLE });
         }
@@ -255,6 +262,15 @@ export class Runner {
     const session: Session = {
       version: VERSION, dir, files: used, reference: plan.reference, prune: false, done: 0, slot: null, running: true, summary, settings, measured, photos, from,
     };
+    const tip = advice(analyses);
+    if (tip) summary.advice = tip;
+    const star = lonelyStar(analyses[plan.reference]!);
+    if (star) {
+      // The picture can lie a little beside the photo that sets the geometry.
+      const beside = (await chief.call("skyPath", text, ...star)).slice(2 * plan.reference);
+      const [x, y] = [star[0] - beside[0]!, star[1] - beside[1]!];
+      session.guide = guide(analyses, plan.reference, [x, y], await chief.call("skyPath", text, x, y));
+    }
     summary.seconds = this.lap();
     this.state.session = session;
     delete this.state.measuring;
@@ -282,10 +298,12 @@ export class Runner {
     }
     session.running = true;
     await saveState(this.state);
-    this.watch.planned(session.photos, await this.crew[0]!.call("skyPath", text), session.files.map((f) => f.index));
+    const path = await this.crew[0]!.call("skyPath", text, plan.width / 2, plan.height / 2);
+    this.watch.planned(session.photos, path, session.files.map((f) => f.index), session.guide, mode === "trails");
     this.watch.stacked(session.done, session.prune);
     // Half of a fine grid would be lost on the screen, and its blocks read more memory.
-    const step = Math.max(1, Math.round(Math.max(plan.width, plan.height) / SMALL));
+    // Each block of the ground needs all colours of the sensor.
+    const step = Math.max(mode === "sky" ? 1 : 2, Math.round(Math.max(plan.width, plan.height) / SMALL));
     const typical = plan.frames.flatMap((f) => ("Ok" in f ? [f.Ok.noise[1]!] : [])).sort((a, b) => a - b);
     const look = (prune: boolean, done: number) => void this.look(share, step, plan.source, typical[typical.length >> 1] ?? 0, done, session.files.length, prune);
 
@@ -426,7 +444,7 @@ function single(bytes: ArrayBuffer, { sky, noise, source }: Analysis): Small {
 /** Joins the pieces of the unfinished stack. Also returns its noise: half of the pixels differ less. */
 function joined(parts: Float32Array[], noise: number, colour: Colour): { small: Small; grain: number } {
   const width = parts[0]![1]!, height = parts.reduce((h, p) => h + (p.length - 2) / 4 / width, 0);
-  const rgb = new Float32Array(width * height * 3), grain: number[] = [];
+  const rgb = new Float32Array(width * height * 3), grain: number[] = [], differ = new Float32Array(width * height);
   const every = Math.ceil((width * height) / 9000);
   for (const p of parts) {
     let to = p[0]! * width * 3;
@@ -434,11 +452,12 @@ function joined(parts: Float32Array[], noise: number, colour: Colour): { small: 
       rgb[to++] = p[i]!;
       rgb[to++] = p[i + 1]!;
       rgb[to++] = p[i + 2]!;
+      differ[to / 3 - 1] = p[i + 3]!;
       if (k % every === 0 && Number.isFinite(p[i + 3])) grain.push(Math.abs(p[i + 3]!));
     }
   }
   grain.sort((a, b) => a - b);
-  return { small: { width, height, rgb, noise, colour }, grain: grain[grain.length >> 1] ?? NaN };
+  return { small: { width, height, rgb, noise, colour, grain: differ }, grain: grain[grain.length >> 1] ?? NaN };
 }
 
 /** Finds the photos of an earlier session by name and size. Returns the number of missing photos when

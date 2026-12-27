@@ -84,21 +84,28 @@ fn follows_the_stack() {
 fn shows_the_ground_and_the_trails() {
     let scene = Scene::phone(640, 480, 800, 5).with_ground();
     for mode in [Mode::Landscape, Mode::Trails] {
-        let (job, pieces) = stack(&scene, mode, |_, _, _, _| {});
+        let (job, pieces) = stack(&scene, mode, |job, pieces, pass, n| {
+            let share = if pass == Pass::Add { 0.0 } else { n as f32 / COUNT as f32 };
+            let visits = if pass == Pass::Add { n } else { COUNT };
+            let all: Vec<f32> = glances(job, pieces, 5, visits, share).iter().flat_map(|g| g.values()).collect();
+            let sky: f32 = all[..4 * 128 * 20].chunks(4).map(|p| p[1]).sum::<f32>() / (128.0 * 20.0);
+            assert!(sky.abs() < 0.01, "{mode:?}, {n} photos in {pass:?}: the sky is at {sky}");
+        });
         let all = glances(&job, &pieces, 5, COUNT, 1.0);
         let values: Vec<f32> = all.iter().flat_map(|g| g.values()).collect();
         let green = |x: usize, y: usize| values[(y / 5 * 640usize.div_ceil(5) + x / 5) * 4 + 1];
         assert!(values.chunks(4).all(|p| p[..3].iter().all(|v| v.is_finite())), "{mode:?} has holes");
         // The ground is darker than the sky, whose level is zero.
         assert!(green(320, 470) < green(320, 100) - 1e-4, "{mode:?}");
-        assert_eq!(job.path().len(), COUNT);
+        assert_eq!(job.path([job.plan.width as f64 / 2.0, job.plan.height as f64 / 2.0]).len(), COUNT);
     }
 }
 
 #[test]
 fn knows_the_path_of_the_sky() {
     let (job, _) = stack(&Scene::phone(640, 480, 800, 5), Mode::Sky, |_, _, _, _| {});
-    let path: Vec<[f64; 2]> = job.path().into_iter().flatten().collect();
+    let path: Vec<[f64; 2]> =
+        job.path([job.plan.width as f64 / 2.0, job.plan.height as f64 / 2.0]).into_iter().flatten().collect();
     assert_eq!(path.len(), job.plan.accepted());
     assert!(path[job.plan.reference][0].hypot(path[job.plan.reference][1]) < 0.01);
     let [first, last] = [path[0], path[path.len() - 1]];

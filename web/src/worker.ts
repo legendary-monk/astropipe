@@ -186,7 +186,7 @@ const api = {
     engine.begin(job, defects, new Uint32Array(pieces), total);
     [visits, pruning] = [0, false];
   },
-  skyPath: (job: string): Float64Array => sky_path(job),
+  skyPath: (job: string, x: number, y: number): Float64Array => sky_path(job, x, y),
   /** Small picture of this worker's pieces, the photos in it, and the time that it took. */
   glance(pieces: number[], step: number, share: number): { parts: Float32Array[]; visits: number; ms: number } {
     const began = performance.now();

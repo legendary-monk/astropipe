@@ -64,7 +64,7 @@
 
     <main id="work" class="bench" hidden>
       <section class="object">
-        <div class="frame"><canvas id="live" role="img" aria-label="The picture so far"></canvas></div>
+        <div class="frame"><canvas id="live" role="img" aria-label="The picture so far"></canvas><canvas id="callouts" aria-hidden="true"></canvas></div>
         <div class="under" id="scale" tabindex="0" role="slider" aria-label="Measured values of the photos" aria-valuemin="1" aria-valuemax="1" aria-valuenow="1">
           <canvas id="ticks"></canvas>
           <div class="lane"><p>Star width <b id="now-width"></b></p><canvas id="lane-width"></canvas></div>
@@ -84,6 +84,7 @@
           <summary></summary>
           <ul class="files"></ul>
         </details>
+        <p id="advice" hidden></p>
         <p class="quiet">Keep this page open and the screen on.</p>
         <button class="b tall" id="stop">Stop</button>
       </section>

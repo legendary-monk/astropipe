@@ -247,7 +247,9 @@ export function basePanel(s: Studio): Panel {
       s.update();
     }))), keep);
   });
-  const note = element("p", { className: "dim", textContent: "This picture is as recorded. The grey sliders need the automatic brightness." });
+  // Without the automatic curve these sliders have nothing to work on. A layer then does the same.
+  const instead = element("div", { className: "group" }, element("p", { className: "dim", textContent: "You stretch this picture by hand. Do these as layers after the stretch:" }),
+    row("g2", ...([["stars", "Star size and brightness"], ["nebula", "Nebula and faint detail"], ["core", "Bright cores"], ["colour", "Colour strength"]] as const).map(([kind, text]) => button({ icon: kind, text }, () => s.addLayer(kind)))));
   const sync: (() => void)[] = [];
   const fits = (key: string) => s.has[key as keyof typeof s.has] ?? true;
   const groups = GROUPS.filter((g) => g.tools.some((t) => fits(t.key))).map(({ label, tools }) => element("div", { className: "group" }, element("h3", { textContent: label }), ...tools.map((t) => {
@@ -258,21 +260,21 @@ export function basePanel(s: Studio): Panel {
     });
     sync.push(() => {
       own.show(model.look[t.key] - (t.middle ? 0.5 : 0));
-      own.input.disabled = model.look.linear && NEED_CURVE.includes(t.key);
-      own.box.hidden = !fits(t.key);
+      own.box.hidden = !fits(t.key) || (model.look.linear && NEED_CURVE.includes(t.key));
     });
     return own.box;
   })));
   return {
     box: element("section", { className: "pn", ariaLabel: "Base settings" }, head(s, "Base, below all layers"),
-      row("bd", element("h3", { textContent: "Starting look" }), looks, mine, note, row("two", ...groups), button({ icon: "turn", text: "Reset to automatic" }, () => {
+      row("bd", element("h3", { textContent: "Starting look" }), looks, mine, instead, row("two", ...groups), button({ icon: "turn", text: "Reset to automatic" }, () => {
         model.change({ ...model.auto }, "Reset");
         s.update();
       }))),
     draw() {
       drawMine();
-      note.hidden = !model.look.linear;
+      instead.hidden = !model.look.linear;
       sync.forEach((f) => f());
+      for (const g of groups) g.hidden = [...g.children].slice(1).every((t) => (t as HTMLElement).hidden);
     },
   };
 }
