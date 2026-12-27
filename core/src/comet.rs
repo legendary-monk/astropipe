@@ -817,3 +817,29 @@ impl Job {
         Some(Field::new(cell, cols, (0..cols * rows).map(part).collect()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_times_of_cameras_and_telescopes() {
+        let at = |t: &str| seconds(t).unwrap();
+        assert_eq!(at("2026:03:01 00:00:10") - at("2026:02:28 23:59:50"), 20.0);
+        assert_eq!(at("2024-03-01T00:00:00.5") - at("2024-02-28T00:00:00"), 2.0 * 86400.0 + 0.5);
+        assert_eq!(at("2027:01:01 00:00:00") - at("2026:01:01 00:00:00"), 365.0 * 86400.0);
+        for bad in ["", "0000:00:00 00:00:00", "2026:01:01", "yesterday"] {
+            assert_eq!(seconds(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn motion_is_a_great_circle() {
+        let ends = [unit([0.0, 0.0, 1.0]), unit([0.3, 0.4, 1.0])];
+        for (t, v) in [(0.0, ends[0]), (1.0, ends[1])] {
+            assert!((0..3).all(|k| (along(ends, t)[k] - v[k]).abs() < 1e-12));
+        }
+        let (half, whole) = (dot(ends[0], along(ends, 0.5)).acos(), dot(ends[0], ends[1]).acos());
+        assert!((2.0 * half - whole).abs() < 1e-12);
+    }
+}

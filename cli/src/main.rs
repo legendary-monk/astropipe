@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use astro_core::calibrate::Kind;
+use astro_core::comet::Clock;
 use astro_core::edit::{Edit, Look};
 use astro_core::export;
-use astro_core::session::{Mode, Rejection, Size};
+use astro_core::session::{Follow, Mark, Mode, Rejection, Size};
 use astro_pipe::{Options, calibration, run};
 
 const USAGE: &str = "\
@@ -26,6 +27,10 @@ Stacking:
   --base PHOTO       file name of the photo that sets the picture area and angle
   --size S           half (less noise), full (default) or double (drizzle, needs
                      about 12 photos and four times the memory)
+  --follow A:X,Y B:X,Y
+                     sharp comet: its pixel position in two photos, far apart in
+                     time, for example IMG_01.dng:1200,840 IMG_40.dng:1262.5,811
+  --comet-only       with --follow: without the stars
   --comet            star trails become brighter from start to end
   --dark PATH        dark photo or folder: same exposure and ISO, lens covered
   --bias PATH        bias photo or folder: shortest exposure, lens covered
@@ -53,6 +58,7 @@ fn start() -> Result<(), String> {
     let mut options = Options::default();
     let mut calibrators = Vec::new();
     let mut base = None;
+    let (mut follow, mut comet_only) = (None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -96,6 +102,14 @@ fn start() -> Result<(), String> {
             }
             "--base" => {
                 base = Some(value()?);
+                continue;
+            }
+            "--follow" => {
+                follow = Some([value()?, value()?]);
+                continue;
+            }
+            "--comet-only" => {
+                comet_only = true;
                 continue;
             }
             "--size" => {
@@ -151,6 +165,10 @@ fn start() -> Result<(), String> {
     if files.is_empty() {
         return Err(USAGE.into());
     }
+    if let Some([a, b]) = &follow {
+        let marks = [mark(a, &files)?, mark(b, &files)?];
+        options.settings.follow = Some(Follow { marks, stars: !comet_only });
+    }
     if let Some(base) = &base {
         let found = files.iter().position(|f| f.ends_with(base));
         options.settings.base = Some(found.ok_or(format!("The base photo {base} is not among the photos"))?);
@@ -180,6 +198,13 @@ fn start() -> Result<(), String> {
         if let Err(reason) = frame {
             eprintln!("  left out {}: {reason:?}", file.display());
         }
+    }
+
+    if let Some(track) = &session.track {
+        let way = if track.refined { "improved from the photos" } else { "from the marks alone" };
+        let clock =
+            if track.clock == Clock::Order { ". The photos have no exact times, so their order counts" } else { "" };
+        eprintln!("  the comet moves {:.0} pixels against the stars, {way}{clock}", track.length);
     }
 
     let began = Instant::now();
@@ -213,6 +238,17 @@ fn with_end(name: &Path, end: &str) -> PathBuf {
     let mut path = name.as_os_str().to_owned();
     path.push(end);
     path.into()
+}
+
+/// Reads `PHOTO:X,Y`.
+fn mark(text: &str, files: &[PathBuf]) -> Result<Mark, String> {
+    let parts = text.rsplit_once(':').and_then(|(name, at)| {
+        let (x, y) = at.split_once(',')?;
+        Some((name, x.parse().ok()?, y.parse().ok()?))
+    });
+    let (name, x, y) = parts.ok_or(format!("{text} is not a mark such as IMG_01.dng:1200,840"))?;
+    let frame = files.iter().position(|f| f.ends_with(name));
+    Ok(Mark { frame: frame.ok_or(format!("The marked photo {name} is not among the photos"))?, x, y })
 }
 
 /// Formats of cameras.
