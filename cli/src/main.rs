@@ -151,17 +151,26 @@ fn start() -> Result<(), String> {
     let began = Instant::now();
     let fits = export::fits(&session.linear);
     let linear = export::tiff32(&session.linear);
-    let picture = Edit::new(session.linear).develop(&look);
     let save = |extension: &str, bytes: Vec<u8>| {
         // Not `with_extension`, which would cut a name such as "night.v2".
         let path = with_end(&name, &format!(".{extension}"));
         std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     };
-    save("jpg", export::jpeg(&picture)?)?;
-    save("tif", export::tiff(&picture))?;
-    save("fits", fits)?;
-    let path = with_end(&name, "-linear.tif");
-    std::fs::write(&path, linear).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The large files need no editing, so they do not have to wait for it.
+    let (files, picture) = rayon::join(
+        || {
+            save("fits", fits)?;
+            let path = with_end(&name, "-linear.tif");
+            std::fs::write(&path, linear).map_err(|e| format!("{}: {e}", path.display()))
+        },
+        || {
+            let picture = Edit::new(session.linear).develop(&look);
+            let (jpg, tif) = rayon::join(|| export::jpeg(&picture), || export::tiff(&picture));
+            save("jpg", jpg?)?;
+            save("tif", tif)
+        },
+    );
+    files.and(picture)?;
     eprintln!("Edited in {:.1} s: {}.jpg, .tif, .fits, -linear.tif", began.elapsed().as_secs_f32(), name.display());
     Ok(())
 }

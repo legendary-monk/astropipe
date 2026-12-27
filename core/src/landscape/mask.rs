@@ -1,14 +1,16 @@
 //! Finds the landscape in camera coordinates: a coarse mask from the session itself.
 //!
 //! Evidence, in natural-log units (nats): stars that follow the sky prove sky, points of light that
-//! stay prove ground, and a large area without any star is probably ground. A minimum cut puts the
-//! border on brightness edges. Colour models of the surroundings then sharpen it.
+//! stay prove ground, and a large area without any star is probably ground. The brightness at the
+//! stars gives a smooth model of the sky, and places much darker than this model are ground. A minimum
+//! cut puts the border on brightness edges. Colour models of the surroundings then sharpen it.
 
 use serde::{Deserialize, Serialize};
 
 use crate::analyse::{Analysis, median};
 use crate::frame::Frame;
 use crate::register::Plan;
+use crate::surface::Surface;
 
 use super::maxflow::Grid;
 use super::tripod::Tripod;
@@ -24,6 +26,16 @@ const EDGE_LEAST: f32 = 5e-4;
 /// Weight of the colour models, and the largest vote of one cell.
 const COLOUR: f32 = 0.3;
 const VOTE: f32 = 4.0;
+/// Vote of a cell that is much darker than the sky, and the two brightness ratios (natural logarithm)
+/// where this vote starts and is complete. Dark nebulae stay above the first one.
+const SHADE: f32 = 1.5;
+const SHADE_FROM: f32 = -0.5;
+const SHADE_FULL: f32 = -0.9;
+/// Vote of a smooth cell that is as bright as the sky, such as a gap below a tree. Weak, because snow and
+/// water can look like this too.
+const GAP: f32 = 0.06;
+const GAP_FROM: f32 = -0.35;
+const GAP_ROUGH: f32 = 0.1;
 /// Below this confidence the session counts as pure sky.
 pub const TRUST: f32 = 0.35;
 
@@ -445,6 +457,79 @@ pub struct Problem {
     pub noise: [f32; 3],
     /// The sky moved far enough to tell it from the ground.
     pub moving: bool,
+    /// From 0 to 1: how clearly a cell is darker than the sky. -1 for a smooth cell as bright as the sky.
+    pub shade: Vec<f32>,
+}
+
+/// Compares each cell with a smooth model of the sky, which comes from the brightness next to the
+/// stars. All zero with too few stars.
+fn shade(picture: &[Vec<f32>; 3], noise: [f32; 3], stars: &[u16], cols: usize, rows: usize) -> Vec<f32> {
+    /// Typical error of the model at one star.
+    const ERROR: f64 = 0.12;
+    /// Reach of the local correction, as a part of the picture width.
+    const REACH: f32 = 0.06;
+    let light: Vec<f32> =
+        (0..cols * rows).map(|i| (0..3).map(|c| picture[c][i].max(2.0 * noise[c]).ln()).sum::<f32>() / 3.0).collect();
+    let at = |i: usize| (2.0 * (i % cols) as f64 / cols as f64 - 1.0, 2.0 * (i / cols) as f64 / rows as f64 - 1.0);
+    let mut points = Vec::new();
+    for i in (0..cols * rows).filter(|&i| stars[i] > 0) {
+        let (x, y) = (i % cols, i / cols);
+        let mut near: Vec<f32> = (y.saturating_sub(1)..(y + 2).min(rows))
+            .flat_map(|j| light[j * cols + x.saturating_sub(1)..j * cols + (x + 2).min(cols)].iter().copied())
+            .collect();
+        let (u, v) = at(i);
+        points.push((u, v, median(&mut near) as f64));
+    }
+    if points.len() < 40 {
+        return vec![0.0; cols * rows];
+    }
+    let smooth = Surface::fit_points(&points, ERROR);
+    let rest: Vec<f32> = points.iter().map(|p| ((p.2 - smooth.at(p.0, p.1)) as f32).clamp(-0.4, 0.4)).collect();
+    // The model holds only values that the sky really has.
+    let mut known: Vec<f32> = points.iter().map(|p| p.2 as f32).collect();
+    known.sort_by(f32::total_cmp);
+    let (low, high) = (known[known.len() / 20], known[known.len() * 19 / 20]);
+    const GRID: usize = 40;
+    let model: Vec<f32> = (0..GRID * GRID)
+        .map(|i| {
+            let [u, v] = [i % GRID, i / GRID].map(|k| 2.0 * k as f64 / (GRID - 1) as f64 - 1.0);
+            let (mut sum, mut n) = (0.0, 1.0);
+            for (p, r) in points.iter().zip(&rest) {
+                let (dx, dy) = ((p.0 - u) as f32, (p.1 - v) as f32 * rows as f32 / cols as f32);
+                let k = (-(dx * dx + dy * dy) / (8.0 * REACH * REACH)).exp();
+                sum += k * r;
+                n += k;
+            }
+            (smooth.at(u, v) as f32 + sum / n).clamp(low, high)
+        })
+        .collect();
+    let read = |x: usize, y: usize| {
+        let place = |p: usize, n: usize| {
+            let t = p as f32 / (n - 1).max(1) as f32 * (GRID - 1) as f32;
+            let i = (t as usize).min(GRID - 2);
+            (i, t - i as f32)
+        };
+        let ((x, u), (y, v)) = (place(x, cols), place(y, rows));
+        let at = |x: usize, y: usize| model[y * GRID + x];
+        (at(x, y) * (1.0 - u) + at(x + 1, y) * u) * (1.0 - v) + (at(x, y + 1) * (1.0 - u) + at(x + 1, y + 1) * u) * v
+    };
+    (0..cols * rows)
+        .map(|i| {
+            let (x, y) = (i % cols, i / cols);
+            let ratio = light[i] - read(x, y);
+            if ratio > GAP_FROM {
+                let (mut sum, mut square, mut n) = (0.0, 0.0, 0.0);
+                for j in y.saturating_sub(2)..(y + 3).min(rows) {
+                    for v in &light[j * cols + x.saturating_sub(2)..j * cols + (x + 3).min(cols)] {
+                        let d = v - light[i];
+                        (sum, square, n) = (sum + d, square + d * d, n + 1.0);
+                    }
+                }
+                return if square / n - (sum / n) * (sum / n) < GAP_ROUGH * GAP_ROUGH { -1.0 } else { 0.0 };
+            }
+            ((ratio - SHADE_FROM) / (SHADE_FULL - SHADE_FROM)).clamp(0.0, 1.0)
+        })
+        .collect()
 }
 
 impl Problem {
@@ -452,6 +537,7 @@ impl Problem {
         let picture = cues.picture();
         let noise = [0, 1, 2].map(|c| cell_noise(&picture[c], cues.cols));
         let evidence = evidence(cues, analyses, plan, tripod);
+        let shade = shade(&picture, noise, &evidence.sky, cues.cols, cues.rows);
         Problem {
             cell: cues.cell,
             cols: cues.cols,
@@ -460,6 +546,7 @@ impl Problem {
             evidence,
             noise,
             moving: plan.drift > 3.5,
+            shade,
         }
     }
 
@@ -485,7 +572,8 @@ impl Problem {
                 });
                 0.8 * list[i] as f32 + 0.2 * around.sum::<f32>()
             };
-            *v += (6.0 * near(&e.fixed)).min(20.0) - (8.0 * near(&e.sky)).min(40.0);
+            *v += (6.0 * near(&e.fixed)).min(20.0) - (8.0 * near(&e.sky)).min(40.0)
+                + self.shade[i] * if self.shade[i] < 0.0 { GAP } else { SHADE };
         }
         for s in strokes {
             let r = (s.radius / self.cell as f32).max(0.7);
@@ -523,13 +611,18 @@ impl Problem {
             let a = surroundings(v, &inner_sky, self.cols, self.rows);
             let b = surroundings(v, &inner_ground, self.cols, self.rows);
             for (i, o) in votes.iter_mut().enumerate() {
+                if a[i].1.is_infinite() || b[i].1.is_infinite() {
+                    continue;
+                }
+                // The glow at the horizon is brighter than the sky above it, and the inside of a tree
+                // is darker than its edge. Such values are no sign against their own side.
+                let (sky, land) = (a[i].0, b[i].0);
+                let v = v[i].clamp(sky.min(land), sky.max(land));
                 let cost = |(mean, var): (f32, f32)| {
                     let var = var + floor;
-                    ((v[i] - mean).powi(2) / var).min(50.0) + var.ln()
+                    ((v - mean).powi(2) / var).min(50.0) + var.ln()
                 };
-                if a[i].1.is_finite() && b[i].1.is_finite() {
-                    *o += 0.5 * (cost(a[i]) - cost(b[i]));
-                }
+                *o += 0.5 * (cost(a[i]) - cost(b[i]));
             }
         }
         votes.iter_mut().for_each(|v| *v = COLOUR * v.clamp(-VOTE, VOTE));
@@ -671,7 +764,8 @@ impl Problem {
         // Small gaps without stars, for example between branches, belong to the ground.
         for part in components(ground, false, cols, rows) {
             let known = part.iter().any(|&i| e.sky[i] > 0 || votes[i] < -1e3);
-            if !known && part.len() < 60 {
+            let bright = part.iter().filter(|&&i| self.shade[i] < 0.0).count() > part.len() / 3;
+            if !known && !bright && part.len() < 60 {
                 part.iter().for_each(|&i| ground[i] = true);
             }
         }
@@ -687,7 +781,8 @@ impl Problem {
             let inside = part.iter().map(|&i| e.sky[i] as f32).sum::<f32>() / 24.0;
             let stars = (1.0 - (-0.4 * missing).exp()) * (1.0 - (3.0 * inside / missing.max(1.0)).min(1.0));
             let sharp = ((self.sharpness(&part, ground) - 0.25) / 0.5).clamp(0.0, 1.0);
-            let sure = stars * sharp;
+            let dark = part.iter().map(|&i| self.shade[i].max(0.0)).sum::<f32>() / part.len() as f32;
+            let sure = stars * sharp.max(dark);
             if !marked && (!touches || sure < TRUST) {
                 part.iter().for_each(|&i| ground[i] = false);
             } else {
@@ -765,4 +860,39 @@ pub fn components(v: &[bool], of: bool, cols: usize, rows: usize) -> Vec<Vec<usi
         out.push(part);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dark tree with stars around it, a bright glow and a smooth gap at the horizon.
+    #[test]
+    fn darkness_tells_trees_from_sky() {
+        let (cols, rows) = (120usize, 80usize);
+        let tree = |x: usize, y: usize| (50..75).contains(&x) && (20..70).contains(&y);
+        let gap = |x: usize, y: usize| (55..70).contains(&x) && (50..65).contains(&y);
+        let light = |i: usize| {
+            let (x, y) = (i % cols, i / cols);
+            let sky = 0.01 * (1.0 + 2.0 * (y as f32 / rows as f32).powi(2));
+            if y >= 70 {
+                0.001
+            } else if tree(x, y) && !gap(x, y) {
+                0.1 * sky
+            } else {
+                sky
+            }
+        };
+        let plane: Vec<f32> = (0..cols * rows).map(light).collect();
+        let picture = [plane.clone(), plane.clone(), plane];
+        let stars: Vec<u16> = (0..cols * rows)
+            .map(|i| u16::from(i % cols % 9 == 4 && i / cols % 9 == 4 && i / cols < 60 && !tree(i % cols, i / cols)))
+            .collect();
+        let v = shade(&picture, [1e-5; 3], &stars, cols, rows);
+        let at = |x: usize, y: usize| v[y * cols + x];
+        assert_eq!((at(60, 30), at(20, 75)), (1.0, 1.0), "tree and ground are dark");
+        assert_eq!((at(20, 20), at(100, 66)), (-1.0, -1.0), "sky and glow are not");
+        assert_eq!(at(62, 57), -1.0, "a gap in the tree is sky");
+        assert!(shade(&picture, [1e-5; 3], &vec![0; cols * rows], cols, rows).iter().all(|v| *v == 0.0));
+    }
 }

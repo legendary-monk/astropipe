@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyse::median;
 use crate::frame::{Frame, Source};
+use crate::landscape::compose::Field;
 use crate::stack::COVER;
 
 /// Description of a stack. Together with the planes it is the whole result.
@@ -30,9 +31,9 @@ pub struct Linear {
     /// The stars are lines.
     #[serde(default)]
     pub trails: bool,
-    /// Sky brightness that was subtracted. Only known with a landscape.
+    /// Smooth sky light that was subtracted. Only known with a landscape.
     #[serde(default)]
-    pub level: [f32; 3],
+    pub light: Option<[Field; 3]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,8 +97,14 @@ impl Linear {
             finished: false,
             land: Vec::new(),
             trails: false,
-            level: [0.0; 3],
+            light: None,
         }
+    }
+
+    /// Value for a file. A landscape gets its true light back, because its dark parts are darker than the
+    /// sky and would be negative.
+    pub fn true_value(&self, c: usize, i: usize) -> f32 {
+        self.rgb[c][i] + self.light.as_ref().map_or(0.0, |l| l[c].at(i % self.width, i / self.width))
     }
 
     /// Planes 0 to 2 hold the colours, planes 3 to 5 their variances, plane 6 the landscape.

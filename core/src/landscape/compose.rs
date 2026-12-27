@@ -27,14 +27,24 @@ pub struct Field {
 }
 
 impl Field {
-    pub fn mean(&self) -> f32 {
-        self.v.iter().sum::<f32>() / self.v.len().max(1) as f32
+    /// Values from the left to the right, then from the top to the bottom, one per `size` pixels.
+    pub fn new(size: usize, cols: usize, v: Vec<f32>) -> Self {
+        Field { size, cols, v }
+    }
+
+    pub fn scaled(&self, k: f32) -> Self {
+        Field { v: self.v.iter().map(|v| v * k).collect(), ..*self }
     }
 
     pub fn at(&self, x: usize, y: usize) -> f32 {
+        self.read(x as f32, y as f32)
+    }
+
+    /// Value at a position in pixels. The centre of the first pixel is 0.
+    pub fn read(&self, x: f32, y: f32) -> f32 {
         let rows = self.v.len() / self.cols;
-        let place = |p: usize, n: usize| {
-            let t = ((p as f32 + 0.5) / self.size as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+        let place = |p: f32, n: usize| {
+            let t = ((p + 0.5) / self.size as f32 - 0.5).clamp(0.0, (n - 1) as f32);
             let i = (t as usize).min(n.saturating_sub(2));
             (i, (i + 1).min(n - 1), t - i as f32)
         };
@@ -92,20 +102,30 @@ pub fn excess(plan: &Plan, i: usize, mean: &[Field; 3]) -> Option<[Field; 3]> {
     }))
 }
 
-/// Gives a picture in camera coordinates the zero level of the sky stack. `offset` is the position
-/// of the ground in the reference frame.
-pub fn to_sky_zero(planes: &mut Rgb, plan: &Plan, mean: &[Field; 3], offset: [f64; 2]) {
+/// Smooth sky light that the sky stack does not contain, in the reference frame. `offset` is the
+/// position of the ground there.
+pub fn removed_light(plan: &Plan, mean: &[Field; 3], offset: [f64; 2]) -> [Field; 3] {
     let (w, h) = (plan.width, plan.height);
-    let cols = w.div_ceil(LEVEL);
-    for c in 0..3 {
-        let kept = |i: usize| {
-            let (x, y) = centre(i, cols, LEVEL);
-            let at = |p: f64, n: usize| 2.0 * p / n as f64 - 1.0;
-            plan.gradient[c].at(at(x + offset[0], w), at(y + offset[1], h)) as f32
-        };
-        let v = mean[c].v.iter().enumerate().map(|(i, v)| v - kept(i)).collect();
-        let level = Field { size: LEVEL, cols, v };
-        planes[c].iter_mut().enumerate().for_each(|(i, v)| *v -= level.at(i % w, i / w));
+    // The light is smooth, so a coarse grid is enough.
+    let size = w.div_ceil(96).max(LEVEL);
+    let cols = w.div_ceil(size);
+    [0, 1, 2].map(|c| {
+        let v = (0..cols * h.div_ceil(size))
+            .map(|i| {
+                let (x, y) = centre(i, cols, size);
+                let at = |p: f64, n: usize| 2.0 * p / n as f64 - 1.0;
+                let kept = plan.gradient[c].at(at(x, w), at(y, h)) as f32;
+                mean[c].read((x - offset[0]) as f32, (y - offset[1]) as f32) - kept
+            })
+            .collect();
+        Field { size, cols, v }
+    })
+}
+
+/// Gives a picture the zero level of the sky stack.
+pub fn to_sky_zero(planes: &mut Rgb, w: usize, light: &[Field; 3]) {
+    for (plane, light) in planes.iter_mut().zip(light) {
+        plane.iter_mut().enumerate().for_each(|(i, v)| *v -= light.at(i % w, i / w));
     }
 }
 
@@ -227,7 +247,9 @@ pub fn compose(
     let weight: Vec<f32> = (0..n)
         .map(|i| {
             let near = smooth((border(i) - 0.5 * m) / (m + 1.0));
-            if alpha[i] < 0.5 {
+            // Next to branches the part of the sky is noisy, so a hard limit would give dots.
+            let open = smooth((alpha[i] - 0.4) / 0.4);
+            if open == 0.0 {
                 return 0.0;
             }
             // A place that few frames show has much noise. There, and next to the border, only the
@@ -242,7 +264,7 @@ pub fn compose(
                     |c: usize| (sky[c][i] - ground[c][i]) / settings.noise[c] * (shown * [0.25, 0.5, 0.25][c]).sqrt();
                 smooth(((0..3).map(z).fold(0.0, f32::max) - 3.0) / 2.0)
             };
-            (near * smooth((part - 0.05) / 0.95)).max(clear * alpha[i] * alpha[i])
+            (near * open * smooth((part - 0.05) / 0.95)).max(clear * open * alpha[i] * alpha[i])
         })
         .collect();
     let rgb = [0, 1, 2].map(|c| {
