@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use astro_core::aligned::{Choice, Format, Still};
 use astro_core::calibrate::Kind;
 use astro_core::comet::Clock;
 use astro_core::edit::{Edit, Look};
@@ -31,6 +32,12 @@ Stacking:
                      sharp comet: its pixel position in two photos, far apart in
                      time, for example IMG_01.dng:1200,840 IMG_40.dng:1262.5,811
   --comet-only       with --follow: without the stars
+  --aligned FOLDER   also write every photo with the same position and brightness,
+                     for a time-lapse or another program
+  --still S          with --aligned: sky (default, the ground moves) or ground
+                     (the sky moves)
+  --aligned-as F     jpg (default), tif (16 bits) or linear (TIFF, 32 bits, without
+                     a look)
   --comet            star trails become brighter from start to end
   --dark PATH        dark photo or folder: same exposure and ISO, lens covered
   --bias PATH        bias photo or folder: shortest exposure, lens covered
@@ -58,6 +65,7 @@ fn start() -> Result<(), String> {
     let mut options = Options::default();
     let mut calibrators = Vec::new();
     let mut base = None;
+    let (mut aligned, mut choice) = (None, Choice::default());
     let (mut follow, mut comet_only) = (None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -110,6 +118,27 @@ fn start() -> Result<(), String> {
             }
             "--comet-only" => {
                 comet_only = true;
+                continue;
+            }
+            "--aligned" => {
+                aligned = Some(PathBuf::from(value()?));
+                continue;
+            }
+            "--still" => {
+                choice.still = match value()?.as_str() {
+                    "sky" => Still::Sky,
+                    "ground" => Still::Ground,
+                    s => return Err(format!("{s} cannot stand still. Use sky or ground")),
+                };
+                continue;
+            }
+            "--aligned-as" => {
+                choice.format = match value()?.as_str() {
+                    "jpg" => Format::Jpeg,
+                    "tif" => Format::Tiff,
+                    "linear" => Format::Linear,
+                    f => return Err(format!("Unknown format {f}")),
+                };
                 continue;
             }
             "--size" => {
@@ -182,6 +211,19 @@ fn start() -> Result<(), String> {
         eprint!("\r{step} {n} of {}   ", files.len());
         let _ = std::io::stderr().flush();
     };
+    (choice.stretch, choice.colour) = (look.stretch, look.colour);
+    let folder = aligned.unwrap_or_default();
+    let write = |place: usize, i: usize, bytes: Vec<u8>| {
+        let end = if choice.format == Format::Jpeg { "jpg" } else { "tif" };
+        let photo = files[i].file_stem().unwrap_or_default().to_string_lossy();
+        // The number gives the order of time also when the camera started to count again.
+        let path = folder.join(format!("{:04}-{photo}.{end}", place + 1));
+        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    if folder != PathBuf::new() {
+        std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        options.aligned = Some((choice, &write));
+    }
     let session = run(files.len(), &load, &options, &progress)?;
     eprintln!(
         "\nStacked {} of {} photos in {:.1} s ({:?})",

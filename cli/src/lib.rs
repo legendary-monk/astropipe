@@ -1,5 +1,6 @@
 //! Runs a full session on a computer. The web app does the same with browser workers.
 
+use astro_core::aligned::{Aligner, Choice};
 use astro_core::analyse::{Analysis, analyse};
 use astro_core::calibrate::{Calibration, Kind, Master};
 use astro_core::comet::{Stars, Track};
@@ -14,10 +15,15 @@ use rayon::prelude::*;
 /// Supplies the bytes of one photo. Called several times per photo.
 pub type Load<'a> = dyn Fn(usize) -> Result<Vec<u8>, String> + Sync + 'a;
 
+/// Takes the file of photo `i`, whose place in the order of time comes first.
+pub type Save<'a> = dyn Fn(usize, usize, Vec<u8>) -> Result<(), String> + Sync + 'a;
+
 #[derive(Default)]
-pub struct Options {
+pub struct Options<'a> {
     pub settings: Settings,
     pub calibration: Calibration,
+    /// Also makes a file of every photo in the stack, for a time-lapse or another program.
+    pub aligned: Option<(Choice, &'a Save<'a>)>,
 }
 
 pub struct Session {
@@ -101,6 +107,16 @@ pub fn run(
     let sums = survey.common();
     let mut job = Job::new(&measured, &sums.cues, &options.settings)?;
     let defects = job.defects(sums.sensor);
+    if let Some((choice, save)) = options.aligned {
+        let aligner = Aligner::new(&job, choice);
+        let used: Vec<usize> = (0..count).filter(|&i| job.plan.frames[i].is_ok()).collect();
+        // Half of the usual number, because the full colours need more memory.
+        for (n, ids) in used.chunks(batch.div_ceil(2)).enumerate() {
+            let write = |&i: &usize| save(job.plan.rank[i], i, aligner.file(&job, open(i)?, i, &defects)?);
+            ids.par_iter().map(write).collect::<Result<(), String>>()?;
+            progress("Aligned", n * batch.div_ceil(2) + ids.len());
+        }
+    }
     let stack = |job: &Job, stars: Option<&Stars>| -> Result<(Linear, Vec<f32>), String> {
         let mut pieces = Piece::split(job, rayon::current_num_threads() * 4);
         let used: Vec<usize> = (0..count).filter(|&i| job.plan.frames[i].is_ok()).collect();

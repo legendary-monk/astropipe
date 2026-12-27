@@ -9,4 +9,5 @@ astro-core.workspace = true
 rayon = "1"
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 astro-synth.workspace = true

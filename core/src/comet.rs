@@ -191,8 +191,12 @@ impl Job {
 }
 
 fn cutouts(all: &[f32]) -> Vec<Cutout> {
-    let cut = |c: &[f32]| Cutout { photo: c[0] as usize, corner: [c[1] as i64, c[2] as i64], v: c[3..].to_vec() };
-    all.chunks_exact(3 + SIDE * SIDE).map(cut).collect()
+    let cut = |c: &[f32; 3 + SIDE * SIDE]| Cutout {
+        photo: c[0] as usize,
+        corner: [c[1] as i64, c[2] as i64],
+        v: c[3..].to_vec(),
+    };
+    all.as_chunks::<{ 3 + SIDE * SIDE }>().0.iter().map(cut).collect()
 }
 
 /// Light of a spot of this width (one standard deviation) above its surroundings, at each place of a

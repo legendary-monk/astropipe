@@ -1,5 +1,6 @@
 //! Astrophoto stacking and editing. No I/O: callers supply bytes and receive pixels.
 
+pub mod aligned;
 pub mod analyse;
 pub mod calibrate;
 pub mod comet;
