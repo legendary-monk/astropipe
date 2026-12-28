@@ -54,7 +54,8 @@ fn a_dark_that_does_not_fit_leaves_the_flat() {
     add(&mut m, Kind::Flat, 3, 0.1, 100, |i| if i < W * H / 2 { 0.2 } else { 0.5 });
     let c = m.finish();
     println!("{:?}", c.notes);
-    assert!(c.offset.is_empty() && !c.gain.is_empty());
+    // Only the constant of the camera, which the flat needs.
+    assert!(c.offset.iter().all(|v| (v - 0.05).abs() < 0.001) && !c.gain.is_empty());
     assert!(c.notes.len() == 1 && c.notes[0].contains("ISO or gain 6400"));
 
     // Another exposure time: no dark correction without bias photos, an exact one with them.
@@ -67,9 +68,8 @@ fn a_dark_that_does_not_fit_leaves_the_flat() {
         let c = m.finish();
         println!("{:?}", c.notes);
         assert!(c.notes.len() == 1 && c.notes[0].contains("30 s"));
-        assert_eq!(c.offset.is_empty(), bias == 0);
         let hot: Vec<f32> = c.offset.iter().step_by(97).copied().collect();
-        assert!((hot.iter().sum::<f32>() / hot.len().max(1) as f32 - 0.024).abs() < 0.0005 || bias == 0);
+        assert!((hot.iter().sum::<f32>() / hot.len() as f32 - if bias == 0 { 0.02 } else { 0.024 }).abs() < 0.0005);
     }
 }
 

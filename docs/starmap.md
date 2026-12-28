@@ -38,7 +38,7 @@ These lines had no wrong answer. A picture that is cut 15 % off its middle gave 
 
 - No test with real photos yet.
 - A fisheye lens, and star trails in a picture without its session, do not work.
-- A field below 5° works only when the file holds a position. The app says so.
+- A field below 5° works only when the file holds a position. The app says so. For a stack, the position comes from the photo that sets the geometry. Two or more bright stars that fit by less than 1 % chance confirm it. They also correct a small shift, and an axis with the wrong direction, as some telescopes write it. Without enough stars, the position of the file stays unchecked.
 - A town with 42 lamps brighter than most stars: 73 %.
 - The positions are for the year 2000, without the motion of the stars. Alpha Centauri is 1.6 minutes of arc off in 2026.
 - Galaxies are circles, because the source has no angle for them.

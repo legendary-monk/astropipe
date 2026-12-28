@@ -15,7 +15,7 @@ use astro_core::stack::Pass;
 use astro_core::starmap::detect::{Ground, Plate};
 use astro_core::starmap::hints::{Hints, Solved};
 use astro_core::starmap::solve::Spot;
-use astro_core::starmap::{self, Solution};
+use astro_core::starmap::{self, Solution, catalogue};
 use astro_core::{export, import};
 use wasm_bindgen::prelude::*;
 
@@ -148,7 +148,7 @@ impl Calibrator {
         Calibrator { photo: Frame { data: Vec::new(), ..photo.0 }, masters }
     }
 
-    /// `kind` is "dark", "bias" or "flat". All bias photos must come before the first flat.
+    /// `kind` is "dark", "bias" or "flat". All bias photos and darks must come before the first flat.
     pub fn add(&mut self, kind: &str, file: Inbox) -> Outcome<()> {
         let kind = match kind {
             "dark" => Kind::Dark,

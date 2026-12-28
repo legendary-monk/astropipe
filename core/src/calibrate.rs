@@ -87,6 +87,11 @@ impl Master {
         self.count
     }
 
+    /// Typical value. Astronomy cameras add a constant to all values.
+    fn level(&self) -> f32 {
+        median(&mut self.sum.iter().step_by(101).map(|s| s / self.count as f32).collect::<Vec<_>>())
+    }
+
     /// Empty when no frame was added.
     pub fn finish(self) -> Vec<f32> {
         let n = self.count as f32;
@@ -121,7 +126,7 @@ pub struct Masters {
     dark: Master,
     bias: Master,
     flat: Master,
-    /// Mean of all bias photos, for the flats.
+    /// What the flats hold without light: the mean of the bias photos, or the level of the darks.
     level: Option<Vec<f32>>,
     /// Kinds with another picture size.
     misfits: Vec<Kind>,
@@ -143,7 +148,7 @@ impl Masters {
         }
     }
 
-    /// All bias photos must come before the first flat.
+    /// All bias photos and darks must come before the first flat.
     pub fn add(&mut self, frame: &Frame, kind: Kind) -> Result<(), String> {
         if self.layout != (frame.width, frame.height, frame.source.pattern) {
             if !self.misfits.contains(&kind) {
@@ -157,6 +162,8 @@ impl Masters {
             Kind::Flat => {
                 if self.level.is_none() && self.bias.count > 0 {
                     self.level = Some(self.bias.clone().finish());
+                } else if self.level.is_none() && self.dark.count > 0 {
+                    self.level = Some(vec![self.dark.level(); frame.data.len()]);
                 }
                 self.flat.add(frame, kind, self.level.as_deref())
             }
@@ -178,8 +185,11 @@ impl Masters {
             out.notes.push(format!("Some or all {name} were not used: they have a different picture size."));
         }
         let other = |iso: Option<u32>| self.iso.zip(iso).filter(|(a, b)| a != b);
-        let bias = (self.bias.count > 0 && other(self.bias.iso).is_none())
-            .then(|| self.level.unwrap_or_else(|| self.bias.finish()));
+        // The constant of the camera must go before the flat counts, or the flat corrects too much. It is about
+        // the same for all settings.
+        let master = if self.bias.count > 0 { &self.bias } else { &self.dark };
+        let constant = (master.count > 0).then(|| master.level());
+        let bias = (self.bias.count > 0 && other(self.bias.iso).is_none()).then(|| self.bias.finish());
         let mut dark = None;
         if self.dark.count > 0 {
             let times = self.exposure_s.zip(self.dark.exposure_s).filter(|(a, b)| *a > 0.0 && *b > 0.0);
@@ -208,6 +218,8 @@ impl Masters {
             out.offset = dark;
         } else if let Some(bias) = bias {
             out.offset = bias;
+        } else if let Some(constant) = constant {
+            out.offset = vec![constant; self.layout.0 * self.layout.1];
         }
         if self.flat.count > 0 {
             out.gain = self.flat.finish();
