@@ -275,7 +275,9 @@ export function basePanel(s: Studio): Panel {
   return {
     box: element("section", { className: "pn", ariaLabel: "Base settings" }, head(s, "Base, below all layers"),
       row("bd", element("h3", { textContent: "Starting look" }), looks, mine, instead, row("two", ...groups), button({ icon: "turn", text: "Reset to automatic" }, () => {
-        model.change({ ...model.auto }, "Reset");
+        // The crop, the turn and the border belong to the photo, not to its tones.
+        const { turn, crop, frame } = model.look;
+        model.change({ ...model.auto, turn, crop, frame }, "Reset");
         s.update();
       }))),
     draw() {

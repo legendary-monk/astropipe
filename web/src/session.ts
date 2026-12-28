@@ -1,11 +1,12 @@
 // Runs one session: measure all photos, align, stack in two passes, finish.
 import { Remote, WorkerError } from "./rpc";
+import { NO_PHOTO } from "./messages";
 import { count } from "./calibration";
 import { VERSION, readFile, removeFiles, saveState, tidy, writeFile } from "./store";
 import { advice, guide, lonelyStar } from "./insight";
 import type { Guide } from "./insight";
 import type { Calibrator } from "./calibration";
-import type { FileId, Measured, Mode, Photo, Rejected, Session, Settings, State } from "./store";
+import type { FileId, Measured, Mode, Photo, Rejected, Session, Settings, State, Values } from "./store";
 
 export type Step = "calibrate" | "measure" | "align" | "stack" | "clean" | "finish";
 export type Progress = { step: Step; done: number; total: number; minutesLeft: number | null; rejected: Rejected[] };
@@ -102,13 +103,14 @@ export class Runner {
     }
   }
 
-  async start(files: File[], settings: Settings, calibrators: Calibrator[]) {
+  /** `values` is the answer of the user when the photos do not say what their numbers mean. */
+  async start(files: File[], settings: Settings, calibrators: Calibrator[], values?: Values) {
     try {
       this.hire(false);
       // By name first. The core sorts by capture time when the photos contain it.
       files = [...files].sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
       this.watch.begin(files.length);
-      const measured = await this.measure(files, calibrators);
+      const measured = await this.measure(files, calibrators, values);
       const photos = new Map(files.map((f, i) => [i, f]));
       await this.run(await this.plan(measured, settings, photos), photos);
     } finally {
@@ -123,7 +125,7 @@ export class Runner {
     try {
       this.hire(false);
       this.watch.begin(measured.files.length);
-      if (calibrators) measured = await this.measure(measured.files.map((_, i) => files.get(i)!), calibrators);
+      if (calibrators) measured = await this.measure(measured.files.map((_, i) => files.get(i)!), calibrators, measured.values);
       else {
         this.units = { done: 0, total: 2 * measured.files.length, start: performance.now() };
         await this.crew[0]!.call("loadStats", measured.dir);
@@ -172,37 +174,37 @@ export class Runner {
     await Promise.all(this.crew.map((w) => w.call("useCalibration", file)));
   }
 
-  private async measure(files: File[], calibrators: Calibrator[]): Promise<Measured> {
+  private async measure(files: File[], calibrators: Calibrator[], values?: Values): Promise<Measured> {
     const began = performance.now();
     const dir = `measured-${Date.now()}`;
     this.state.measuring = dir;
     await saveState(this.state);
     if (calibrators.length) {
       this.report("calibrate", 0, 1, []);
-      await this.crew[0]!.call("calibrate", dir, calibrators, files);
+      await this.crew[0]!.call("calibrate", dir, calibrators, files, values);
       await this.calibrate(dir);
     }
     const analyses = new Array<string>(files.length).fill("null");
-    const rejected: Rejected[] = [];
+    const rejected: Rejected[] = [], notes = new Set<string>();
     let next = 0, done = 0, crashes = 0;
     this.units = { done: 0, total: files.length * 3, start: began };
     this.report("measure", 0, files.length, rejected);
-    await Promise.all(this.crew.map(async (worker) => {
+    await Promise.all(this.crew.map(async (_, k) => {
       while (next < files.length) {
         const i = next++;
         try {
           const now = performance.now(), see = !document.hidden && now > this.due;
           if (see) this.due = now + 900;
-          const { analysis, small } = await worker.call("measure", files[i]!, i, files.length, see ? SMALL : undefined);
+          const { analysis, small } = await this.crew[k]!.call("measure", files[i]!, i, files.length, see ? SMALL : undefined, values);
           analyses[i] = analysis;
           const a = JSON.parse(analysis) as Analysis;
           const at = ([x, y]: number[]): [number, number] => [x! / a.width, y! / a.height], one = lonelyStar(a);
           this.watch.measured(i, facts(files[i]!.name, a), small && single(small, a), a.stars.slice(0, 60).map(at), one && at(one));
         } catch (e) {
           if (this.stopped) throw e;
-          // Each crash costs memory in the worker.
-          if (e instanceof WorkerError && e.crash && ++crashes > 4) {
-            throw new Error(`The decoder crashed on several files, for example ${files[i]!.name}. This photo format is not supported yet.`);
+          if (e instanceof WorkerError && e.crash) {
+            if (++crashes > 4) throw new Error(`The decoder crashed on several files, for example ${files[i]!.name}. This photo format is not supported yet.`);
+            await this.replace(k, calibrators.length ? dir : undefined, notes);
           }
           // The next photo shows itself instead.
           this.due = 0;
@@ -214,7 +216,7 @@ export class Runner {
       }
     }));
     this.clock("measureSeconds", began);
-    if (rejected.length === files.length) throw new Error("None of these files is a photo that this app can read. DNG works best.");
+    if (rejected.length === files.length) throw new Error(NO_PHOTO);
 
     const [chief, ...others] = this.crew;
     for (const w of others) {
@@ -222,8 +224,26 @@ export class Runner {
     }
     await writeFile(dir, "analyses.json", `[${analyses.join()}]`);
     await chief!.call("saveStats", dir);
-    const notes = new Set((await Promise.all(this.crew.map((w) => w.call("calibrationNotes")))).flat());
-    return { dir, notes: [...notes], files: files.map(({ name, size }) => ({ name, size })), rejected, calibrated: count(calibrators) };
+    for (const w of this.crew) for (const note of await w.call("calibrationNotes")) notes.add(note);
+    return { dir, notes: [...notes], files: files.map(({ name, size }) => ({ name, size })), rejected, calibrated: count(calibrators), ...(values ? { values } : {}) };
+  }
+
+  /** Puts a new worker in the place of one whose core stopped in the middle of a photo. The core never frees the
+   *  memory of that photo. The sums of the photos before it move to the new worker. */
+  private async replace(k: number, calibrated: string | undefined, notes: Set<string>) {
+    const old = this.crew[k]!, fresh = new Remote();
+    this.crew[k] = fresh;
+    try {
+      if (calibrated) await fresh.call("useCalibration", await readFile(calibrated, "calibration.bin"));
+      // A worker that is gone took its sums along. They only find hot pixels and the landscape, so the others are enough.
+      const sums = await old.call("takeStats").catch(() => []);
+      for (const s of sums) await fresh.call("mergeStats", s.head, s.sum, s.cues);
+      for (const note of await old.call("calibrationNotes").catch(() => [])) notes.add(note);
+    } finally {
+      old.close();
+      // "Stop" closed only the workers that it knew.
+      if (this.stopped) fresh.close();
+    }
   }
 
   /** Aligns the photos and decides how to stack them. The first worker must hold the sums. */
@@ -436,7 +456,7 @@ export class Runner {
         const spare = await take();
         let pixels: ArrayBuffer;
         try {
-          pixels = await worker.call("stack", index, files.get(index)!, prune, spare, compare);
+          pixels = await worker.call("stack", index, files.get(index)!, prune, spare, compare, session.measured.values);
         } catch (e) {
           if (e instanceof WorkerError && !e.crash && !this.stopped) {
             throw new Error(`Could not read ${name} again. ${e.message}`);
