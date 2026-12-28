@@ -3,6 +3,7 @@ name = "astro-lab"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 astro-core.workspace = true

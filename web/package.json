@@ -1,6 +1,7 @@
 {
   "name": "astro-pipe-web",
   "private": true,
+  "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "wasm": "../scripts/build-wasm.sh",

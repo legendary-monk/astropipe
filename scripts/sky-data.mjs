@@ -1,15 +1,17 @@
-// Makes the star map files in core/src/starmap/data from the npm package d3-celestial.
+// Makes the star map files in core/src/starmap/data from the npm package d3-celestial and from the
+// OpenNGC catalogue in the Python package pyongc.
 //
 //   npm pack d3-celestial@0.7.35 && tar -xzf d3-celestial-0.7.35.tgz
-//   node scripts/sky-data.mjs package/data
+//   pip download --no-deps --no-binary :all: pyongc==1.2.2 && tar -xzf pyongc-1.2.2.tar.gz
+//   node scripts/sky-data.mjs package/data pyongc-1.2.2/database
 //
 // Star files: 16-bit number of magnitude steps, 16-bit number of stars in each step of 0.05 from
 // -1.5, then right ascension and declination of each star as 24-bit parts of a turn. All numbers are
 // little-endian. Sources and licence: core/src/starmap/data/NOTICE.md
 import { readFileSync, writeFileSync } from "node:fs";
 
-const from = process.argv[2];
-if (!from) throw new Error("Usage: node scripts/sky-data.mjs FOLDER");
+const [from, open] = process.argv.slice(2);
+if (!open) throw new Error("Usage: node scripts/sky-data.mjs D3_CELESTIAL_FOLDER OPENNGC_FOLDER");
 const read = (name) => JSON.parse(readFileSync(`${from}/${name}.json`, "utf8"));
 const to = new URL("../core/src/starmap/data/", import.meta.url);
 const turn = (deg) => ((deg % 360) + 360) % 360;
@@ -119,12 +121,35 @@ const objects = read("messier").features.map(({ id, properties: p, geometry: { c
   const size = String(p.dim).split("x").map(Number);
   return [id, MESSIER[id] ?? p.alt, kind(p.type), round(turn(ra)), round(dec), size[0], size[1] ?? size[0], magnitude(p.mag)];
 });
-const all = new Map([...read("dsos.bright").features, ...read("dsos.14").features].map((f) => [f.id, f]));
+/** Names in OpenNGC that differ from ours. */
+const OPEN = { "B 33": "B033", "C 41": "C041", "C 99": "C099", "Cr 256": "Mel111", "Cr 399": "Cl399", "PGC 17223": "ESO056-115" };
+/** Set by hand: right ascension, declination and magnitude, where OpenNGC has none or means something else. */
+const OWN = {
+  // Not in OpenNGC. The middle of its bright stars.
+  "Cr 39": { at: [51.6, 49], mag: 1.2 },
+  // OpenNGC has a point near the edge. This is the crossing with the middle line of the Milky Way.
+  "C 99": { at: [192.86, -62.87] },
+  // The magnitude in OpenNGC is the one of the star Gamma Cygni.
+  "IC 1318": { mag: null },
+  // No magnitude in OpenNGC.
+  "C 41": { mag: 0.5 }, "Cr 256": { mag: 1.8 }, "IC 2602": { mag: 1.9 }, "NGC 4755": { mag: 4.2 },
+};
+const all = new Map();
+for (const file of ["NGC.csv", "addendum.csv"]) {
+  const [head, ...lines] = readFileSync(`${open}/${file}`, "utf8").trim().split(/\r?\n/).map((l) => l.split(";"));
+  for (const l of lines) all.set(l[0], Object.fromEntries(head.map((h, i) => [h, l[i]])));
+}
+/** Hours or degrees with minutes and seconds. */
+const parts = (t) => { const [a, b, c] = t.replace(/^[+-]/, "").split(":").map(Number); return (t[0] === "-" ? -1 : 1) * (a + b / 60 + c / 3600); };
 for (const [id, [name, type, width, height = width]] of Object.entries(MORE)) {
-  const f = all.get(id);
-  if (!f) { console.log(`${id} is not in the source`); continue; }
-  const [ra, dec] = f.geometry.coordinates;
-  objects.push([SHOWN[id] ?? id, name, type, round(turn(ra)), round(dec), width, height, type === "dark" ? null : magnitude(f.properties.mag)]);
+  const own = OWN[id] ?? {};
+  const f = all.get(OPEN[id] ?? id.replace(/ (\d+)$/, (_, n) => n.padStart(4, "0")));
+  if (!f && !own.at) throw new Error(`${id} is not in OpenNGC`);
+  const [ra, dec] = own.at ?? [parts(f.RA) * 15, parts(f.Dec)];
+  // Some rows have a wrong value in one of the two colours, always the fainter one.
+  const listed = f ? [f["B-Mag"], f["V-Mag"]].filter(Boolean).map(Number) : [];
+  const mag = own.mag !== undefined ? own.mag : listed.length ? Math.min(...listed) : null;
+  objects.push([SHOWN[id] ?? id, name, type, round(turn(ra)), round(dec), width, height, type === "dark" ? null : mag]);
 }
 const text = (list) => `[\n${list.map((r) => JSON.stringify(r)).join(",\n")}\n]`;
 writeFileSync(new URL("chart.json", to), `{"constellations":${text(constellations)},\n"stars":${text(named)},\n"objects":${text(objects)}}\n`);
