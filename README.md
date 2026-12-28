@@ -68,7 +68,8 @@ Each pass is a layer. A layer changes the picture below it and stays open to cha
 |---|---|
 | Light and colour | Levels, curves, hyperbolic, colour, channel mixer, single colour |
 | Clean | Gradient removal, noise and colour blotches, banding, blue halos |
-| Shape | Sharpen or soften, star size and light, star spikes |
+| Nebula | Nebula (lifts, sharpens and colours it without the stars), bright core |
+| Shape | Sharpen or soften, stars (size, light, colour), star spikes |
 
 Actions add ready-made layers, such as "Enhance nebulae, reduce stars" or "Hydrogen (Ha) false colour". The history returns to any step, and a snapshot keeps a state by name.
 
