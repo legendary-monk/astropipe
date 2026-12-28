@@ -389,6 +389,8 @@ async function openDone(r: Result, gain?: number) {
   try {
     await done.fill(r, await firstPicture(r), gain);
   } catch (e) {
+    // The user can be on another page by now.
+    if (mine !== visit) return;
     return goStart(`The stack could not be shown. ${e instanceof Error ? e.message : e}`);
   }
   if (mine !== visit) return;
@@ -400,7 +402,8 @@ $("stack-more").onclick = () => goHome();
 
 async function openResult(r: Result) {
   closeStudio();
-  const mine = ++visit, remote = new Remote();
+  const remote = new Remote();
+  let mine = ++visit;
   try {
     const { lens, ...facts } = await remote.call("openPreview", r.dir, r.preview);
     let auto = { ...AUTO, corners: lens && r.imported ? 1 : 0 };
@@ -418,12 +421,14 @@ async function openResult(r: Result) {
     }
     if (mine !== visit) return remote.close();
     show("result");
+    mine = visit;
     studio = new Studio(new Model(r.dir, auto), remote, r, { ...facts, before }, (open) => {
       goStart();
       if (open) picture.click();
     }, source);
   } catch (e) {
     remote.close();
+    if (mine !== visit) return;
     return goStart(`The last picture could not be opened. ${e instanceof Error ? e.message : e}`);
   }
   describe(r);
