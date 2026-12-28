@@ -2,6 +2,8 @@
 import { BINS, empty } from "./charts";
 import type { Counts } from "./charts";
 import { $, button, clamp, closeMenu, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
+import { develop, download } from "./files";
+import type { FileKind } from "./files";
 import type { Icon } from "./icons";
 import { KINDS, isPass, layer } from "./layers";
 import type { Kind, Layer, Pass, Point, Stroke } from "./layers";
@@ -35,8 +37,6 @@ const TOOLS: [Tool, Icon, string, string][] = [
   ["in", "paintIn", "Paint the layer in", "B"], ["out", "paintOut", "Paint the layer out", "E"], ["lasso", "lasso", "Lasso", "O"],
 ];
 const RATIOS: [string, string][] = [["free", "Free"], ["same", "Original"], ["1.5", "3:2"], ["1.7778", "16:9"], ["1", "1:1"]];
-const FILES = { jpeg: ["jpg", "image/jpeg"], tiff: ["tif", "image/tiff"], tiff32: ["tif", "image/tiff"], fits: ["fits", "application/fits"] } as const;
-type FileKind = keyof typeof FILES;
 
 /** Fixed places for the panels that are always open on a computer screen. */
 const DESK = matchMedia("(min-width: 1360px) and (pointer: fine)");
@@ -929,16 +929,13 @@ export class Studio {
     if (this.saving) return;
     this.saving = true;
     say("Preparing the picture in full size");
-    const { model, file: r } = this, worker = new Remote();
+    const { model } = this;
     try {
-      const bytes = await worker.call("develop", r.dir, r.master, kind, JSON.stringify(model.touched ? model.live() : model.look));
-      const [extension, type] = FILES[kind];
-      return new File([bytes], `astro-pipe-${kind === "tiff32" ? "linear-" : ""}${new Date().toISOString().slice(0, 10)}.${extension}`, { type });
+      return await develop(this.file, kind, model.touched ? model.live() : model.look);
     } catch (e) {
       say(`Not saved: ${e instanceof Error ? e.message : e}`);
     } finally {
       this.saving = false;
-      worker.close();
     }
   }
 
@@ -948,9 +945,7 @@ export class Studio {
   }
 
   private download(file: File) {
-    const link = element("a", { href: URL.createObjectURL(file), download: file.name });
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    download(file);
     say("Saved to downloads");
   }
 
