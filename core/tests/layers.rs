@@ -45,7 +45,7 @@ fn scene(unit: usize, extra: impl Fn(usize, usize, usize) -> f32) -> Edit {
         finished: false,
         land: Vec::new(),
         trails: false,
-        level: [0.0; 3],
+        light: None,
     })
 }
 

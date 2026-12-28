@@ -1,6 +1,7 @@
 use astro_core::edit::{Edit, Look, Picture};
 use astro_core::export;
 use astro_core::frame::Source;
+use astro_core::landscape::compose::Field;
 use astro_core::linear::Linear;
 use astro_synth::rng::Rng;
 
@@ -152,4 +153,40 @@ fn exports_have_the_right_size() {
     assert!(fits.starts_with(b"SIMPLE  =                    T"));
     let jpeg = export::jpeg(&p).unwrap();
     assert_eq!(&jpeg[..3], [0xFF, 0xD8, 0xFF]);
+}
+
+/// A dark hill below a sky with a strong glow at the horizon. `wrong` moves the border of the mask.
+fn hill(wrong: usize) -> Linear {
+    let mut l = stack(0.0, 0.0);
+    let glow = |y: usize| 0.01 + 0.03 * (y as f32 / H as f32).powi(2);
+    for (i, _) in (0..W * H).enumerate() {
+        let y = i / W;
+        for p in &mut l.rgb {
+            // The stack holds the difference from the sky, so the hill is negative.
+            p[i] = if y < 320 { p[i] } else { 0.002 - glow(y) + p[i] * 0.01 };
+        }
+    }
+    l.land = (0..W * H).map(|i| f32::from(i / W >= 320 + wrong)).collect();
+    let field = Field::new(16, W / 16, (0..W / 16 * (H / 16)).map(|i| glow(i / (W / 16) * 16 + 8)).collect());
+    l.light = Some([field.clone(), field.clone(), field]);
+    l
+}
+
+#[test]
+fn landscape_has_its_true_light() {
+    let l = hill(0);
+    assert!(l.rgb[1][400 * W + 5] < -0.01);
+    assert!((l.true_value(1, 400 * W + 5) - 0.002).abs() < 5e-4, "files hold the true light");
+    let render = |wrong: usize, land: f32| Edit::new(hill(wrong)).render(&Look { land, ..Look::default() });
+    let p = render(0, 0.5);
+    let (sky, ground) = (grey(patch(&p, 5, 285)), grey(patch(&p, 5, 445)));
+    println!("sky {sky} ground {ground}");
+    assert!(sky > 0.12 && ground > 0.01 && ground < 0.6 * sky);
+    // The ground is even, although the sky light behind it was not.
+    assert!((grey(patch(&p, 5, 345)) - ground).abs() < 0.4 * ground);
+    assert!(grey(patch(&render(0, 1.0), 5, 445)) > 1.5 * ground, "the slider lifts the ground");
+    // A border that lies 30 pixels too low must not show.
+    let q = render(30, 0.5);
+    let [right, wrong] = [&p, &q].map(|p| grey(patch(p, 5, 330)));
+    assert!((right - wrong).abs() < 0.02, "{right} {wrong}");
 }

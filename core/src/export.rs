@@ -23,12 +23,14 @@ pub fn tiff(p: &Picture) -> Vec<u8> {
 }
 
 /// Linear stack as 32-bit TIFF, for picture editors that cannot read FITS. The sky level is
-/// raised a little, because many programs cut negative values.
+/// raised a little, because many programs cut negative values. A landscape has its true light instead.
 pub fn tiff32(l: &Linear) -> Vec<u8> {
     let mut out = tiff_head(l.width, l.height, 32);
     let mut variance: Vec<f32> = l.variance[1].iter().step_by(31).copied().collect();
-    let base = 10.0 * median(&mut variance).sqrt();
-    out.extend((0..l.width * l.height).flat_map(|i| [0, 1, 2].map(|c| (l.rgb[c][i] + base).to_le_bytes())).flatten());
+    let base = if l.light.is_some() { 0.0 } else { 10.0 * median(&mut variance).sqrt() };
+    out.extend(
+        (0..l.width * l.height).flat_map(|i| [0, 1, 2].map(|c| (l.true_value(c, i) + base).to_le_bytes())).flatten(),
+    );
     out
 }
 
@@ -91,8 +93,8 @@ pub fn fits(l: &Linear) -> Vec<u8> {
     }
     out.extend(format!("{:<80}", "END").bytes());
     out.resize(out.len().next_multiple_of(2880), b' ');
-    for plane in &l.rgb {
-        out.extend(plane.iter().flat_map(|v| v.to_be_bytes()));
+    for c in 0..3 {
+        out.extend((0..l.width * l.height).flat_map(|i| l.true_value(c, i).to_be_bytes()));
     }
     out.resize(out.len().next_multiple_of(2880), 0);
     out

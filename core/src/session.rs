@@ -147,6 +147,19 @@ const ALIGN: usize = 16;
 /// Distance from a hot pixel to pixels without its light, after a camera has developed the photo.
 const BLOB: usize = 6;
 
+impl Land {
+    /// The line is an edge of the landscape, not a satellite. A satellite can end at the horizon.
+    fn holds(&self, t: &Streak, shift: [f64; 2]) -> bool {
+        const POINTS: usize = 32;
+        let near = 0.5 * t.reach + 2.0 * self.mask.cell as f32;
+        let inside = (0..=POINTS).filter(|&k| {
+            let at = |a: usize| (t.from[a] + (t.to[a] - t.from[a]) * k as f32 / POINTS as f32) as f64 - shift[a];
+            self.mask.distance(at(0), at(1)) < near
+        });
+        self.mask.has_ground() && 5 * inside.count() > 2 * POINTS
+    }
+}
+
 impl Job {
     pub fn new(analyses: &[Analysis], cues: &Cues, settings: &Settings) -> Result<Job, String> {
         let mut chosen = analyses.to_vec();
@@ -190,7 +203,11 @@ impl Job {
             vec![Vec::new(); analyses.len()]
         } else {
             let found: Vec<Vec<Streak>> = chosen.iter().map(|a| a.streaks.clone()).collect();
-            streaks::vet(&found, &job.plan)
+            let mut lines = streaks::vet(&found, &job.plan);
+            if let Some(land) = &job.land {
+                lines.iter_mut().zip(&land.tripod.shift).for_each(|(l, s)| l.retain(|t| !land.holds(t, *s)));
+            }
+            lines
         };
         job.level = job.land.as_ref().map(|_| compose::mean_level(&job.plan));
         Ok(job)
@@ -232,7 +249,10 @@ impl Job {
     pub fn prepare(&self, frame: &mut Frame, i: usize, defects: &Defects) {
         if let Ok(place) = &self.plan.frames[i] {
             defects.correct(frame, place.noise);
-            streaks::mask(frame, &self.streaks[i]);
+            // The ground needs all its light, and rejects satellites itself.
+            if self.mode != Mode::Landscape {
+                streaks::mask(frame, &self.streaks[i]);
+            }
         }
     }
 
@@ -305,8 +325,9 @@ impl Job {
         let (w, h) = (plan.width, plan.height);
         let offset = land.tripod.shift[plan.reference];
         let (mut rgb, alpha, mean, variance) = self.develop_ground(land, ground);
-        compose::to_sky_zero(&mut rgb, plan, &mean, offset);
-        let rgb = rgb.map(|p| demosaic::moved(&p, w, h, offset));
+        let light = compose::removed_light(plan, &mean, offset);
+        rgb.iter_mut().for_each(|p| *p = demosaic::moved(p, w, h, offset));
+        compose::to_sky_zero(&mut rgb, w, &light);
         let alpha: Vec<f32> = demosaic::moved(&alpha, w, h, offset).into_iter().map(|a| a.clamp(0.0, 1.0)).collect();
         let cover = compose::coverage(plan, &land.mask, &land.tripod, land.margin);
         let settings = compose::Settings {
@@ -323,7 +344,7 @@ impl Job {
             }
         }
         out.rgb = joined;
-        out.level = mean.map(|m| m.mean());
+        out.light = Some(light);
         out.land = alpha.into_iter().map(|a| 1.0 - a).collect();
     }
 
@@ -338,9 +359,10 @@ impl Job {
         for (plane, stars) in out.rgb.iter_mut().zip(stars) {
             plane.iter_mut().zip(stars).zip(&alpha).for_each(|((v, s), a)| *v += a * s);
         }
-        compose::to_sky_zero(&mut out.rgb, plan, &mean, [0.0; 2]);
+        let light = compose::removed_light(plan, &mean, [0.0; 2]);
+        compose::to_sky_zero(&mut out.rgb, plan.width, &light);
         out.variance = variance;
-        out.level = mean.map(|m| m.mean());
+        out.light = Some(light);
         out.trails = true;
         if land.mask.has_ground() {
             out.land = alpha.into_iter().map(|a| 1.0 - a).collect();
@@ -495,6 +517,7 @@ impl Job {
     /// The photo without its ground, for the sky stack.
     pub fn hide_ground(&self, frame: &mut Frame, i: usize) {
         if let (Some(land), true) = (&self.land, self.mode == Mode::Landscape) {
+            streaks::mask(frame, &self.streaks[i]);
             land.mask.hide_ground(frame, land.tripod.shift[i], land.margin);
         }
     }

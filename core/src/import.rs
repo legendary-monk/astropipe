@@ -47,7 +47,10 @@ pub fn photo(bytes: Vec<u8>) -> Result<Frame, String> {
     }
     match image::guess_format(&bytes).ok() {
         Some(ImageFormat::Jpeg | ImageFormat::Png) => picture(&bytes).map(mosaic),
-        Some(ImageFormat::Tiff) if !is_raw(&bytes) => picture(&bytes).map(mosaic),
+        // A camera without these marks has sensor data that no picture reader knows.
+        Some(ImageFormat::Tiff) if !is_raw(&bytes) => {
+            picture(&bytes).map(mosaic).or_else(|e| decode(bytes).map_err(|_| e))
+        }
         // Some editors add the marks of a RAW file to finished pictures.
         Some(ImageFormat::Tiff) => decode(bytes.clone()).or_else(|e| picture(&bytes).map(mosaic).map_err(|_| e)),
         _ => decode(bytes),
@@ -67,6 +70,10 @@ fn mosaic(l: Linear) -> Frame {
 /// A TIFF file whose first directory names a DNG version, a camera pattern or a camera without
 /// a plain RGB picture is a RAW file.
 fn is_raw(b: &[u8]) -> bool {
+    // Canon CR2 starts with small pictures.
+    if b.get(8..10) == Some(b"CR") {
+        return true;
+    }
     let little = b.starts_with(b"II");
     let n16 = |at: usize| {
         let v: Option<[u8; 2]> = b.get(at..at + 2).and_then(|v| v.try_into().ok());
@@ -368,5 +375,17 @@ impl<'a> Fits<'a> {
             ..Meta::default()
         };
         Frame { width: w, height: h, data, source: Source { pattern, meta, ..Source::default() } }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canon_files_are_raw() {
+        // Header of a CR2 file. Its first directory describes a small JPEG picture.
+        assert!(is_raw(b"II*\0\x10\0\0\0CR\x02\0\0\0\0\0\0\0"));
+        assert!(!is_raw(b"II*\0\x08\0\0\0\0\0\0\0\0\0\0\0"));
     }
 }
