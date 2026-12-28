@@ -23,7 +23,9 @@ fn scene(unit: usize, extra: impl Fn(usize, usize, usize) -> f32) -> Edit {
             let d2 = (px - NEBULA.0 as f32).powi(2) + (py - NEBULA.1 as f32).powi(2);
             let glow = 0.012 * (-d2 / (2.0 * 60f32.powi(2))).exp();
             let (dx, dy) = (px.rem_euclid(80.0) - 40.0, py.rem_euclid(80.0) - 40.0);
-            let star = 0.3 * (-(dx * dx + dy * dy) / 3.0).exp();
+            // Every star has its own brightness. Of equal stars, the noise would choose the brightest.
+            let step = ((px / 80.0).floor() * 5.0 + (py / 80.0).floor() * 3.0).rem_euclid(11.0);
+            let star = (0.3 + 0.02 * step) * (-(dx * dx + dy * dy) / 3.0).exp();
             for (c, p) in rgb.iter_mut().enumerate() {
                 p[y * w + x] = glow * [1.0, 0.4, 0.5][c]
                     + star * [1.0, 0.9, 0.8][c]

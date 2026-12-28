@@ -1,11 +1,14 @@
 //! Runs a full session on a computer. The web app does the same with browser workers.
 
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
 use astro_core::aligned::{Aligner, Choice};
 use astro_core::analyse::{Analysis, Star, analyse};
-use astro_core::calibrate::{Calibration, Kind, Master};
+use astro_core::calibrate::{Calibration, Kind, Masters};
 use astro_core::comet::{Stars, Track};
 use astro_core::frame::Frame;
-use astro_core::import::{Values, photo, photo_as};
+use astro_core::import::{Values, calibrator, photo_as};
 use astro_core::linear::Linear;
 use astro_core::register::Plan;
 use astro_core::session::{Job, Mode, Piece, Settings, Survey};
@@ -40,28 +43,26 @@ pub struct Session {
     pub track: Option<Track>,
     /// Memory of the unfinished stack.
     pub bytes: usize,
+    /// Why some photos did not get the dark or flat correction.
+    pub misfit: Option<&'static str>,
     /// Stars of the photo that sets the geometry.
     pub reference: Vec<Star>,
 }
 
-/// Joins calibration photos. Each entry holds the kind and the bytes of one file.
-pub fn calibration(photos: impl Iterator<Item = Result<(Kind, Vec<u8>), String>>) -> Result<Calibration, String> {
-    let (mut dark, mut bias, mut flats) = (Master::default(), Master::default(), Vec::new());
-    for entry in photos {
-        let (kind, bytes) = entry?;
-        match kind {
-            Kind::Dark => dark.add(&photo(bytes)?, kind, None)?,
-            Kind::Bias => bias.add(&photo(bytes)?, kind, None)?,
-            // Flats need the finished bias.
-            Kind::Flat => flats.push(bytes),
+/// Joins calibration photos for the correction of `photo`, one of the photos to stack. `load` reads a file.
+pub fn calibration(
+    photo: &Frame,
+    files: &[(Kind, PathBuf)],
+    load: impl Fn(&Path) -> Result<Vec<u8>, String>,
+) -> Result<Calibration, String> {
+    let mut masters = Masters::new(photo);
+    for wanted in [Kind::Bias, Kind::Dark, Kind::Flat] {
+        for (kind, file) in files.iter().filter(|f| f.0 == wanted) {
+            let done = calibrator(load(file)?, photo).and_then(|frame| masters.add(&frame, *kind));
+            done.map_err(|e| format!("{}: {e}", file.display()))?;
         }
     }
-    let level = (bias.count() > 0).then(|| bias.clone().finish());
-    let mut flat = Master::default();
-    for bytes in flats {
-        flat.add(&photo(bytes)?, Kind::Flat, level.as_deref())?;
-    }
-    Calibration::new(dark, bias, flat)
+    Ok(masters.finish())
 }
 
 pub fn run(
@@ -71,10 +72,11 @@ pub fn run(
     progress: &(dyn Fn(&str, usize) + Sync),
 ) -> Result<Session, String> {
     let batch = rayon::current_num_threads().clamp(1, 8);
+    let misfit = OnceLock::new();
     let open = |i: usize| -> Result<Frame, String> {
         let mut frame = load(i).and_then(|b| photo_as(b, options.values))?;
-        if options.calibration.mismatch(&frame).is_none() {
-            options.calibration.apply(&mut frame);
+        if let Some(fault) = options.calibration.apply(&mut frame) {
+            let _ = misfit.set(fault);
         }
         Ok(frame)
     };
@@ -174,13 +176,23 @@ pub fn run(
         job = second;
     }
     let reference = std::mem::take(&mut measured[job.plan.reference].stars);
-    Ok(Session { linear, mode: job.mode, bytes: job.bytes, reference, plan: job.plan, track: job.track })
+    Ok(Session {
+        misfit: misfit.into_inner(),
+        linear,
+        mode: job.mode,
+        bytes: job.bytes,
+        reference,
+        plan: job.plan,
+        track: job.track,
+    })
 }
 
 /// Finds where the stack points on the sky. `first` holds the bytes of one photo of the session.
 pub fn sky(session: &Session, first: &[u8]) -> Result<Solution, String> {
     let linear = &session.linear;
-    let (mut spots, ground) = Plate::of(linear).stars();
+    let plate = Plate::of(linear);
+    let bright = plate.bright();
+    let (mut spots, ground) = plate.stars();
     if linear.trails {
         // The stack shows lines, but one photo shows stars.
         let size = [linear.width as f64, linear.height as f64];
@@ -189,8 +201,13 @@ pub fn sky(session: &Session, first: &[u8]) -> Result<Solution, String> {
     }
     let camera = starmap::placed(&session.plan.camera, linear.origin, session.plan.out.zoom);
     let mut hints = Hints::read(first);
-    // The position in the header belongs to a photo, not to the stack.
-    hints.solved = None;
+    // The position in the header belongs to the photo. The stack has the same geometry, but other borders.
+    let (width, zoom) = (session.plan.width as f64, session.plan.out.zoom);
+    if let Some(solved) = hints.solved.take() {
+        let part = solved.cut(width * zoom, linear.origin, linear.width as f64);
+        let stars = catalogue::load(Some(catalogue::DEEP))?;
+        hints.solved = Some(part.check([linear.width, linear.height], &bright, &stars));
+    }
     hints.time = hints.time.or_else(|| session.plan.source.meta.taken_at.clone());
     let find = |deep| starmap::find(&spots, [linear.width, linear.height], Some(camera), &hints, ground.clone(), deep);
     match find(None) {

@@ -254,6 +254,34 @@ fn phone_sessions_give_an_even_sky() {
     }
 }
 
+/// A nebula in the picture centre looks like lens shading, but it moves with the stars. It must stay.
+/// With strong shading as well, both stay, because the stacker cannot separate them.
+#[test]
+fn a_nebula_in_the_centre_is_no_lens_shading() {
+    for shading in [[0.0; 3], [0.6, 0.5, 0.45]] {
+        let (w, h) = (1200usize, 900usize);
+        let mut scene = Scene::tracked(w, h, 900, 107);
+        (scene.ois, scene.satellite_rate, scene.shading, scene.gradient) = (35.0, 0.0, shading, 0.0);
+        let centre = [w as f64 / 2.0, h as f64 / 2.0];
+        let dir = scene.unproject(centre, 10);
+        scene.glows.push(astro_synth::scene::Glow { dir, radius: 0.12 * w as f64, level: [45.0, 31.0, 27.0] });
+        let s = stack(&scene, 20, Options::default());
+        let l = &s.linear;
+        let place = scene.project(dir, s.plan.reference).unwrap();
+        let level = |x: f64, y: f64| {
+            let (x, y) = ((x - l.origin[0] as f64) as usize, (y - l.origin[1] as f64) as usize);
+            let mut v: Vec<f32> = (0..1600).map(|i| l.rgb[1][(y - 20 + i / 40) * l.width + x - 20 + i % 40]).collect();
+            v.sort_by(f32::total_cmp);
+            v[800] * (scene.white - scene.black)
+        };
+        let sides = (level(place[0] - 420.0, place[1]) + level(place[0] + 420.0, place[1])) / 2.0;
+        let light = (level(place[0], place[1]) - sides) / 31.0;
+        println!("shading {shading:?}: light of the nebula {light:.2}");
+        // 0.14 and 0.36 when the round part of the sky counts as shading.
+        assert!(light > 0.9 && (shading[0] > 0.0 || light < 1.1));
+    }
+}
+
 /// Typical distance of the stack from the exact scene, in sensor units, for some pixels.
 fn error(scene: &Scene, s: &Session, truth: &[f32], wanted: impl Fn(usize, usize) -> bool) -> f32 {
     let (l, w) = (&s.linear, scene.width);

@@ -16,6 +16,7 @@ use crate::skymap::{SkyMap, camera_background, certainty};
 use crate::stack::CLIP;
 use crate::surface::Surface;
 use crate::track::{Grid, Sighting, track};
+use crate::vignette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -324,9 +325,29 @@ impl Plan {
             let mut levels: Vec<f32> = used.iter().map(|m| median(&mut m.layers[c].clone())).collect();
             (high - low) / median(&mut levels).max(1e-6)
         };
-        // Rounding makes weak rings, and those do belong to the camera.
-        if !self.rounded() && (0..3).map(strength).fold(0.0, f32::max) < STRONG {
-            camera_sky.layers.iter_mut().for_each(|l| l.fill(0.0));
+        let nothing = |mut map: SkyMap| {
+            map.layers.iter_mut().for_each(|l| l.fill(0.0));
+            map
+        };
+        if (0..3).map(strength).fold(0.0, f32::max) >= STRONG {
+            /// More frames make the result no better, only slower.
+            const ENOUGH: usize = 40;
+            let mut frames: Vec<(&Placement, &SkyMap)> =
+                self.frames.iter().zip(maps).filter_map(|(p, m)| Some((p.as_ref().ok()?, (*m)?))).collect();
+            frames = frames.iter().copied().step_by(frames.len().div_ceil(ENOUGH).max(1)).collect();
+            let session = vignette::Session {
+                width: w,
+                height: h,
+                camera: &self.camera,
+                drift: self.drift,
+                rounded: self.rounded(),
+                frames,
+                noise,
+            };
+            camera_sky = session.shading(&camera_sky).unwrap_or_else(|| nothing(camera_sky));
+        } else if !self.rounded() {
+            // Rounding makes weak rings, and those do belong to the camera.
+            camera_sky = nothing(camera_sky);
         }
         for (p, map) in self.frames.iter_mut().zip(maps) {
             if let (Ok(p), Some(map)) = (p, map) {

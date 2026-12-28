@@ -3,7 +3,7 @@ import { PREVIEW, Runner, matchFiles, settings } from "./session";
 import type { Progress, Step } from "./session";
 import { loadState, readFile, saveState, tidy } from "./store";
 import type { Result, Settings, State } from "./store";
-import { Slots } from "./calibration";
+import { Slots, inWords, count, sortOut } from "./calibration";
 import type { Calibrator } from "./calibration";
 import { Options } from "./stacking";
 import { $, button, element, tooltips } from "./dom";
@@ -95,9 +95,12 @@ function choose(all: File[]): File[] {
 }
 
 /** Several photos make a stack. One picture opens in the editor. */
-function take(all: File[]) {
+async function take(all: File[]) {
   if (!all.length || opening || runner) return;
-  const photos = choose(all);
+  const { photos, found } = await sortOut(choose(all));
+  if (opening || runner) return;
+  slots.add(found);
+  if (!photos.length && found.length) return goHome(`The app added ${inWords(count(found))}. Now choose the photos of the sky.`);
   if (!photos.length) return goHome("The app cannot read these files. Set the camera to RAW or JPEG. HEIC does not work.");
   if (photos.length === 1) return void openFile(photos[0]!);
   if (photos.length < 3) return goHome("Two photos are too few for a stack. Select at least 3 photos of one night, or one picture to edit it.");
@@ -136,7 +139,7 @@ addEventListener("drop", (e) => {
   void dropped(e.dataTransfer).then((all) => {
     if (!all.length) return;
     goHome();
-    take(all);
+    void take(all);
   });
 });
 
@@ -221,7 +224,7 @@ const files = $<HTMLInputElement>("files");
 files.onchange = () => {
   const all = [...(files.files ?? [])];
   files.value = "";
-  take(all);
+  void take(all);
 };
 
 /** What the editor needs to stack the same photos again. */

@@ -3,9 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::solve::Spot;
-use crate::analyse::analyse;
+use crate::analyse::{analyse, median};
 use crate::frame::{Frame, Source};
 use crate::linear::Linear;
+use crate::par;
 
 /// Columns of the coarse map of the landscape.
 const COLUMNS: usize = 48;
@@ -83,6 +84,48 @@ impl Plate {
         linear.rgb.iter().enumerate().for_each(|(i, p)| out.add(i, p));
         out.add(6, &linear.land);
         out
+    }
+
+    /// Places with the most light above their surroundings, brightest first. This includes burnt-out stars,
+    /// which [`Self::stars`] leaves out.
+    pub fn bright(&self) -> Vec<[f64; 2]> {
+        /// Cells along the width, and the distance of the surroundings in cells.
+        const CELLS: usize = 400;
+        const AROUND: usize = 4;
+        const MOST: usize = 130;
+        let f = &self.frame;
+        let side = f.width.div_ceil(CELLS).next_multiple_of(2);
+        let (cols, rows) = (f.width / side, f.height / side);
+        // Red, green and blue have the same share of all cells.
+        let cells = par::map(cols * rows, |i| {
+            let (x, y) = (i % cols * side, i / cols * side);
+            (y..y + side).flat_map(|y| &f.data[y * f.width + x..][..side]).sum::<f32>()
+        });
+        let mut out: Vec<(f32, [f64; 2])> = Vec::new();
+        for y in AROUND..rows.saturating_sub(AROUND) {
+            for x in AROUND..cols.saturating_sub(AROUND) {
+                let at = |dx: usize, dy: usize, r: usize| cells[(y + dy - r) * cols + x + dx - r];
+                let near = |r: usize| (0..(2 * r + 1).pow(2)).map(move |i| (i % (2 * r + 1), i / (2 * r + 1)));
+                let own = at(0, 0, 0);
+                // Of two equal cells, the first one counts.
+                if near(2).any(|(a, b)| at(a, b, 2) > own || (at(a, b, 2) == own && (b, a) < (2, 2))) {
+                    continue;
+                }
+                let edge = |v: usize| v == 0 || v == 2 * AROUND;
+                let ring = near(AROUND).filter(|&(a, b)| edge(a) || edge(b)).map(|(a, b)| at(a, b, AROUND));
+                let sky = median(&mut ring.collect::<Vec<_>>());
+                let (mut sum, mut place) = (0f64, [0f64; 2]);
+                for (a, b) in near(2) {
+                    let light = (at(a, b, 2) - sky).max(0.0) as f64;
+                    sum += light;
+                    place = [place[0] + light * (x + a - 2) as f64, place[1] + light * (y + b - 2) as f64];
+                }
+                let scale = (side * self.factor) as f64;
+                out.push((own - sky, place.map(|p| (p / sum.max(1e-12) + 0.5) * scale - 0.5)));
+            }
+        }
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.into_iter().take(MOST).map(|v| v.1).collect()
     }
 
     /// Stars of the sky in pixels of the picture, brightest first, and the landscape.

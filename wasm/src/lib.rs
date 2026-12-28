@@ -3,7 +3,7 @@
 
 use astro_core::aligned::{Aligner, Tone, block, small};
 use astro_core::analyse::Analysis;
-use astro_core::calibrate::{Calibration, Kind};
+use astro_core::calibrate::{Calibration, Kind, Masters};
 use astro_core::comet::Stars;
 use astro_core::defects::{Defects, SensorStats};
 use astro_core::edit::{Edit, Look, Preview};
@@ -13,10 +13,10 @@ use astro_core::linear::{Linear, Rect};
 use astro_core::session::{Job, Piece, Settings, Sums, Survey};
 use astro_core::stack::Pass;
 use astro_core::starmap::detect::{Ground, Plate};
-use astro_core::starmap::hints::Hints;
+use astro_core::starmap::hints::{Hints, Solved};
 use astro_core::starmap::solve::Spot;
 use astro_core::starmap::{self, Solution};
-use astro_core::{calibrate, export, import};
+use astro_core::{export, import};
 use wasm_bindgen::prelude::*;
 
 type Outcome<T> = Result<T, JsError>;
@@ -134,38 +134,32 @@ pub fn sky_path(job: &str, x: f64, y: f64) -> Outcome<Vec<f64>> {
 
 /// Joins calibration photos of all kinds.
 #[wasm_bindgen]
-#[derive(Default)]
 pub struct Calibrator {
-    dark: calibrate::Master,
-    bias: calibrate::Master,
-    flat: calibrate::Master,
-    level: Option<Vec<f32>>,
+    photo: Frame,
+    masters: Masters,
 }
 
 #[wasm_bindgen]
 impl Calibrator {
+    /// Takes one of the photos to correct.
     #[wasm_bindgen(constructor)]
-    pub fn new() -> Calibrator {
-        Calibrator::default()
+    pub fn new(photo: Raw) -> Calibrator {
+        let masters = Masters::new(&photo.0);
+        Calibrator { photo: Frame { data: Vec::new(), ..photo.0 }, masters }
     }
 
     /// `kind` is "dark", "bias" or "flat". All bias photos must come before the first flat.
-    pub fn add(&mut self, kind: &str, raw: &Raw) -> Outcome<()> {
-        match kind {
-            "dark" => self.dark.add(&raw.0, Kind::Dark, None),
-            "bias" => self.bias.add(&raw.0, Kind::Bias, None),
-            _ => {
-                if self.level.is_none() && self.bias.count() > 0 {
-                    self.level = Some(self.bias.clone().finish());
-                }
-                self.flat.add(&raw.0, Kind::Flat, self.level.as_deref())
-            }
-        }
-        .map_err(fail)
+    pub fn add(&mut self, kind: &str, file: Inbox) -> Outcome<()> {
+        let kind = match kind {
+            "dark" => Kind::Dark,
+            "bias" => Kind::Bias,
+            _ => Kind::Flat,
+        };
+        import::calibrator(file.0, &self.photo).and_then(|frame| self.masters.add(&frame, kind)).map_err(fail)
     }
 
-    pub fn finish(self) -> Outcome<Vec<u8>> {
-        Ok(Calibration::new(self.dark, self.bias, self.flat).map_err(fail)?.to_bytes())
+    pub fn finish(self) -> Vec<u8> {
+        self.masters.finish().to_bytes()
     }
 }
 
@@ -175,7 +169,7 @@ impl Calibrator {
 pub struct Engine {
     survey: Survey,
     calibration: Calibration,
-    mismatch: Option<String>,
+    misfit: Option<String>,
     defects: Defects,
     job: Option<Job>,
     pieces: Vec<(usize, Piece)>,
@@ -196,12 +190,8 @@ impl Engine {
     }
 
     fn calibrate(&mut self, frame: &mut Frame) {
-        if self.calibration.is_empty() {
-            return;
-        }
-        match self.calibration.mismatch(frame) {
-            None => self.calibration.apply(frame),
-            Some(reason) => self.mismatch = Some(reason.into()),
+        if let Some(fault) = self.calibration.apply(frame) {
+            self.misfit = Some(fault.into());
         }
     }
 }
@@ -219,9 +209,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Why the calibration photos do not fit the last photos.
-    pub fn mismatch(&self) -> Option<String> {
-        self.mismatch.clone()
+    /// Why some calibration photos were not used, or not for all photos of this worker.
+    pub fn calibration_notes(&self) -> Vec<String> {
+        self.calibration.notes.iter().chain(&self.misfit).cloned().collect()
     }
 
     /// Measures photo `i` of `count` and learns the sensor defects. Returns the analysis.
@@ -735,6 +725,8 @@ pub struct SkyFinder {
     plate: Option<Plate>,
     plane: Vec<f32>,
     stars: Vec<Spot>,
+    /// Places with the most light, to check the position in a file.
+    bright: Vec<[f64; 2]>,
     ground: Option<Ground>,
 }
 
@@ -745,7 +737,7 @@ impl SkyFinder {
     pub fn new(header: &str) -> Outcome<SkyFinder> {
         let header = parse::<Stored<Linear>>(header)?.inner;
         let plate = Some(Plate::new(header.width, header.height, &header.source));
-        Ok(SkyFinder { header, plate, plane: Vec::new(), stars: Vec::new(), ground: None })
+        Ok(SkyFinder { header, plate, plane: Vec::new(), stars: Vec::new(), bright: Vec::new(), ground: None })
     }
 
     /// Room for one plane of the picture. The same memory serves all planes.
@@ -766,6 +758,7 @@ impl SkyFinder {
     pub fn detect(&mut self, photo: Option<String>) -> Outcome<usize> {
         self.plane = Vec::new();
         if let Some(plate) = self.plate.take() {
+            self.bright = plate.bright();
             (self.stars, self.ground) = plate.stars();
         }
         if let Some(photo) = photo {
@@ -777,14 +770,29 @@ impl SkyFinder {
         Ok(self.stars.len())
     }
 
-    /// `camera` is the one of the session, and `zoom` the size of the picture against the sensor. `deep`
-    /// holds the file with faint stars. Returns `{"solution": ...}` or `{"problem": ..., "text": ...}`.
-    pub fn find(&self, camera: Option<String>, zoom: f64, hints: &str, deep: Option<Vec<u8>>) -> Outcome<String> {
+    /// `camera` is the one of the session, and `zoom` the size of the picture against the sensor. `width`
+    /// is that of the photo that the hints come from, when that is not the picture itself. `deep` holds the file with faint stars. Returns `{"solution": ...}` or `{"problem": ..., "text": ...}`.
+    pub fn find(
+        &self,
+        camera: Option<String>,
+        zoom: f64,
+        hints: &str,
+        width: Option<f64>,
+        deep: Option<Vec<u8>>,
+    ) -> Outcome<String> {
         let camera = camera.map(|c| parse(&c)).transpose()?;
         let camera = camera.map(|c| starmap::placed(&c, self.header.origin, zoom));
         let mut hints: Hints = parse(hints)?;
         hints.time = hints.time.or_else(|| self.header.source.meta.taken_at.clone());
+        if let Some(width) = width {
+            let cut = |s: Solved| s.cut(width * zoom, self.header.origin, self.header.width as f64);
+            hints.solved = hints.solved.map(cut);
+        }
         let size = [self.header.width, self.header.height];
+        if let Some(solved) = hints.solved.take() {
+            let stars = catalogue::load(deep.as_deref()).map_err(fail)?;
+            hints.solved = Some(solved.check(size, &self.bright, &stars));
+        }
         match starmap::find(&self.stars, size, camera, &hints, self.ground.clone(), deep.as_deref()) {
             Ok(solution) => json(&serde_json::json!({ "solution": solution })),
             Err(problem) => json(&serde_json::json!({ "problem": problem, "text": problem.to_string() })),

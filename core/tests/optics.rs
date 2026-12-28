@@ -195,6 +195,23 @@ fn deblurring_makes_stars_small_and_round() {
     }
 }
 
+/// Dark clouds are darker than the sky level around them. A mono camera has no other colours that could help.
+#[test]
+fn deblurring_works_beside_dark_clouds() {
+    let sky = Sky::new(3.5, 0.0, 5);
+    let mut l = sky.stack();
+    let cloud = |i: usize| 8.0 * NOISE as f32 * ((i % W) as f32 / 9.0).sin() * ((i / W) as f32 / 7.0).cos();
+    let grey: Vec<f32> = l.rgb[1].iter().enumerate().map(|(i, v)| v - cloud(i)).collect();
+    l.rgb = [grey.clone(), grey.clone(), grey];
+    let width = |deblur: f32| {
+        let (rgb, level) = light(&sky, &l, deblur);
+        median(sky.near(0.5, 5.0).map(|s| size(&rgb[1], level, s).0).collect())
+    };
+    let (before, after) = (width(0.0), width(1.0));
+    println!("width {before:.2} to {after:.2}");
+    assert!(after < 0.8 * before);
+}
+
 #[test]
 fn deblurring_tells_why_it_is_not_possible() {
     let why = |l: Linear| Edit::new(l).star_shape().unwrap_err();

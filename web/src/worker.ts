@@ -27,9 +27,9 @@ let chunk = new ArrayBuffer(CHUNK);
  *  while its next block is on the way, and the read never ends. */
 const streams = new Set<ReadableStream>();
 
-/** Reads and decodes a photo. One small buffer serves all files, because hundreds of file-size
+/** Copies a file into the memory of the core. One small buffer serves all files, because hundreds of file-size
  *  buffers would fill the phone memory before the browser frees them. */
-async function read(file: Blob): Promise<Raw> {
+async function receive(file: Blob): Promise<Inbox> {
   const inbox = new Inbox(file.size);
   const stream = file.stream(), reader = stream.getReader({ mode: "byob" });
   streams.add(stream);
@@ -54,8 +54,11 @@ async function read(file: Blob): Promise<Raw> {
     streams.delete(stream);
     chunk = mine;
   }
-  return new Raw(inbox);
+  return inbox;
 }
+
+/** Reads and decodes a photo. */
+const read = async (file: Blob): Promise<Raw> => new Raw(await receive(file));
 
 async function open(dir: string, name: string, create = false): Promise<FileSystemSyncAccessHandle> {
   const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir, { create });
@@ -160,16 +163,18 @@ function count(prune: boolean) {
 const api = {
   // ------------------------------------------------------------------ measuring
   /** Joins calibration photos and saves the result. */
-  async calibrate(dir: string, files: { kind: string; file: Blob; name: string }[]) {
-    const all = new Calibrator();
+  async calibrate(dir: string, files: { kind: string; file: File }[], photos: File[]) {
+    // The first photo that opens tells what the calibration photos must fit.
+    let photo: Raw | undefined;
+    for (const file of photos.slice(0, 5)) photo ??= await read(file).catch(() => undefined);
+    if (!photo) throw new Error("The app cannot read the first photos, so it cannot use the darks and flats.");
+    const all = new Calibrator(photo);
     const order = ["bias", "dark", "flat"];
-    for (const { kind, file, name } of [...files].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
+    for (const { kind, file } of [...files].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
       try {
-        const raw = await read(file);
-        all.add(kind, raw);
-        raw.free();
+        all.add(kind, await receive(file));
       } catch (e) {
-        throw new Error(`Calibration photo ${name}: ${e instanceof Error ? e.message : e}`);
+        throw new Error(`Calibration photo ${file.name}: ${e instanceof Error ? e.message : e}`);
       }
     }
     const bytes = all.finish() as Uint8Array<ArrayBuffer>;
@@ -178,7 +183,7 @@ const api = {
   async useCalibration(file: Blob) {
     engine.set_calibration(new Uint8Array(await file.arrayBuffer()));
   },
-  mismatch: (): string | undefined => engine.mismatch(),
+  calibrationNotes: (): string[] => engine.calibration_notes(),
   /** Also returns a small picture of the photo when `side` says how large. */
   async measure(file: Blob, i: number, count: number, side?: number): Promise<{ analysis: string; small?: ArrayBuffer }> {
     const raw = await read(file);
@@ -326,10 +331,14 @@ const api = {
     return engine.aligned(i, await read(file), choice).buffer as ArrayBuffer;
   },
 
-  /** Opens one picture and saves it like a finished stack. `values` says what its numbers mean. */
-  async importPicture(dir: string, file: Blob, side: number, values?: "light" | "display"): Promise<Finished & { frames: number }> {
+  /** Keeps what the file says about its place on the sky, for the star map. */
+  async saveHints(dir: string, file: Blob) {
     const hints = sky_hints(new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer()));
     await save(dir, "hints.json", 1, () => new TextEncoder().encode(hints));
+  },
+  /** Opens one picture and saves it like a finished stack. `values` says what its numbers mean. */
+  async importPicture(dir: string, file: Blob, side: number, values?: "light" | "display"): Promise<Finished & { frames: number }> {
+    await api.saveHints(dir, file);
     const inbox = new Inbox(file.size);
     view(inbox.span()).set(new Uint8Array(await file.arrayBuffer()));
     const { out, header, small } = await keep(dir, Master.open(inbox, values), side);
@@ -391,7 +400,7 @@ const api = {
     if (old) return JSON.parse(old) as SkySolution;
     const { width, height, planes = 6, trails } = JSON.parse(header) as { width: number; height: number; planes?: number; trails?: boolean };
     const plan = await text(dir, "plan.json");
-    const job = plan ? (JSON.parse(plan) as { plan: { camera: object; reference: number; out?: { zoom: number } } }).plan : undefined;
+    const job = plan ? (JSON.parse(plan) as { plan: { width: number; camera: object; reference: number; out?: { zoom: number } } }).plan : undefined;
     const finder = new SkyFinder(header);
     const file = await open(dir, "master.bin");
     try {
@@ -407,7 +416,7 @@ const api = {
     finder.detect(list && JSON.stringify((JSON.parse(list) as unknown[])[job!.reference]));
     const hints = (await text(dir, "hints.json")) ?? "{}";
     const find = (deep?: Uint8Array) =>
-      JSON.parse(finder.find(job && JSON.stringify(job.camera), job?.out?.zoom ?? 1, hints, deep)) as { solution?: SkySolution; problem?: string; text?: string };
+      JSON.parse(finder.find(job && JSON.stringify(job.camera), job?.out?.zoom ?? 1, hints, job?.width, deep)) as { solution?: SkySolution; problem?: string; text?: string };
     let found = find();
     if (found.problem === "needs_deep") {
       const more = await fetch(new URL("./pkg/stars-deep.bin", import.meta.url));

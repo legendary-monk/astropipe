@@ -7,6 +7,7 @@ use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 
 use crate::analyse::{analyse, median};
+use crate::calibrate::Kind;
 use crate::decode::decode;
 use crate::frame::{Frame, Meta, Source};
 use crate::icc;
@@ -91,6 +92,32 @@ pub fn photo_as(bytes: Vec<u8>, values: Option<Values>) -> Result<Frame, String>
         // Some editors add the marks of a RAW file to finished pictures.
         Some(ImageFormat::Tiff) => decode(bytes.clone()).or_else(|e| picture(&bytes).map(mosaic).map_err(|_| e)),
         _ => decode(bytes),
+    }
+}
+
+/// Opens a dark, bias or flat for the correction of `photo`. Some cameras name no colour pattern in these files.
+pub fn calibrator(bytes: Vec<u8>, photo: &Frame) -> Result<Frame, String> {
+    if bytes.starts_with(b"SIMPLE") && !photo.source.meta.developed {
+        let fits = Fits::read(&bytes)?;
+        if fits.planes == 1 && fits.pattern()?.is_none() {
+            return Ok(fits.sensor(photo.source.pattern));
+        }
+    }
+    self::photo(bytes)
+}
+
+/// What a FITS file says about its purpose. Nothing for photos of the sky, and for other files. The start of
+/// the file is enough.
+pub fn purpose(b: &[u8]) -> Option<Kind> {
+    let (cards, _) = cards(b.strip_prefix(b"SIMPLE").map(|_| b)?).ok()?;
+    let name = cards.get("IMAGETYP").or(cards.get("FRAME"))?.to_ascii_lowercase();
+    let has = |word: &str| name.contains(word);
+    match () {
+        // Darks for the flats do the work of bias photos.
+        _ if has("bias") || has("offset") || (has("dark") && has("flat")) => Some(Kind::Bias),
+        _ if has("dark") => Some(Kind::Dark),
+        _ if has("flat") => Some(Kind::Flat),
+        _ => None,
     }
 }
 
@@ -334,10 +361,34 @@ fn estimate_noise(l: &mut Linear) {
 
 fn fits(b: &[u8]) -> Result<Linear, String> {
     let file = Fits::read(b)?;
-    if file.cards.contains_key("BAYERPAT") && file.planes == 1 {
+    if file.pattern()?.is_some() {
         return Err("This FITS file holds unprocessed sensor data. Open the finished stack instead.".into());
     }
     file.picture()
+}
+
+/// The header of a FITS file, and the place where it ends.
+fn cards(b: &[u8]) -> Result<(HashMap<String, String>, usize), String> {
+    let mut cards = HashMap::new();
+    let mut at = 0;
+    loop {
+        let card = b.get(at..at + 80).ok_or("This FITS file is incomplete.")?;
+        at += 80;
+        let text = String::from_utf8_lossy(card).into_owned();
+        let key = text.get(..8).unwrap_or("").trim().to_string();
+        if key == "END" {
+            break;
+        }
+        if let Some(value) = text.get(10..).filter(|_| text.get(8..9) == Some("=")) {
+            let value = value.trim();
+            let value = match value.strip_prefix('\'') {
+                Some(rest) => rest.split('\'').next().unwrap_or(""),
+                None => value.split('/').next().unwrap_or(""),
+            };
+            cards.insert(key, value.trim().to_string());
+        }
+    }
+    Ok((cards, at))
 }
 
 struct Fits<'a> {
@@ -351,25 +402,7 @@ struct Fits<'a> {
 
 impl<'a> Fits<'a> {
     fn read(b: &'a [u8]) -> Result<Self, String> {
-        let mut cards = HashMap::new();
-        let mut at = 0;
-        loop {
-            let card = b.get(at..at + 80).ok_or("This FITS file is incomplete.")?;
-            at += 80;
-            let text = String::from_utf8_lossy(card).into_owned();
-            let key = text.get(..8).unwrap_or("").trim().to_string();
-            if key == "END" {
-                break;
-            }
-            if let Some(value) = text.get(10..).filter(|_| text.get(8..9) == Some("=")) {
-                let value = value.trim();
-                let value = match value.strip_prefix('\'') {
-                    Some(rest) => rest.split('\'').next().unwrap_or(""),
-                    None => value.split('/').next().unwrap_or(""),
-                };
-                cards.insert(key, value.trim().to_string());
-            }
-        }
+        let (cards, at) = cards(b)?;
         let mut out = Fits { cards, width: 0, height: 0, planes: 1, bits: 0, data: &[] };
         let size = |k: &str| out.number(k).unwrap_or(0.0) as usize;
         let (w, h, bits) = (size("NAXIS1"), size("NAXIS2"), out.number("BITPIX").unwrap_or(0.0) as i32);
@@ -418,7 +451,8 @@ impl<'a> Fits<'a> {
 
     /// Bayer pattern of the first two rows, for files with unprocessed sensor data.
     fn pattern(&self) -> Result<Option<[u8; 4]>, String> {
-        let Some(name) = self.cards.get("BAYERPAT").filter(|_| self.planes == 1) else { return Ok(None) };
+        let name = self.cards.get("BAYERPAT").filter(|n| self.planes == 1 && !n.is_empty());
+        let Some(name) = name else { return Ok(None) };
         let codes: Vec<u8> =
             name.bytes().filter_map(|b| b"RGB".iter().position(|c| *c == b)).map(|c| c as u8).collect();
         let codes: [u8; 4] = codes.try_into().map_err(|_| format!("The colour pattern {name} is not supported."))?;
@@ -446,9 +480,9 @@ impl<'a> Fits<'a> {
         data.iter_mut().for_each(|v| *v /= white);
         let text = |k: &str| self.cards.get(k).cloned();
         let meta = Meta {
-            model: text("INSTRUME").unwrap_or_default(),
+            model: text("INSTRUME").or(text("CAMERA")).unwrap_or_default(),
             exposure_s: self.number("EXPTIME").or(self.number("EXPOSURE")).map(|v| v as f32),
-            iso: self.number("GAIN").map(|v| v as u32),
+            iso: self.number("GAIN").or(self.number("ISOSPEED")).map(|v| v as u32),
             focal_mm: self.number("FOCALLEN").map(|v| v as f32),
             taken_at: text("DATE-OBS"),
             bits: self.bits.unsigned_abs() as usize,

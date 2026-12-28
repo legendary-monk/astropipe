@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::Solution;
-use super::catalogue::direction;
+use super::catalogue::{Light, direction};
 use super::solve::cross;
 use crate::geometry::{Camera, V3, dot, unit};
 
@@ -33,9 +33,68 @@ pub struct Solved {
     /// Degrees to the east and to the north for a step of one width to the right, and down.
     pub right: [f64; 2],
     pub down: [f64; 2],
+    /// Catalogue stars that confirm the position, and all in the picture. See [`Self::check`].
+    #[serde(default)]
+    pub checked: [usize; 2],
 }
 
 impl Solved {
+    /// The same position for a part of the picture. `width` is that of the whole picture, `origin` the first
+    /// pixel of the part, and `part` its width.
+    pub fn cut(&self, width: f64, origin: [usize; 2], part: f64) -> Solved {
+        let step = |s: [f64; 2]| s.map(|v| v * part / width);
+        let at = [0, 1].map(|k| (self.at[k] * width - origin[k] as f64) / part);
+        Solved { at, right: step(self.right), down: step(self.down), ..*self }
+    }
+
+    /// Compares the position with the brightest stars of the picture, and corrects it. A small field holds too
+    /// few catalogue stars to find a position, but two or three are enough to check one. Some telescopes
+    /// write the wrong direction for an axis, so all four ways are tested. The position stays as it is when
+    /// no way fits for certain.
+    pub fn check(self, size: [usize; 2], bright: &[[f64; 2]], stars: &[Light]) -> Solved {
+        /// Largest error of the position, and of the stars after its correction, in picture widths.
+        const FAR: f64 = 0.04;
+        const NEAR: f64 = 0.004;
+        /// Chance that a wrong way fits as well.
+        const CERTAIN: f64 = 0.01;
+        let [w, h] = size.map(|n| n as f64);
+        let mut best = (CERTAIN, None);
+        for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+            let way = Solved { right: self.right.map(|v| v * x), down: self.down.map(|v| v * y), ..self };
+            let guess = way.solution(size);
+            let inside = |p: &[f64; 2]| (0.0..w).contains(&p[0]) && (0.0..h).contains(&p[1]);
+            let mut known: Vec<[f64; 2]> = Vec::new();
+            for p in stars.iter().filter_map(|s| guess.pixel(s.at())).filter(inside) {
+                // Close stars would count one bright spot several times.
+                let alone = known.iter().all(|k| (k[0] - p[0]).hypot(k[1] - p[1]) > 3.0 * NEAR * w);
+                if alone && known.len() < 30 {
+                    known.push(p);
+                }
+            }
+            let bright = &bright[..bright.len().min(4 * known.len() + 10)];
+            let shifts = known.iter().flat_map(|k| bright.iter().map(move |s| [s[0] - k[0], s[1] - k[1]]));
+            let shifts: Vec<[f64; 2]> = shifts.filter(|s| s[0].hypot(s[1]) < FAR * w).collect();
+            // One star gives the shift. Each other one is near a bright spot by chance with this share.
+            let share = bright.len() as f64 * std::f64::consts::PI * (NEAR * w).powi(2) / (w * h);
+            for shift in &shifts {
+                let near = |k: &[f64; 2]| {
+                    let all = bright.iter().map(|s| [s[0] - k[0] - shift[0], s[1] - k[1] - shift[1]]);
+                    all.min_by(|a, b| a[0].hypot(a[1]).total_cmp(&b[0].hypot(b[1])))
+                };
+                let found: Vec<_> = known.iter().filter_map(near).filter(|m| m[0].hypot(m[1]) < NEAR * w).collect();
+                let extra = found.len().saturating_sub(1);
+                let choices: f64 = (0..extra).map(|i| (known.len() - 1 - i) as f64 / (i + 1) as f64).product();
+                let chance = shifts.len() as f64 * choices * share.powi(extra as i32);
+                if chance < best.0 {
+                    let mean = |c: usize| shift[c] + found.iter().map(|m| m[c]).sum::<f64>() / found.len() as f64;
+                    let at = [way.at[0] + mean(0) / w, way.at[1] + mean(1) / w];
+                    best = (chance, Some(Solved { at, checked: [found.len(), known.len()], ..way.clone() }));
+                }
+            }
+        }
+        best.1.unwrap_or(self)
+    }
+
     pub fn solution(&self, [width, height]: [usize; 2]) -> Solution {
         let z = direction(self.ra, self.dec);
         let east = if z[0].hypot(z[1]) < 1e-9 { [0.0, 1.0, 0.0] } else { unit([-z[1], z[0], 0.0]) };
@@ -53,7 +112,13 @@ impl Solved {
             k1: 0.0,
             k2: 0.0,
         };
-        Solution { from_file: true, ..Solution::new([width, height], camera, [x, cross(z, x), z], mirrored) }
+        let [matched, tested] = self.checked;
+        Solution {
+            from_file: true,
+            matched,
+            tested,
+            ..Solution::new([width, height], camera, [x, cross(z, x), z], mirrored)
+        }
     }
 }
 
@@ -188,7 +253,10 @@ fn fits(b: &[u8]) -> Hints {
         number(plain).or_else(|| cards.get(text).and_then(|t| sexagesimal(t)).map(|v| v * unit))
     };
     let near = position("RA", "OBJCTRA", 15.0).zip(position("DEC", "OBJCTDEC", 1.0));
-    let solved = solved(&number, cards.get("CTYPE1"), cards.get("ROWORDER").is_none_or(|v| v != "TOP-DOWN"), w, h);
+    // The first row is at the bottom in pictures, and at the top in sensor data, unless the file says otherwise.
+    let sensor = cards.get("BAYERPAT").is_some_and(|p| !p.is_empty()) && number("NAXIS3").is_none_or(|n| n == 1.0);
+    let flip = cards.get("ROWORDER").map_or(!sensor, |v| if sensor { v == "BOTTOM-UP" } else { v != "TOP-DOWN" });
+    let solved = solved(&number, cards.get("CTYPE1"), flip, w, h);
     let near = solved.as_ref().map(|s| (s.ra, s.dec)).or(near);
     Hints {
         focal: focal.map(|(f, p)| f * 1000.0 / p / w.hypot(h)),
@@ -237,6 +305,7 @@ fn solved(number: &dyn Fn(&str) -> Option<f64>, kind: Option<&String>, flip: boo
         dec: number("CRVAL2")?,
         right: [m[0] * w, m[2] * w],
         down: [up * m[1] * w, up * m[3] * w],
+        checked: [0; 2],
     };
     (out.right != [0.0; 2] && out.down != [0.0; 2]).then_some(out)
 }
@@ -283,12 +352,39 @@ mod tests {
             ("CD1_1", "-0.001"),
             ("CD2_2", "0.001"),
         ]));
-        let s = h.solved.unwrap().solution([3000, 2000]);
+        let whole = h.solved.unwrap();
+        // A stack of double size without its borders.
+        let part = whole.cut(6000.0, [200, 100], 5000.0).solution([5000, 3600]);
+        let p = part.pixel(direction(83.8, -4.9)).unwrap();
+        assert!((p[0] - (2999.5 - 200.0)).abs() < 0.2 && (p[1] - (999.5 - 100.0)).abs() < 0.2, "{p:?}");
+        let s = whole.solution([3000, 2000]);
         assert!(!s.mirrored && s.from_file && s.angle.abs() < 1e-6, "{s:?}");
         assert!((s.scale - 3.6).abs() < 1e-3 && (s.field[0] - 3.0).abs() < 0.01);
         let p = s.pixel(direction(83.8, -4.9)).unwrap();
         assert!((p[0] - 1499.5).abs() < 0.1 && (p[1] - 499.5).abs() < 0.1, "{p:?}");
         let east = s.pixel(direction(84.0, -5.4)).unwrap();
         assert!(east[0] < 1400.0);
+    }
+
+    #[test]
+    fn corrects_the_wrong_axis_of_a_telescope() {
+        // The Orion Nebula. The true picture has the north at the bottom and the east on the right.
+        let size = [3000, 2000];
+        let step = 1.23;
+        let truth =
+            Solved { at: [0.5, 0.33], ra: 83.76, dec: -5.56, right: [step, 0.0], down: [0.0, step], checked: [0; 2] };
+        let file = Solved { at: [0.51, 0.32], right: [-step, 0.0], ..truth.clone() };
+        let stars = crate::starmap::catalogue::load(None).unwrap();
+        let known = truth.solution(size);
+        let inside = |p: &[f64; 2]| (0.0..3000.0).contains(&p[0]) && (0.0..2000.0).contains(&p[1]);
+        let mut bright: Vec<[f64; 2]> = stars.iter().filter_map(|s| known.pixel(s.at())).filter(inside).collect();
+        let other = |i: usize| [(i * 977 % 3000) as f64, (i * 613 % 2000) as f64];
+        bright.extend((1..60).map(other));
+        let out = file.clone().check(size, &bright, &stars);
+        assert!(out.checked[0] >= 4 && out.right == truth.right && out.down == truth.down, "{out:?}");
+        assert!((out.at[0] - 0.5).abs() < 1e-3 && (out.at[1] - 0.33).abs() < 1e-3, "{out:?}");
+        // Without the stars, the position stays as it is.
+        let bright: Vec<_> = (1..60).map(other).collect();
+        assert_eq!(file.clone().check(size, &bright, &stars), file);
     }
 }

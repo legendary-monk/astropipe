@@ -1,4 +1,5 @@
 use astro_core::analyse::analyse;
+use astro_core::calibrate::Kind;
 use astro_core::edit::{Edit, Look, Picture};
 use astro_core::import::Values;
 use astro_core::linear::Linear;
@@ -163,8 +164,13 @@ fn photos_of_other_formats_become_frames() {
     let mut bytes = head("16", "32768");
     let data = scene.render(0, astro_synth::PATTERN);
     bytes.extend(data.iter().flat_map(|v| ((*v as i32 * 60 - 32768) as i16).to_be_bytes()));
-    let f = import::photo(bytes).unwrap();
+    let f = import::photo(bytes.clone()).unwrap();
     assert_eq!((f.source.pattern, f.source.meta.exposure_s), (astro_synth::PATTERN, Some(6.0)));
+    // Some cameras leave the pattern of a flat empty.
+    let at = bytes.windows(4).position(|w| w == b"BGGR").unwrap();
+    bytes[at..at + 4].fill(b' ');
+    let flat = import::calibrator(bytes, &f).unwrap();
+    assert_eq!((flat.source.pattern, &flat.data), (f.source.pattern, &f.data));
     // Decimal numbers. The brightest pixel must not change the scale of a photo.
     for top in [15000.0, 17000.0] {
         let mut bytes = head("-32", "0");
@@ -182,6 +188,17 @@ fn photos_of_other_formats_become_frames() {
     let a = analyse(&import::photo(jpeg).unwrap()).0;
     println!("{} stars in the RAW file, {} in the JPEG", truth.stars.len(), a.stars.len());
     assert!(a.stars.len() > 40);
+}
+
+#[test]
+fn a_fits_file_tells_its_purpose() {
+    let purpose = |name: &str| {
+        let cards = ["SIMPLE  =                    T".to_string(), format!("IMAGETYP= '{name}'"), "END".into()];
+        import::purpose(cards.map(|c| format!("{c:<80}")).concat().as_bytes())
+    };
+    let kinds = ["LIGHT", "Dark Frame", "Flat Field", "BIAS", "DARKFLAT"].map(purpose);
+    assert_eq!(kinds, [None, Some(Kind::Dark), Some(Kind::Flat), Some(Kind::Bias), Some(Kind::Bias)]);
+    assert_eq!(import::purpose(b"II*\0"), None);
 }
 
 #[test]

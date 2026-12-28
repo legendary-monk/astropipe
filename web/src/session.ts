@@ -109,8 +109,8 @@ export class Runner {
       files = [...files].sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
       this.watch.begin(files.length);
       const measured = await this.measure(files, calibrators);
-      const session = await this.plan(measured, settings);
-      await this.run(session, new Map(files.map((f, i) => [i, f])));
+      const photos = new Map(files.map((f, i) => [i, f]));
+      await this.run(await this.plan(measured, settings, photos), photos);
     } finally {
       delete this.state.measuring;
       this.crew.forEach((w) => w.close());
@@ -129,7 +129,7 @@ export class Runner {
         await this.crew[0]!.call("loadStats", measured.dir);
         if (measured.calibrated) await this.calibrate(measured.dir);
       }
-      await this.run(await this.plan(measured, settings, from), files);
+      await this.run(await this.plan(measured, settings, files, from), files);
     } finally {
       delete this.state.measuring;
       this.crew.forEach((w) => w.close());
@@ -179,7 +179,7 @@ export class Runner {
     await saveState(this.state);
     if (calibrators.length) {
       this.report("calibrate", 0, 1, []);
-      await this.crew[0]!.call("calibrate", dir, calibrators.map(({ kind, file }) => ({ kind, file, name: file.name })));
+      await this.crew[0]!.call("calibrate", dir, calibrators, files);
       await this.calibrate(dir);
     }
     const analyses = new Array<string>(files.length).fill("null");
@@ -222,12 +222,12 @@ export class Runner {
     }
     await writeFile(dir, "analyses.json", `[${analyses.join()}]`);
     await chief!.call("saveStats", dir);
-    const mismatch = (await Promise.all(this.crew.map((w) => w.call("mismatch")))).find((v) => v);
-    return { dir, mismatch, files: files.map(({ name, size }) => ({ name, size })), rejected, calibrated: count(calibrators) };
+    const notes = new Set((await Promise.all(this.crew.map((w) => w.call("calibrationNotes")))).flat());
+    return { dir, notes: [...notes], files: files.map(({ name, size }) => ({ name, size })), rejected, calibrated: count(calibrators) };
   }
 
   /** Aligns the photos and decides how to stack them. The first worker must hold the sums. */
-  private async plan(measured: Measured, settings: Settings, from?: string): Promise<Session> {
+  private async plan(measured: Measured, settings: Settings, files: Map<number, File>, from?: string): Promise<Session> {
     const aligning = performance.now();
     const rejected = [...measured.rejected];
     this.report("align", 0, 1, rejected);
@@ -262,9 +262,9 @@ export class Runner {
     const dir = `run-${Date.now()}`;
     await writeFile(dir, "plan.json", text);
     await writeFile(dir, "defects.bin", defects);
+    await chief.call("saveHints", dir, files.get(plan.reference)!);
     const summary: Session["summary"] = { selected: measured.files.length, used: used.length, exposure, rejected, seconds: 0, mode };
-    const notes: string[] = [];
-    if (measured.mismatch) notes.push(`Darks and flats not used: ${measured.mismatch}`);
+    const notes = [...(measured.notes ?? [])];
     if (settings.mode === "sky" && settings.strokes.some((p) => !p.sky)) notes.push("The result is Sky, so the painted landscape was not used.");
     else if (settings.mode === "landscape" && mode === "sky") notes.push("No landscape found. The sky was stacked alone.");
     if (plan.base_fault) notes.push(`${measured.files[settings.base!]!.name} cannot be the base photo: ${(REASONS[plan.base_fault] ?? plan.base_fault).toLowerCase()}. The app chose another one.`);

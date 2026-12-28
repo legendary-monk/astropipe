@@ -26,7 +26,7 @@ The editor is designed for a tablet and a desktop browser. It also works on a ph
 
 No settings are necessary. While the app works, the picture grows on the screen with the measured values of each photo, the fall of the noise and the path of the stars. After it, a table shows star width, roundness, sky, noise, stars and weight of each photo. There you leave photos out, choose the base photo, and stack again without a new measurement. Exact settings: outlier limits, size (half, full, or double with drizzle), star width and weights.
 
-**Dark, flat and bias photos** have their own buttons below "Choose photos". Add them first, because the stack starts when you choose the photos. You can also add or change them later under "Stack again".
+**Dark, flat and bias photos** have their own buttons below "Choose photos". Add them first, because the stack starts when you choose the photos. You can also add or change them later under "Stack again". FITS files of astronomy cameras name their kind, so you can choose or drop the whole folder and the app sorts it. A dark with another ISO is not used, and the flats still count. With bias photos, a dark with another exposure time is adapted. A note tells what was not used, and why.
 
 Method and measurements: [docs/stacking.md](docs/stacking.md). Comparison with Siril, DeepSkyStacker, ASTAP and Sequator: [bench/README.md](bench/README.md).
 

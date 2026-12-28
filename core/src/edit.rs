@@ -1010,31 +1010,48 @@ fn denoise(
         let l = luminance(p);
         [l, p[0] - l, p[2] - l]
     });
-    // Stars stand far above the noise and need no cleaning. Left in, they would cause rings.
-    // Each plane is cleaned without them, on a patch of the surrounding sky.
+    // Bright stars stand far above the noise and need no cleaning. Left in, they would cause rings.
+    // Each plane is cleaned without them, on a patch of the surrounding sky. The part that stays out
+    // grows slowly with the light, because a hard border would cut a disc out of a faint star.
     let mut level = local_level(&rgb[0], w, h);
-    let mut kept = vec![0f32; w * h];
-    par::each(&mut kept, |i, v| *v = f32::from(rgb[0][i] - level[i] > 3.5 * noise[i]));
-    let mut star = highest(&kept, w, h, 1);
-    // Stars only add light. A darker pixel at the rim is noise.
-    par::each(&mut star, |i, s| {
-        if rgb[0][i] <= level[i] {
-            *s = 0.0;
-        }
-    });
+    let (mut kept, mut clear, mut line) = (vec![0f32; w * h], vec![0f32; w * h], Vec::new());
+    // Light above the noise. The mean over the neighbours keeps the grain out of the border.
+    par::each(&mut kept, |i, v| *v = if noise[i] > 0.0 { (rgb[0][i] - level[i]) / noise[i] } else { 0.0 });
+    blur(&kept, &mut clear, &mut line, w, h, 1);
+    // Light of the star around each pixel, to find its colour.
+    let mean = |plane: &[f32], level: &[f32], line: &mut Vec<f32>| {
+        let (mut a, mut b) = (vec![0f32; w * h], vec![0f32; w * h]);
+        par::each(&mut a, |i, v| *v = plane[i] - level[i]);
+        blur(&a, &mut b, line, w, h, 1);
+        blur(&b, &mut a, line, w, h, 2);
+        a
+    };
+    let around = mean(&rgb[0], &level, &mut line);
+    // Cleaned brightness of the stars.
+    let mut light = Vec::new();
     let (known, mut found) = (*tint, [0f32; 2]);
     for (c, plane) in rgb.iter_mut().enumerate() {
         if c > 0 {
             level = local_level(plane, w, h);
         }
-        par::each(&mut kept, |i, k| *k = if star[i] > 0.0 { plane[i] - level[i] } else { 0.0 });
-        par::each(plane, |i, p| {
-            if star[i] > 0.0 {
-                *p = level[i];
-            }
-        });
+        if c == 0 {
+            par::each(&mut kept, |i, k| *k = smooth(3.0, 15.0, clear[i]) * (plane[i] - level[i]));
+        } else {
+            // A faint star gets one colour, the mean around the pixel. Its own colour is mostly noise.
+            let tint = mean(plane, &level, &mut line);
+            par::each(&mut kept, |i, k| {
+                let (own, a) = (smooth(3.0, 15.0, clear[i]), around[i]);
+                let colour = tint[i] * a / (a * a + 0.25 * noise[i] * noise[i]).max(1e-20);
+                let star = own * (plane[i] - level[i]) + (1.0 - own) * colour * f32::max(light[i], 0.0);
+                *k = smooth(0.5, 2.0, clear[i]) * star;
+            });
+        }
+        line = Vec::new();
+        par::each(plane, |i, p| *p -= kept[i]);
+        light = if c == 0 { std::mem::take(&mut level) } else { light };
         level = Vec::new();
-        shrink(plane, |i| noise[i], w, h, amount * if c == 0 { 4.5 } else { 7.0 });
+        let (strength, near) = if c == 0 { (4.5, 0.65) } else { (7.0, 0.75) };
+        shrink(plane, |i| noise[i], w, h, amount * strength, near);
         if c > 0 {
             // Wide colour differences far below one sensor step come from rounding.
             let measured = || median(&mut plane.iter().step_by(17).copied().collect::<Vec<_>>());
@@ -1054,12 +1071,21 @@ fn denoise(
             });
         }
         par::each(plane, |i, p| *p += kept[i]);
+        if c == 0 {
+            par::each(&mut light, |i, v| *v = plane[i] - *v);
+        }
     }
     *tint = Some(found);
     par::pixels(rgb, |_, [l, r, b]| {
         let (r, b) = (r + l, b + l);
         [r, (l - 0.3 * r - 0.2 * b) / 0.5, b]
     });
+}
+
+/// 0 up to `low`, 1 from `high`, without an edge between them.
+fn smooth(low: f32, high: f32, v: f32) -> f32 {
+    let t = ((v - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// The same as [`median`] for many values that are not negative. It counts them in narrow ranges first, so
@@ -1140,7 +1166,10 @@ pub(crate) fn local_level(plane: &[f32], w: usize, h: usize) -> Vec<f32> {
     out
 }
 
-pub(crate) fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32 + Sync, w: usize, h: usize, strength: f32) {
+/// Takes the noise out of each scale. In the two finest scales a pixel is judged together with its
+/// neighbours, because light covers several pixels and grain does not. A mean varies less than one pixel,
+/// so `near` lowers the limit there.
+fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32 + Sync, w: usize, h: usize, strength: f32, near: f32) {
     let mut smooth = plane.to_vec();
     let mut next = vec![0f32; w * h];
     let mut line = Vec::new();
@@ -1153,6 +1182,14 @@ pub(crate) fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32 + Sync, w: 
         // Measured noise of this scale. Covers any correlation between pixels.
         let sample = |i: usize| (noise(i * 13) > 0.0).then(|| (smooth[i * 13] - next[i * 13]).abs());
         let level = median_of((w * h).div_ceil(13), sample) * 1.4826 / typical;
+        let mut power = Vec::new();
+        if scale < 2 {
+            let mut own = vec![0f32; w * h];
+            par::each(&mut own, |i, v| *v = (smooth[i] - next[i]).powi(2));
+            power = vec![0f32; w * h];
+            blur(&own, &mut power, &mut line, w, h, 1 << scale);
+        }
+        let strength = if scale < 2 { near * strength } else { strength };
         // Blocks without calls inside, so the compiler can use vector instructions.
         const SIDE: usize = 256;
         let under = if scale < 2 { 2.0 } else { 1.0 };
@@ -1161,12 +1198,17 @@ pub(crate) fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32 + Sync, w: 
             let mut grain = [0f32; SIDE];
             grain.iter_mut().zip(at..at + plane.len()).for_each(|(g, i)| *g = noise(i));
             let (smooth, next) = (&smooth[at..][..plane.len()], &next[at..][..plane.len()]);
-            for (((p, s), n), g) in plane.iter_mut().zip(smooth).zip(next).zip(&grain) {
+            let mut strong = [0f32; SIDE];
+            match power.get(at..at + plane.len()) {
+                Some(power) => strong[..plane.len()].copy_from_slice(power),
+                None => strong.iter_mut().zip(smooth).zip(next).for_each(|((d2, s), n)| *d2 = (s - n) * (s - n)),
+            }
+            for ((((p, s), n), g), d2) in plane.iter_mut().zip(smooth).zip(next).zip(&grain).zip(&strong) {
                 let d = s - n;
                 // The sky has no small dark spots, so those are always noise.
                 let t = strength * level * g * if d < 0.0 { under } else { 1.0 };
                 // Keeps strong detail unchanged and fades weak detail smoothly.
-                let share = 1.0 - t * t / (d * d).max(1e-20);
+                let share = 1.0 - t * t / d2.max(1e-20);
                 *p += d * if share > 0.0 { share } else { 0.0 };
             }
         });

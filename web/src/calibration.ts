@@ -11,6 +11,25 @@ const KINDS: { kind: Kind; label: string; help: string }[] = [
   { kind: "bias", label: "Bias", help: "Bias: lens covered, shortest exposure time. Only needed for flats, or when you have no darks." },
 ];
 
+/** Takes the darks, flats and bias photos out of a selection. Astronomy cameras write the kind into the FITS file.
+ *  The core does the same in `import::purpose`. */
+export async function sortOut(files: File[]): Promise<{ photos: File[]; found: Calibrator[] }> {
+  const photos: File[] = [], found: Calibrator[] = [];
+  const names = await Promise.all(files.map(async (f) => {
+    if (!/\.(fits?|fts)$/i.test(f.name)) return "";
+    const head = await f.slice(0, 65536).text().catch(() => "");
+    return (/(?:IMAGETYP|FRAME {3})= *'([^']*)'/.exec(head)?.[1] ?? "").toLowerCase();
+  }));
+  files.forEach((file, i) => {
+    const has = (word: string) => names[i]!.includes(word);
+    // Darks for the flats do the work of bias photos.
+    const kind = has("bias") || has("offset") || (has("dark") && has("flat")) ? "bias" : has("dark") ? "dark" : has("flat") ? "flat" : undefined;
+    if (kind) found.push({ kind, file });
+    else photos.push(file);
+  });
+  return { photos, found };
+}
+
 export const count = (all: Calibrator[]): Count | false =>
   all.length > 0 && { dark: 0, flat: 0, bias: 0, ...Object.fromEntries(KINDS.map(({ kind }) => [kind, all.filter((c) => c.kind === kind).length])) };
 
@@ -42,6 +61,14 @@ export class Slots {
   /** The files that a new stack needs, or nothing when it can use the old calibration. */
   get fresh(): Calibrator[] | undefined {
     return this.changed ? this.files : undefined;
+  }
+
+  /** Adds photos that came with the photos of the sky. They replace those of the same kind. */
+  add(found: Calibrator[]) {
+    for (const { kind } of KINDS) {
+      const files = found.filter((c) => c.kind === kind).map((c) => c.file);
+      if (files.length) this.set(kind, files);
+    }
   }
 
   private set(kind: Kind, files: File[]) {

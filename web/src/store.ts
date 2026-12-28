@@ -31,7 +31,7 @@ export type Settings = {
 export const DEFAULTS: Settings = { mode: "auto", rejection: "standard", soft: false, equal: false, comet: false, base: null, limits: null, size: "full", follow: null, left_out: [], strokes: [] };
 
 /** The first step of a session. It stays valid when only the settings change. */
-export type Measured = { dir: string; files: FileId[]; rejected: Rejected[]; /** Number of calibration photos of each kind, or nothing without any. Older versions only know if there were some. */ calibrated: Count | boolean; /** Why the calibration photos were not used. */ mismatch?: string };
+export type Measured = { dir: string; files: FileId[]; rejected: Rejected[]; /** Number of calibration photos of each kind, or nothing without any. Older versions only know if there were some. */ calibrated: Count | boolean; /** Which calibration photos were not used, and why. */ notes?: string[] };
 /** Measured values of one photo. The optional ones are missing in stacks of older versions. */
 export type Photo = {
   name: string;

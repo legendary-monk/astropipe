@@ -11,6 +11,7 @@ The literature study is in [research/algorithms.md](research/algorithms.md). Mos
 | Align | One camera model with lens distortion for all photos, a rotation and a small lens shift for each photo | Bundle adjustment |
 | Weigh | Signal against noise, star width, cloud. Photos with more than 3 times light loss are left out | Optimal coaddition |
 | Match the sky | Smooth brightness surface per photo, cloud veil from star brightness | LSST-style background matching |
+| Lens shading | What is round about the picture centre can be the lens or a nebula. The app follows the sky through the photos: shading stays with the sensor, a nebula moves with the stars. See [below](#lens-shading-or-nebula) | Own |
 | Resample | Each RAW sample goes to the 3x3 nearest output pixels with a quadratic B-spline. No debayer step. Fewer than 8 photos: a wider 5x5 kernel | Bayer drizzle; kernel regression (Wronski 2019) |
 | Reject | Two passes. Centre: mean without the two brightest samples. Limit: 5 sigma of the **known** sensor noise, plus a tolerance on star slopes and on the error of the centre | Variance-based clipping |
 | Sharpen | Two rounds remove the known blur of the kernel, only where the light is clearly above its noise. The change can never make a new peak or dip. The empty sky stays as it is | Iterative back-projection; flux-corrected transport (Boris & Book 1973, Zalesak 1979); local gain from known noise (Lee 1980) |
@@ -48,6 +49,33 @@ Where we are not ahead:
 - M13: Siril is equal when it gets the same 37 photos. Our lead comes from the automatic choice of photos.
 - Finishing takes 10 to 15 seconds of the first three times. It is faster now with synthetic photos, and not measured again on these.
 - The settings for landscapes were tuned on the first two scenes. There is no real phone session.
+
+### Telescope photos
+
+Raw photos of a Celestron Origin (Tom Davenport, CC BY 4.0): [M42](https://doi.org/10.5281/zenodo.25019600), [M13](https://doi.org/10.5281/zenodo.23896480), [M8](https://doi.org/10.5281/zenodo.23896493), [comet C/2025 R2](https://doi.org/10.5281/zenodo.23896491). They showed faults that no synthetic scene had shown:
+
+- **Lens shading or nebula.** The app took the glow of M42 for lens shading and made a dark hole above the core. Corrected, see below.
+- **Faint stars** became hard discs with coloured spots, because the noise reduction cut them out with a hard border. The border is soft now. Price: stars of 5 to 20 sigma lose 3 to 9 % of their height.
+- **Star map.** The files of this telescope give one axis the wrong direction. The app compares the position with bright stars of the picture and corrects it: 5 of 7 stars fit in M42, 6 of 6 in M13, 7 of 7 in M8.
+- Signal against noise is 2 to 13 % better than with Siril 1.4.6 in the same photos. In depth, this version is equal to the one before. Its stars are 9 % narrower where they are small.
+
+## Lens shading or nebula
+
+The app follows places of the sky through up to 40 photos and measures which share of the round shape stays with the sensor.
+
+| Share | Action |
+|---|---|
+| At least 0.7, also after two times its error is subtracted | Correct the shading |
+| Lower | No correction |
+| Error above 0.15, so the movement is too small to tell | Correct only wide lenses (focal length below 1.5 picture widths, movement above 1 % of the width) |
+
+Shading alone gives 0.81 to 1.03 in synthetic scenes. M42 and M27 give -0.05 to 0.04. Glow above the core of M42 against the right edge, in percent of the sky: -17.2 before, +0.5 after, Siril +0.7.
+
+Limits:
+
+- **Not tested on real wide-lens photos.** The three tripod sessions above were measured before this change.
+- A telescope that follows the sky exactly, without flats, keeps its dark corners. Flats correct this.
+- Strong shading together with a large nebula gets no correction. Flats correct this too.
 
 ## What we tested
 

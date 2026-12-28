@@ -107,6 +107,37 @@ fn stars_have_no_dark_rings() {
     }
 }
 
+/// The noise reduction must not cut discs with spots out of faint stars.
+#[test]
+fn faint_stars_stay_smooth() {
+    let field = |noise: f32| {
+        let mut l = stack(0.0, 0.0);
+        let mut rng = Rng::new(9);
+        for i in 0..W * H {
+            let (dx, dy) = (((i % W) % 40) as f32 - 20.0, ((i / W) % 40) as f32 - 20.0);
+            let star = 10.0 * NOISE * (-(dx * dx + dy * dy) / 8.0).exp();
+            for (c, p) in l.rgb.iter_mut().enumerate() {
+                p[i] = star / [2.0, 1.0, 1.5][c] + noise * rng.normal() as f32;
+            }
+        }
+        l
+    };
+    let [clean, noisy] = [0.0, NOISE].map(|noise| Edit::new(field(noise)).render(&Look::default()));
+    // Colour does not depend on the curve, which differs a little.
+    let spots = |p: &Picture| {
+        let (mut sum, mut n) = (0f32, 0f32);
+        for i in (0..W * H).filter(|i| ((i % W) % 40).abs_diff(20) < 3 && ((i / W) % 40).abs_diff(20) < 3) {
+            let at = |c: usize| p.rgb[i * 3 + c] as f32 / 65535.0;
+            sum += (at(0) - at(1)).powi(2) + (at(2) - at(1)).powi(2);
+            n += 2.0;
+        }
+        (sum / n).sqrt()
+    };
+    let (clean, noisy) = (spots(&clean), spots(&noisy));
+    println!("colour spots {clean:.4} without noise, {noisy:.4} with noise");
+    assert!(noisy < clean + 0.03);
+}
+
 #[test]
 fn sliders_do_what_they_say() {
     let edit = Edit::new(stack(0.02, 0.01));

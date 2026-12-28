@@ -135,6 +135,11 @@ async function landscape(folder, darks) {
     assert.match(await page.locator("#facts").textContent(), /^Sky and landscape\. /);
     assert.equal(await page.locator("#note").getAttribute("hidden"), "", "the dark photos fit");
   };
+  // The header of a FITS file tells that a photo is a dark one.
+  const cards = ["SIMPLE  =                    T", "IMAGETYP= 'Dark Frame'", "END"].map((c) => c.padEnd(80)).join("");
+  await page.setInputFiles("#files", { name: "one.fits", mimeType: "image/fits", buffer: Buffer.from(cards) });
+  await visible(page, "The app added 1 dark. Now choose the photos of the sky.");
+  await page.getByRole("button", { name: "Remove darks" }).click();
   if (darks) {
     await page.setInputFiles("#first-dark", list(darks));
     await visible(page, `Darks: ${list(darks).length}`);

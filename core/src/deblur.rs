@@ -689,18 +689,15 @@ impl<B: Fn(usize) -> bool + Sync> Work<'_, B> {
             let (mut model, mut miss, mut step) =
                 (t.light[c].clone(), vec![0f32; side * side], vec![0f32; side * side]);
             spread(&t.light[c], &mut model, side, &t.kernels[c], r, false, &all);
-            (0..side * side).for_each(|i| miss[i] = (t.light[c][i] / model[i].max(1e-9) - 1.0) * t.valid[i]);
+            // A division by almost no light would hide the noise of all other pixels.
+            let good = |i: usize| t.valid[i] > 0.0 && model[i] > t.noise[c][i];
+            (0..side * side).for_each(|i| miss[i] = if good(i) { t.light[c][i] / model[i] - 1.0 } else { 0.0 });
             spread(&miss, &mut step, side, &t.kernels[c], r, true, &all);
-            let (mut sum, mut n) = (0f32, 0f32);
-            for y in self.margin()..side - self.margin() {
-                for i in y * side + self.margin()..(y + 1) * side - self.margin() {
-                    if t.valid[i] > 0.0 {
-                        sum += (step[i] * model[i] / t.noise[c][i]).powi(2);
-                        n += 1.0;
-                    }
-                }
-            }
-            if n < 1000.0 { 0.0 } else { (sum / n).sqrt() }
+            let m = self.margin();
+            let inside = (m..side - m).flat_map(|y| y * side + m..(y + 1) * side - m).filter(|&i| good(i));
+            let mut steps: Vec<f32> = inside.map(|i| (step[i] * model[i] / t.noise[c][i]).abs()).collect();
+            // The edge of a dark cloud has large steps that are no noise. They do not move the median.
+            if steps.len() < 1000 { 0.0 } else { 1.4826 * median(&mut steps) }
         })
     }
 

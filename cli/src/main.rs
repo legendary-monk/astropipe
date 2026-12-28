@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -7,6 +7,7 @@ use astro_core::calibrate::Kind;
 use astro_core::comet::Clock;
 use astro_core::edit::{Edit, Look};
 use astro_core::export;
+use astro_core::import::{photo_as, purpose};
 use astro_core::session::{Follow, Mark, Mode, Rejection, Size};
 use astro_core::starmap::Solution;
 use astro_core::starmap::chart::Chart;
@@ -16,6 +17,7 @@ const USAGE: &str = "\
 Usage: astro-pipe INPUT... [OPTIONS]
 
 INPUT is a photo or a folder with photos of one session: RAW, FITS, TIFF, JPEG or PNG.
+FITS files that say they are darks, flats or bias photos are used as such.
 Writes NAME.jpg and NAME.tif (finished), NAME.fits and NAME-linear.tif (linear, 32 bits).
 
   -o NAME            output name without extension (default: stack)
@@ -41,7 +43,8 @@ Stacking:
   --aligned-as F     jpg (default), tif (16 bits) or linear (TIFF, 32 bits, without
                      a look)
   --comet            star trails become brighter from start to end
-  --dark PATH        dark photo or folder: same exposure and ISO, lens covered
+  --dark PATH        dark photo or folder: same exposure and ISO, lens covered. With
+                     --bias also another exposure
   --bias PATH        bias photo or folder: shortest exposure, lens covered
   --flat PATH        flat photo or folder: evenly lit surface
   --values V         numbers in TIFF and PNG photos: light (linear) or display (sRGB)
@@ -210,7 +213,14 @@ fn start() -> Result<(), String> {
     for input in inputs {
         photos.extend(files(input)?);
     }
-    let files = photos;
+    // A folder can hold the calibration photos too.
+    let mut files = Vec::new();
+    for file in photos {
+        match head(&file).as_deref().and_then(purpose) {
+            Some(kind) => calibrators.push((kind, file)),
+            None => files.push(file),
+        }
+    }
     if files.is_empty() {
         return Err(USAGE.into());
     }
@@ -225,7 +235,16 @@ fn start() -> Result<(), String> {
 
     let began = Instant::now();
     let read = |f: &Path| std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()));
-    options.calibration = calibration(calibrators.iter().map(|(kind, f)| Ok((*kind, read(f)?))))?;
+    if !calibrators.is_empty() {
+        // The first photo that opens tells what the calibration photos must fit.
+        let photo = files.iter().find_map(|f| photo_as(read(f).ok()?, options.values).ok());
+        let photo = photo.ok_or("None of the photos can be opened")?;
+        options.calibration = calibration(&photo, &calibrators, read)?;
+        let count = |kind| calibrators.iter().filter(|c| c.0 == kind).count();
+        let [darks, flats, bias] = [Kind::Dark, Kind::Flat, Kind::Bias].map(count);
+        eprintln!("Calibration photos: {darks} dark, {flats} flat, {bias} bias");
+        options.calibration.notes.iter().for_each(|n| eprintln!("  {n}"));
+    }
     let load = |i: usize| read(&files[i]);
     let progress = |step: &str, n: usize| {
         eprint!("\r{step} {n} of {}   ", files.len());
@@ -252,6 +271,9 @@ fn start() -> Result<(), String> {
         began.elapsed().as_secs_f32(),
         session.mode
     );
+    if let Some(misfit) = session.misfit {
+        eprintln!("  {misfit}");
+    }
     if let (Some(base), Some(reason)) = (base, session.plan.base_fault) {
         let used = files[session.plan.reference].display();
         eprintln!("  {base} cannot be the base photo: {reason:?}. Used {used} instead");
@@ -325,7 +347,11 @@ fn describe(s: &Solution, chart: &Chart) {
         s.scale,
         if s.mirrored { ", mirrored" } else { "" },
     );
-    eprintln!("  {} of {} stars match, error {:.2} pixels", s.matched, s.tested, s.rms);
+    match (s.from_file, s.matched) {
+        (true, 0) => eprintln!("  Position from the file, not checked with stars"),
+        (true, n) => eprintln!("  Position from the file, checked with {n} of {} stars", s.tested),
+        _ => eprintln!("  {} of {} stars match, error {:.2} pixels", s.matched, s.tested, s.rms),
+    }
     let shown = chart.constellations.iter().filter(|c| c.part > 0.2);
     let names: Vec<String> = shown.map(|c| format!("{} ({:.0} %)", c.latin, 100.0 * c.part)).collect();
     eprintln!("  Constellations: {}", names.join(", "));
@@ -359,6 +385,13 @@ const RAW: [&str; 28] = [
 ];
 
 /// The file itself, or all files of a folder in the order of their names.
+/// Start of a file.
+fn head(file: &Path) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    std::fs::File::open(file).ok()?.take(1 << 16).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 fn files(input: PathBuf) -> Result<Vec<PathBuf>, String> {
     if !input.is_dir() {
         return Ok(vec![input]);
