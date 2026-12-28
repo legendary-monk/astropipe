@@ -293,6 +293,12 @@ impl Grid {
         self.reduce_with(|i| plane[i])
     }
 
+    /// The brightest colour of each cell.
+    fn glow(&self, rgb: &Planes) -> Vec<f32> {
+        let [r, green, b] = std::array::from_fn(|c| self.reduce(&rgb[c]));
+        r.iter().zip(green).zip(b).map(|((r, g), b)| r.max(g).max(b)).collect()
+    }
+
     fn light(&self, rgb: &Planes) -> Vec<f32> {
         self.reduce_with(|i| luminance([rgb[0][i], rgb[1][i], rgb[2][i]]))
     }
@@ -411,10 +417,20 @@ struct Stars {
     large: Vec<f32>,
     /// The mask with some room, so that no light of a star counts as sky.
     rim: Vec<f32>,
+    /// 1 inside glows that are too wide for a comparison with the surroundings.
+    wide: Vec<f32>,
+}
+
+/// The round light of one star, in grid cells.
+struct Glow {
+    at: [f32; 2],
+    r: f32,
 }
 
 impl Stars {
-    fn find(light: &[f32], g: &Grid) -> Self {
+    /// `glow` is the brightest colour of each place. The glow of a star is often blue, and then it
+    /// reaches further than its brightness.
+    fn find(light: &[f32], glow: &[f32], g: &Grid) -> Self {
         let above = |r: usize| -> Vec<f32> {
             let open = Self::open(light, g, r);
             light.iter().zip(open).map(|(l, o)| l - o).collect()
@@ -440,21 +456,108 @@ impl Stars {
             })
             .collect();
         let large = g.highest(&wide, 3);
-        // The glow of a bright star reaches further than its disc. The mask follows the glow, so it
-        // is round like the star.
-        let glow = |seeds: &[f32], reach: usize, light: &[f32], mask: &mut Vec<f32>| {
-            let mut close = g.highest(seeds, reach);
-            g.blur(&mut close, &[1, 2, 2]);
-            mask.iter_mut().zip(close).zip(light).for_each(|((m, c), l)| *m = m.max(c * smooth(0.008, 0.04, *l)));
-        };
         let mut mask = g.highest(&small, 1);
-        mask.iter_mut().zip(&wide).for_each(|(m, w)| *m = m.max(*w));
-        let bright: Vec<f32> = peak.iter().map(|p| smooth(0.35, 0.6, *p)).collect();
-        glow(&bright, 8, &far, &mut mask);
-        glow(&wide, 15, &above(2 * LARGE), &mut mask);
+        let mut huge = vec![0f32; mask.len()];
+        for Glow { at: [cx, cy], r } in Self::glows(light, glow, &near, &far, [&small, &wide], g) {
+            // A wide glow ends slowly. A sharp edge would show as a ring.
+            let (full, none) = (r - (0.15 * r).max(1.0), r + (0.4 * r).max(2.0));
+            let range = |c: f32, n: usize| (c - none).max(0.0) as usize..((c + none + 1.0) as usize).min(n);
+            for y in range(cy, g.sh) {
+                for x in range(cx, g.sw) {
+                    let share = smooth(none, full, (x as f32 - cx).hypot(y as f32 - cy));
+                    let i = y * g.sw + x;
+                    mask[i] = mask[i].max(share);
+                    if r > LARGE as f32 {
+                        huge[i] = huge[i].max(share);
+                    }
+                }
+            }
+        }
         let rim = g.highest(&mask, 1).iter().map(|v| smooth(0.0, 0.3, *v)).collect();
         g.blur(&mut mask, &[1]);
-        Stars { mask, large, rim }
+        Stars { mask, large, rim, wide: huge }
+    }
+
+    /// How far the light of each brighter star reaches. The glow is round, so the middle value of
+    /// each ring around the star shows it, and threads of a nebula beside the star do not count.
+    fn glows(
+        light: &[f32],
+        glow: &[f32],
+        near: &[f32],
+        far: &[f32],
+        [small, wide]: [&[f32]; 2],
+        g: &Grid,
+    ) -> Vec<Glow> {
+        const RAYS: usize = 24;
+        let top = g.highest(light, SMALL);
+        let mut seeds: Vec<usize> = (0..light.len())
+            .filter(|&i| light[i] >= top[i] && ((small[i] > 0.5 && near[i] > 0.12) || wide[i] > 0.5))
+            .collect();
+        // Wide stars first, because they swallow the peaks in their own disc.
+        let height = |i: usize| near[i].max(far[i] * wide[i]) + wide[i];
+        seeds.sort_by(|a, b| height(*b).total_cmp(&height(*a)));
+        let turn: Vec<[f32; 2]> = (0..RAYS).map(|k| (k as f32 * TAU / RAYS as f32).sin_cos().into()).collect();
+        let mut taken = vec![false; light.len()];
+        let mut out = Vec::new();
+        for i in seeds {
+            if taken[i] {
+                continue;
+            }
+            let broad = wide[i] > 0.5;
+            let (above, most) = if broad { (far, 5 * LARGE) } else { (near, 4 * SMALL) };
+            // The centre of the light, because a burnt-out star has many equal peaks.
+            let mut at = [(i % g.sw) as f32, (i / g.sw) as f32];
+            let step = if broad { 8 } else { SMALL };
+            for _ in 0..if broad { 6 } else { 1 } {
+                let [x, y] = at.map(|v| v.round() as usize);
+                let (mut sum, mut next) = (1e-6f32, [0f32; 2]);
+                for v in y.saturating_sub(step)..(y + step + 1).min(g.sh) {
+                    for u in x.saturating_sub(step)..(x + step + 1).min(g.sw) {
+                        let k = (above[v * g.sw + u] - 0.5 * above[i]).max(0.0);
+                        sum += k;
+                        next = [next[0] + k * u as f32, next[1] + k * v as f32];
+                    }
+                }
+                at = next.map(|v| v / sum);
+            }
+            // Middle value of each ring, and how uneven the ring is.
+            let ring = |r: usize| {
+                let mut v: Vec<f32> = turn
+                    .iter()
+                    .map(|[s, c]| [at[0] + c * r as f32, at[1] + s * r as f32].map(f32::round))
+                    .filter(|[u, v]| *u >= 0.0 && *v >= 0.0 && (*u as usize) < g.sw && (*v as usize) < g.sh)
+                    .map(|[u, v]| glow[v as usize * g.sw + u as usize])
+                    .collect();
+                v.sort_by(f32::total_cmp);
+                let n = v.len();
+                if n == 0 { (0.0, 0.0) } else { (v[n / 2], v[n * 3 / 4] - v[n / 4]) }
+            };
+            let (rings, uneven): (Vec<f32>, Vec<f32>) = (0..most + 4).map(ring).unzip();
+            let low = rings[..if broad { most } else { SMALL + 2 }].iter().copied().fold(1.0, f32::min);
+            let height = rings[0] - low;
+            let half = rings[..=most].iter().position(|v| *v < low + 0.5 * height).unwrap_or(most);
+            // A star with a very large disc is burnt out and round. The core of a nebula and the head
+            // of a comet are not.
+            if broad && half > 8 && (rings[0] < 0.95 || uneven[half] > 0.2 * height) {
+                continue;
+            }
+            // The glow ends where the rings stop to get darker, or where other light makes them uneven.
+            // A star with a small disc has a small glow, so what goes on further is something else.
+            let end = most.min(5 * half);
+            let ends = |r: usize| {
+                let falls = rings[r] - rings[r + 3] >= (0.03 * (rings[0] - rings[r])).max(0.005);
+                let other = r > 2 * half && uneven[r] > 0.4 * (rings[r] - low) + 0.02;
+                other || (rings[r] < low + 0.4 * height && !falls)
+            };
+            let r = (half..end).find(|&r| ends(r)).unwrap_or(end) as f32;
+            for v in (at[1] - r).max(0.0) as usize..((at[1] + r) as usize + 1).min(g.sh) {
+                for u in (at[0] - r).max(0.0) as usize..((at[0] + r) as usize + 1).min(g.sw) {
+                    taken[v * g.sw + u] |= broad && (u as f32 - at[0]).hypot(v as f32 - at[1]) < 0.6 * r;
+                }
+            }
+            out.push(Glow { at, r });
+        }
+        out
     }
 
     /// Darkest surroundings: removes everything that is narrower than the window.
@@ -487,7 +590,10 @@ impl Stars {
         // No sky anywhere near.
         out.iter_mut().zip(plane).zip(&open).for_each(|((o, p), k)| *o += k * p);
         // Never darker than the darkest place around it, or a nebula gets a hole around each star.
-        out.iter_mut().zip(Self::open(plane, g, 20)).for_each(|(o, l)| *o = o.max(l));
+        // Inside a very wide glow, the darkest place still belongs to the star.
+        for ((o, l), k) in out.iter_mut().zip(Self::open(plane, g, 20)).zip(&self.wide) {
+            *o += (l - *o).max(0.0) * (1.0 - k);
+        }
         out
     }
 
@@ -526,8 +632,9 @@ fn area(area: Area, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
         return None;
     }
     let mut light = g.light(rgb);
+    let mut glow = g.glow(rgb);
     if let Some(lift) = Lift::of(&light) {
-        light.iter_mut().for_each(|v| *v = lift.up(*v));
+        light.iter_mut().chain(&mut glow).for_each(|v| *v = lift.up(*v));
     }
     if area == Area::Bright {
         let mut out: Vec<f32> = light.iter().map(|v| smooth(0.45, 0.8, *v)).collect();
@@ -539,7 +646,7 @@ fn area(area: Area, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
     if g.too_small() {
         return Some(vec![0.0; g.cells()]);
     }
-    let stars = Stars::find(&light, g);
+    let stars = Stars::find(&light, &glow, g);
     if area == Area::Stars {
         return Some(stars.mask);
     }
@@ -903,7 +1010,7 @@ fn gradient(rgb: &mut Planes, g: &Grid, fine: f32, tint_only: bool, nebula: Opti
 
 /// Wavelet noise reduction between the stars. Measures the noise of each size in the picture.
 fn noise(rgb: &mut Planes, g: &Grid, [light, colour, blotch]: [f32; 3]) {
-    let found = Stars::find(&g.light(rgb), g);
+    let found = Stars::find(&g.light(rgb), &g.glow(rgb), g);
     let star = g.grow(&found.mask);
     each_pixel(rgb, |p| {
         let l = luminance(p);
@@ -974,7 +1081,7 @@ fn clean(plane: &mut [f32], w: usize, h: usize, strength: f32) {
 
 /// Each row and column gets the level of its surroundings.
 fn banding(rgb: &mut Planes, g: &Grid, rows: f32, columns: f32) {
-    let star = g.grow(&Stars::find(&g.light(rgb), g).mask);
+    let star = g.grow(&Stars::find(&g.light(rgb), &g.glow(rgb), g).mask);
     for plane in rgb.iter_mut() {
         let mut calm = local_level(&g.reduce(plane), g.sw, g.sh);
         g.blur(&mut calm, &[2, 4, 8, 16]);
@@ -1006,7 +1113,7 @@ fn banding(rgb: &mut Planes, g: &Grid, rows: f32, columns: f32) {
 /// and red may not exceed green by much.
 fn halo(rgb: &mut Planes, g: &Grid, size: f32, amount: f32) {
     let light = g.light(rgb);
-    let found = Stars::find(&light, g);
+    let found = Stars::find(&light, &g.glow(rgb), g);
     let seeds: Vec<f32> = light.iter().zip(&found.mask).map(|(l, m)| smooth(0.4, 0.6, *l) * m).collect();
     let r = (3.0 + 17.0 * size).round() as usize;
     let mut near = g.highest(&seeds, r);
@@ -1059,7 +1166,7 @@ fn shift(l: f32, change: f32) -> f32 {
 /// dark rings.
 fn detail(rgb: &mut Planes, g: &Grid, bands: [f32; 3], fade: f32) {
     let light = g.light(rgb);
-    let found = Stars::find(&light, g);
+    let found = Stars::find(&light, &g.glow(rgb), g);
     let gain = [0, 0, 1, 1, 2, 2, 2].map(|band: usize| if bands[band] > 0.0 { 6.0 * bands[band] } else { bands[band] });
     let calm = found.without(&light, g);
     let mut change = structures(&calm, g, gain);
@@ -1102,7 +1209,7 @@ impl Outside {
 /// stars return with the brightness that they had, or less.
 fn nebula(rgb: &mut Planes, g: &Grid, [lift, contrast, colour, stars]: [f32; 4]) {
     let light = g.light(rgb);
-    let found = Stars::find(&light, g);
+    let found = Stars::find(&light, &g.glow(rgb), g);
     let behind: [Vec<f32>; 3] = std::array::from_fn(|c| found.behind(&g.reduce(&rgb[c]), g));
     let calm = found.without(&light, g);
     let Outside { wide, sky, part } = Outside::find(&calm, g);
@@ -1114,7 +1221,9 @@ fn nebula(rgb: &mut Planes, g: &Grid, [lift, contrast, colour, stars]: [f32; 4])
             let x = ((wide[i] - sky) / range).clamp(0.0, 1.0);
             let raised = if k > 1e-4 { (k * x).asinh() / k.asinh() } else { x };
             change[i] *= part[i];
-            1.0 + range * (raised - x) * part[i] / wide[i].max(1e-4)
+            // A bright core needs no lift. It would become a white spot.
+            let held = 1.0 - 0.7 * smooth(0.4, 0.9, wide[i]);
+            1.0 + held * range * (raised - x) * part[i] / wide[i].max(1e-4)
         })
         .collect();
     g.each(
@@ -1136,11 +1245,13 @@ fn nebula(rgb: &mut Planes, g: &Grid, [lift, contrast, colour, stars]: [f32; 4])
 /// Makes the bright area darker, but keeps white white, and strengthens its structures.
 fn core(rgb: &mut Planes, g: &Grid, amount: f32, contrast: f32) {
     let light = g.light(rgb);
-    let found = Stars::find(&light, g);
+    let found = Stars::find(&light, &g.glow(rgb), g);
     let calm = found.without(&light, g);
     let mut wide = calm.clone();
     g.blur(&mut wide, &[1, 2, 4, 8]);
-    let part: Vec<f32> = wide.iter().map(|v| smooth(0.35, 0.85, *v)).collect();
+    // A bright grey sky is no core.
+    let sky = Outside::find(&calm, g).sky;
+    let part: Vec<f32> = wide.iter().map(|v| smooth(0.35, 0.85, *v) * smooth(sky + 0.1, sky + 0.35, *v)).collect();
     // Spreads the values just below white, where a stretch pushes a whole core together.
     let spread = |l: f32, part: f32| 1.0 - (1.0 - l.clamp(0.0, 1.0)).powf(1.0 - 0.5 * amount * part);
     let held: Vec<f32> = calm.iter().zip(&part).map(|(l, k)| spread(*l, *k)).collect();
@@ -1154,7 +1265,7 @@ fn core(rgb: &mut Planes, g: &Grid, amount: f32, contrast: f32) {
 
 fn stars(rgb: &mut Planes, g: &Grid, [size, light, colour]: [f32; 3]) {
     let all = g.light(rgb);
-    let found = Stars::find(&all, g);
+    let found = Stars::find(&all, &g.glow(rgb), g);
     if colour > 0.0 {
         star_colour(rgb, g, &found, colour);
     }
@@ -1185,7 +1296,8 @@ fn stars(rgb: &mut Planes, g: &Grid, [size, light, colour]: [f32; 3]) {
             let behind = g.grow(&found.behind(&g.reduce(plane), g));
             let star = g.grow(&found.mask);
             for (i, p) in plane.iter_mut().enumerate() {
-                *p -= (*p - behind[i]).max(0.0) * star[i] * (1.0 - light);
+                // The edge of a star can be a little too dark in one colour. That goes too.
+                *p -= (*p - behind[i]).max(-0.06) * star[i] * (1.0 - light);
             }
         }
     }
@@ -1226,7 +1338,7 @@ fn star_colour(rgb: &mut Planes, g: &Grid, found: &Stars, amount: f32) {
 fn spikes(rgb: &mut Planes, g: &Grid, length: f32, width: f32, rays: u8, angle: f32, count: f32) {
     const R: usize = 5;
     let light = g.light(rgb);
-    let found = Stars::find(&light, g);
+    let found = Stars::find(&light, &g.glow(rgb), g);
     let behind = found.behind(&light, g);
     let small: [Vec<f32>; 3] = std::array::from_fn(|c| g.reduce(&rgb[c]));
     let above: Vec<f32> = (0..light.len()).map(|i| (light[i] - behind[i]).max(0.0) * found.mask[i]).collect();
