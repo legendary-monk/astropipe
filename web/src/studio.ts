@@ -462,7 +462,9 @@ export class Studio {
   private insert(fresh: Layer[], label: string) {
     const { model } = this;
     model.settle();
-    const from = model.selected + 1;
+    // Stripes add to the light, so they can be subtracted only before a stretch.
+    const stretch = model.look.layers.findIndex((l) => isPass(l.effect));
+    const from = stretch >= 0 && fresh.every((l) => l.effect.kind === "banding") ? Math.min(stretch, model.selected + 1) : model.selected + 1;
     model.arrange((ls) => [...ls.slice(0, from), ...fresh, ...ls.slice(from)], label, () => from + fresh.length - 1);
     this.update();
   }

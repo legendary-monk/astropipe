@@ -258,3 +258,23 @@ fn landscape_has_its_true_light() {
     let [right, wrong] = [&p, &q].map(|p| grey(patch(p, 5, 330)));
     assert!((right - wrong).abs() < 0.02, "{right} {wrong}");
 }
+
+#[test]
+fn a_burnt_out_core_stays_white_when_it_is_held_back() {
+    let mut linear = stack(0.0, 0.0);
+    for y in 0..H {
+        for x in 0..W {
+            // Full in all colours in the centre. White balance then gives a violet value.
+            let r = (x as f32 - NEBULA.0).hypot(y as f32 - NEBULA.1);
+            linear.rgb.iter_mut().for_each(|p| p[y * W + x] += (3.0 * (-r / 40.0).exp()).min(1.0));
+        }
+    }
+    let edit = Edit::new(linear);
+    let at = |cores: f32, out: usize| patch(&edit.render(&Look { cores, ..Look::default() }), 445 + out, 295);
+    for cores in [0.25, 0.8, 1.0] {
+        let p = at(cores, 0);
+        println!("{cores}: {p:?}, outside {:.3} from {:.3}", grey(at(cores, 110)), grey(at(0.0, 110)));
+        assert!(p.iter().all(|v| *v > 0.93), "{p:?}");
+    }
+    assert!(grey(at(0.8, 110)) < 0.85 * grey(at(0.0, 110)));
+}

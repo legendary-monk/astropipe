@@ -273,7 +273,7 @@ fn with_light(p: [f32; 3], light: f32) -> [f32; 3] {
 }
 
 /// Moves a colour towards grey until no channel is above 1. Keeps the brightness.
-fn paler(p: [f32; 3]) -> [f32; 3] {
+pub(crate) fn paler(p: [f32; 3]) -> [f32; 3] {
     let l = luminance(p);
     let top = p[0].max(p[1]).max(p[2]);
     if top <= 1.0 {
@@ -1273,7 +1273,9 @@ fn shift(l: f32, change: f32) -> f32 {
 fn detail(rgb: &mut Planes, g: &Grid, bands: [f32; 3], fade: f32) {
     let light = g.light(rgb);
     let found = Stars::find(&light, &g.glow(rgb), g);
-    let gain = [0, 0, 1, 1, 2, 2, 2].map(|band: usize| if bands[band] > 0.0 { 6.0 * bands[band] } else { bands[band] });
+    // Small structures are weak, so they need more to show.
+    let gain = [(0, 12.0), (0, 12.0), (1, 11.0), (1, 11.0), (2, 6.0), (2, 6.0), (2, 6.0)]
+        .map(|(band, most): (usize, f32)| if bands[band] > 0.0 { most * bands[band] } else { bands[band] });
     let calm = found.without(&light, g);
     let mut change = structures(&calm, g, gain);
     // Empty sky holds only the rest of the noise.

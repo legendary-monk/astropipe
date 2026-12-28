@@ -595,7 +595,7 @@ impl Edit {
     /// Adds the halos of the bright stars to light.
     fn glow(&self, rgb: &mut Planes, look: &Look, halo: &Halo) {
         // A star without its light has no halo.
-        let amount = look.glow.clamp(0.0, 1.0) * look.starlight.clamp(0.0, 1.0);
+        let amount = 2.5 * look.glow.clamp(0.0, 1.0) * look.starlight.clamp(0.0, 1.0);
         let from = [0, 1].map(|k| self.place()[k] * self.scale);
         self.lamps.add(rgb, self.width, (from, self.scale), amount, halo.unit, |p| halo.colour(p));
     }
@@ -1424,10 +1424,16 @@ fn structure(rgb: &mut Planes, w: usize, h: usize, look: &Look, scale: usize) {
         let above = ((b - sky) / 0.12).clamp(0.0, 1.0);
         let mut to = b + 2.5 * detail * (b - wide[i]) * above;
         if to > 0.35 {
-            to = 0.35 + (to - 0.35) * (1.0 - 0.7 * cores);
+            // White stays white. Only the light below it goes down, so that a core shows its structure.
+            let x = ((to - 0.35) / 0.65).min(1.0);
+            to = to.min(1.0) + 0.65 * (x.powf(1.0 + 2.5 * cores) - x);
         }
         let k = (to.max(0.3 * b) / b.max(1e-4)).min(3.0);
-        p.map(|v| v * k)
+        // A burnt-out star looks white because all colours are above 1. It keeps its white centre, also where
+        // its surroundings get darker.
+        let p = layers::paler(p);
+        let full = ((luminance(p) - 0.8) / 0.2).clamp(0.0, 1.0);
+        p.map(|v| v * (k + (1.0 - k).max(0.0) * full))
     });
 }
 

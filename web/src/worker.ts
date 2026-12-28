@@ -352,7 +352,7 @@ const api = {
     const room = Darkroom.from_header(header);
     await restore(dir, "preview.bin", room.count(), (i) => view(room.plane(i)));
     const facts = {
-      width: room.width(), height: room.height(), corners: room.has_flat(), lens: room.trusts_flat(),
+      width: room.width(), height: room.height(), corners: room.trusts_flat(), lens: room.trusts_flat(),
       land: room.has_land(), trails: room.has_trails(), lamps: room.has_lamps(),
       shape: JSON.parse(room.star_shape()) as StarShape,
     };

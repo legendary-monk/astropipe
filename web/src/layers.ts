@@ -95,12 +95,12 @@ export const KINDS: Record<Kind, Info> = {
     switches: [{ key: "tint_only", label: "Colour only, keep the brightness" }, { key: "keep", label: "Painted area is a nebula, keep its light" }],
   },
   noise: {
-    label: "Noise reduction", help: "Stars stay sharp.",
-    start: () => ({ kind: "noise", light: 0.4, colour: 0.6, blotch: 0 }),
+    label: "Noise reduction", help: "Stars stay sharp. The noise reduction in Base has often removed the grain already, so here the colour blotches matter most.",
+    start: () => ({ kind: "noise", light: 0.4, colour: 0.6, blotch: 0.8 }),
     fields: [{ key: "light", label: "Grain" }, { key: "colour", label: "Colour noise" }, { key: "blotch", label: "Colour blotches", help: "Wide patches of false colour." }],
   },
   banding: {
-    label: "Banding removal", help: "Removes stripes that come from the camera sensor.",
+    label: "Banding removal", help: "Removes stripes that come from the camera sensor. It works best below the first stretch, so a new layer goes there.",
     start: () => ({ kind: "banding", rows: 1, columns: 0 }),
     fields: [{ key: "rows", label: "Horizontal stripes" }, { key: "columns", label: "Vertical stripes" }],
   },
@@ -175,14 +175,12 @@ export function layer(effect: Effect, name = KINDS[effect.kind].label, rest: Par
 }
 
 const all = (points: Point[]): Effect => ({ kind: "curves", points: [points, line(), line(), line()] });
-const spikes = (name: string, length: number, width: number, count: number) => () => [layer({ kind: "spikes", length, width, rays: 4, angle: 0, count }, name)];
 
 /** Each action adds ordinary layers, so every step stays open to change. A number is the width of
  *  a black border. */
 export const ACTIONS: { group: string; items: [string, () => Layer[] | number][] }[] = [
   { group: "Gradients", items: [
-    ["Soft colour gradient removal", () => [layer({ kind: "gradient", fine: 0, tint_only: true, keep: false }, "Soft gradient")]],
-    ["Hard colour gradient removal", () => [layer({ kind: "gradient", fine: 1, tint_only: true, keep: false }, "Hard gradient")]],
+    ["Colour gradient removal", () => [layer({ kind: "gradient", fine: 1, tint_only: true, keep: false }, "Colour gradient")]],
     ["Light pollution removal", () => [layer({ kind: "gradient", fine: 0.3, tint_only: false, keep: false }, "Light pollution")]],
     ["Strong light pollution removal", () => [
       layer({ kind: "gradient", fine: 1, tint_only: false, keep: false }, "Light pollution"),
@@ -198,16 +196,13 @@ export const ACTIONS: { group: string; items: [string, () => Layer[] | number][]
     ["Grey sky", () => [layer(colour({ saturation: -0.9 }), "Grey sky", { area: "sky" })]],
   ] },
   { group: "Noise and banding", items: [
-    ["Light noise reduction", () => [layer({ kind: "noise", light: 0.3, colour: 0.5, blotch: 0 }, "Noise")]],
-    ["Deep noise reduction", () => [layer({ kind: "noise", light: 0.65, colour: 1, blotch: 0.5 }, "Deep noise")]],
-    ["Colour blotch reduction", () => [layer({ kind: "noise", light: 0, colour: 0.4, blotch: 0.8 }, "Colour blotches")]],
+    ["Noise and colour blotch reduction", () => [layer({ kind: "noise", light: 0.65, colour: 1, blotch: 0.8 }, "Noise and blotches")]],
     ["Horizontal banding reduction", () => [layer({ kind: "banding", rows: 1, columns: 0 }, "Horizontal banding")]],
     ["Vertical banding reduction", () => [layer({ kind: "banding", rows: 0, columns: 1 }, "Vertical banding")]],
-    ["Less crunchy, more fuzzy", () => [layer({ kind: "detail", fine: -0.8, medium: -0.2, large: 0, fade: 0 }, "Softer")]],
   ] },
   { group: "Nebulae and galaxies", items: [
-    ["Local contrast", () => [layer({ kind: "detail", fine: 0.2, medium: 0.5, large: 0.4, fade: 0.3 }, "Local contrast")]],
-    ["Sharpen, mostly lighter", () => [layer({ kind: "detail", fine: 0.8, medium: 0.5, large: 0, fade: 0.7 }, "Sharpen")]],
+    ["Local contrast", () => [layer({ kind: "detail", fine: 0.1, medium: 0.25, large: 0.4, fade: 0.3 }, "Local contrast")]],
+    ["Sharpen, mostly lighter", () => [layer({ kind: "detail", fine: 0.6, medium: 0.4, large: 0, fade: 0.7 }, "Sharpen")]],
     ["Lighten nebulae, dim stars", () => [layer({ kind: "nebula", lift: 0.6, contrast: 0.1, colour: 0.2, stars: 0.6 }, "Lighter nebulae")]],
     ["Enhance nebulae, reduce stars", () => [
       layer({ kind: "nebula", lift: 0.6, contrast: 0.5, colour: 0.5, stars: 0.9 }, "Nebula detail and colour"),
@@ -220,8 +215,7 @@ export const ACTIONS: { group: string; items: [string, () => Layer[] | number][]
     ["Make stars smaller", () => [layer({ kind: "stars", size: 0.6, light: 1, colour: 0 }, "Smaller stars")]],
     ["Increase star colour", () => [layer({ kind: "stars", size: 0, light: 1, colour: 0.7 }, "Star colour")]],
     ["Adjust bright stars", () => [layer({ kind: "stars", size: 0.8, light: 0.75, colour: 0.3 }, "Bright stars", { area: "giants" })]],
-    ["Remove small blue halos", () => [layer({ kind: "halo", size: 0.1, amount: 1 }, "Small halos")]],
-    ["Remove large blue halos", () => [layer({ kind: "halo", size: 0.7, amount: 1 }, "Large halos")]],
+    ["Remove blue halos", () => [layer({ kind: "halo", size: 0.7, amount: 1 }, "Blue halos")]],
   ] },
   { group: "False colour", items: [
     ["Hydrogen (Ha) false colour", () => [layer({ kind: "mono", mix: [1, 0, 0], colour: [1, 0.16, 0.12], negative: false }, "Hydrogen red")]],
@@ -231,10 +225,7 @@ export const ACTIONS: { group: string; items: [string, () => Layer[] | number][]
     ["Negative black and white", () => [layer({ kind: "mono", mix: [0.3, 0.5, 0.2], colour: [1, 1, 1], negative: true }, "Negative")]],
   ] },
   { group: "Spikes and border", items: [
-    ["Tiny star spikes", spikes("Tiny spikes", 0.12, 0.2, 0.7)],
-    ["Small star spikes", spikes("Small spikes", 0.25, 0.3, 0.5)],
-    ["Medium star spikes", spikes("Medium spikes", 0.5, 0.45, 0.35)],
-    ["Fat star spikes", spikes("Fat spikes", 0.6, 1, 0.25)],
+    ["Star spikes", () => [layer({ kind: "spikes", length: 0.5, width: 0.45, rays: 4, angle: 0, count: 0.35 })]],
     ["Black border with thin line", () => 0.3],
   ] },
 ];
