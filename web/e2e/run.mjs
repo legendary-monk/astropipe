@@ -257,6 +257,20 @@ async function colours(file) {
     await e.tap("Undo");
     assert.equal(await e.pixels(), before);
   }
+  // A pass from an older version keeps its colours with the blend mode. The switch shows and ends that.
+  const blend = page.locator("#layer-blend"), pass = page.getByRole("button", { name: /^Levels .*RGB/ });
+  await e.show("layers");
+  await pass.click();
+  await blend.selectOption("light");
+  await page.getByRole("button", { name: "Open in Levels" }).click();
+  assert(await page.locator("#keep-colours").isChecked());
+  await page.locator("label").filter({ hasText: "Keep the colours" }).click();
+  assert(!(await page.locator("#keep-colours").isChecked()));
+  await e.tap("Apply");
+  await e.show("layers");
+  await pass.click();
+  assert.equal(await blend.inputValue(), "normal");
+  await e.show("actions");
   await e.tap("Stronger colours");
   await e.show("layers");
   const all = await e.pixels();

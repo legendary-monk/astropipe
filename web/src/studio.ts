@@ -716,7 +716,10 @@ export class Studio {
         void this.remote.call("sample", JSON.stringify(this.shown()), at, ...this.origin(x, y)).then((colour) => {
           const l = model.draft?.layer;
           if (!l || model.draft?.at !== at) return;
-          model.set({ effect: pick(l.effect as Pass, colour, tone) }, true);
+          // A layer that changes only the brightness cannot remove a tint.
+          const tinted = l.blend === "light" && l.effect.kind !== "hyperbolic";
+          const effect = pick(l.effect as Pass, colour, tone);
+          model.set(tinted ? { effect: { ...effect, keep: true }, blend: "normal" } : { effect }, true);
           this.use("hand");
         });
       };
