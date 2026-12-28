@@ -329,6 +329,25 @@ fn a_painted_nebula_keeps_its_light() {
 }
 
 #[test]
+fn star_removal_takes_a_wide_blue_glow_and_leaves_a_comet() {
+    // A burnt-out star with a glow that is almost only blue, and the round head of a comet.
+    let (glow, head) = ((400.0, 480.0), (240.0, 160.0));
+    let edit = scene(1, |c, x, y| {
+        let far = |at: (f32, f32)| (x as f32 - at.0).hypot(y as f32 - at.1);
+        let star = 3.0 * (-(far(glow) / 4.0).powi(2)).exp() + [0.002, 0.004, 0.06][c] * (-far(glow) / 9.0).exp();
+        star + [0.004, 0.012, 0.012][c] * (-far(head) / 14.0).exp()
+    });
+    let remove = Layer::new(Effect::Stars { size: 0.0, light: 0.0, colour: 0.0 });
+    let (before, after) = (edit.render(&with(vec![])), edit.render(&with(vec![remove])));
+    let blue = |p: &Picture, at, r| patch(p, at, r)[2] - patch(p, SKY, 8)[2];
+    let (rim, coma) = ((414, 480), (248, 160));
+    println!("glow {} to {}", blue(&before, rim, 2), blue(&after, rim, 2));
+    println!("comet {} to {}", blue(&before, coma, 2), blue(&after, coma, 2));
+    assert!(blue(&before, rim, 2) > 0.15 && blue(&after, rim, 2) < 0.3 * blue(&before, rim, 2));
+    assert!(blue(&after, coma, 2) > 0.85 * blue(&before, coma, 2));
+}
+
+#[test]
 fn tools_work_before_the_stretch_too() {
     let edit = plain(1);
     let hand = || Layer::new(Effect::Hyperbolic { amount: 6.0, focus: 2.0, centre: 0.004, low: 0.0, high: 1.0 });
