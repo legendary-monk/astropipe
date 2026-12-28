@@ -1,13 +1,16 @@
 // Runs the WebAssembly core. The same worker file serves two jobs: measuring and stacking
 // photos (several workers), and editing the finished stack (one worker).
-import init, { Calibrator, Darkroom, Easel, Engine, Inbox, Master, Raw, Table, covered_area, memory_bytes } from "./pkg/astro_wasm.js";
+import init, { Calibrator, Comet, Darkroom, Easel, Engine, Inbox, Master, Raw, SkyFinder, Table, Union, covered_area, memory_bytes, photo_tone, sky_chart, sky_hints, sky_path } from "./pkg/astro_wasm.js";
 import type { InitOutput, Span } from "./pkg/astro_wasm.js";
 import type { Reply, Request } from "./rpc";
+import type { SkyChart, SkySolution } from "./starmap";
 
 let wasm: InitOutput;
 let engine: Engine;
 let jobText = "";
 let easel: Easel | undefined;
+/** Photos in the current pass of this worker, and the pass. */
+let visits = 0, pruning = false;
 
 /** Bytes inside WebAssembly memory. Valid until the next call into the module. */
 function view(s: Span): Uint8Array<ArrayBuffer> {
@@ -20,12 +23,16 @@ const bytes = (start: number, length: number) => new Uint8Array(wasm.memory.buff
 
 const CHUNK = 4 * 1024 * 1024;
 let chunk = new ArrayBuffer(CHUNK);
+/** Streams that are being read. Without a name for them, Chromium can collect a stream as garbage
+ *  while its next block is on the way, and the read never ends. */
+const streams = new Set<ReadableStream>();
 
-/** Reads and decodes a photo. One small buffer serves all files, because hundreds of file-size
+/** Copies a file into the memory of the core. One small buffer serves all files, because hundreds of file-size
  *  buffers would fill the phone memory before the browser frees them. */
-async function read(file: Blob): Promise<Raw> {
+async function receive(file: Blob): Promise<Inbox> {
   const inbox = new Inbox(file.size);
-  const reader = file.stream().getReader({ mode: "byob" });
+  const stream = file.stream(), reader = stream.getReader({ mode: "byob" });
+  streams.add(stream);
   let mine = chunk;
   chunk = new ArrayBuffer(0);
   if (!mine.byteLength) mine = new ArrayBuffer(CHUNK);
@@ -44,14 +51,27 @@ async function read(file: Blob): Promise<Raw> {
     inbox.free();
     throw e;
   } finally {
+    streams.delete(stream);
     chunk = mine;
   }
-  return new Raw(inbox);
+  return inbox;
 }
+
+/** Reads and decodes a photo. */
+const read = async (file: Blob): Promise<Raw> => new Raw(await receive(file));
 
 async function open(dir: string, name: string, create = false): Promise<FileSystemSyncAccessHandle> {
   const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir, { create });
-  return (await folder.getFileHandle(name, { create })).createSyncAccessHandle();
+  const file = await folder.getFileHandle(name, { create });
+  // The view at 100 % and a saved file can read the same picture. One of them waits a moment.
+  for (let tries = 40; ; tries--) {
+    try {
+      return await file.createSyncAccessHandle();
+    } catch (e) {
+      if (!tries || (e as Error).name !== "NoModificationAllowedError") throw e;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
 }
 
 /** Writes parts one after another. Each part is requested only when it is needed. */
@@ -102,21 +122,59 @@ async function restore(dir: string, name: string, count: number, part: (i: numbe
   }
 }
 
+/** Joins the saved pieces of a stack. */
+async function join(dir: string, job: string, area: string, parts: Part[]): Promise<Master> {
+  const table = new Table(job, area);
+  const count = table.count();
+  for (const { piece, start } of parts) {
+    const file = await open(dir, `part-${piece}`);
+    const bytes = file.getSize() / count;
+    for (let i = 0; i < count && bytes > 0; i++) {
+      file.read(view(table.plane(i)).subarray(start * 4, start * 4 + bytes), { at: i * bytes });
+    }
+    file.close();
+  }
+  return table.finish();
+}
+
+/** A piece of a finished stack and its start in the full plane. */
+export type Part = { piece: number; start: number };
+/** A small text file, or nothing when it does not exist. */
+async function text(dir: string, name: string): Promise<string | undefined> {
+  try {
+    const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir);
+    return await (await (await folder.getFileHandle(name)).getFile()).text();
+  } catch (e) {
+    if ((e as Error).name === "NotFoundError") return undefined;
+    throw e;
+  }
+}
+
+/** Star width now and with the full deblur in pixels, or the reason why the picture cannot be deblurred. */
+export type StarShape = { centre: number; goal: number; stars: number } | string;
+
 export type Finished = { master: string; preview: string; width: number; height: number };
+
+function count(prune: boolean) {
+  if (prune !== pruning) [visits, pruning] = [0, prune];
+  visits++;
+}
 
 const api = {
   // ------------------------------------------------------------------ measuring
   /** Joins calibration photos and saves the result. */
-  async calibrate(dir: string, files: { kind: string; file: Blob; name: string }[]) {
-    const all = new Calibrator();
+  async calibrate(dir: string, files: { kind: string; file: File }[], photos: File[]) {
+    // The first photo that opens tells what the calibration photos must fit.
+    let photo: Raw | undefined;
+    for (const file of photos.slice(0, 5)) photo ??= await read(file).catch(() => undefined);
+    if (!photo) throw new Error("The app cannot read the first photos, so it cannot use the darks and flats.");
+    const all = new Calibrator(photo);
     const order = ["bias", "dark", "flat"];
-    for (const { kind, file, name } of [...files].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
+    for (const { kind, file } of [...files].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) {
       try {
-        const raw = await read(file);
-        all.add(kind, raw);
-        raw.free();
+        all.add(kind, await receive(file));
       } catch (e) {
-        throw new Error(`Calibration photo ${name}: ${e instanceof Error ? e.message : e}`);
+        throw new Error(`Calibration photo ${file.name}: ${e instanceof Error ? e.message : e}`);
       }
     }
     const bytes = all.finish() as Uint8Array<ArrayBuffer>;
@@ -125,9 +183,12 @@ const api = {
   async useCalibration(file: Blob) {
     engine.set_calibration(new Uint8Array(await file.arrayBuffer()));
   },
-  mismatch: (): string | undefined => engine.mismatch(),
-  async measure(file: Blob, i: number, count: number): Promise<string> {
-    return engine.measure(await read(file), i, count);
+  calibrationNotes: (): string[] => engine.calibration_notes(),
+  /** Also returns a small picture of the photo when `side` says how large. */
+  async measure(file: Blob, i: number, count: number, side?: number): Promise<{ analysis: string; small?: ArrayBuffer }> {
+    const raw = await read(file);
+    const small = side ? raw.glance(side).buffer as ArrayBuffer : undefined;
+    return { analysis: engine.measure(raw, i, count), small };
   },
   /** Sums of this worker. Each photo size has its own ones. */
   takeStats() {
@@ -163,6 +224,14 @@ const api = {
   begin(job: string, defects: Uint8Array, pieces: number[], total: number) {
     jobText = job;
     engine.begin(job, defects, new Uint32Array(pieces), total);
+    [visits, pruning] = [0, false];
+  },
+  skyPath: (job: string, x: number, y: number): Float64Array => sky_path(job, x, y),
+  /** Small picture of this worker's pieces, the photos in it, and the time that it took. */
+  glance(pieces: number[], step: number, share: number): { parts: Float32Array[]; visits: number; ms: number } {
+    const began = performance.now();
+    const parts = pieces.map((p) => engine.glance(p, step, visits, pruning ? share : undefined));
+    return { parts, visits, ms: performance.now() - began };
   },
   /** Reads a photo, stacks it into this worker's pieces, and returns its pixels for the other workers. */
   async stack(i: number, file: Blob, prune: boolean, spare: ArrayBuffer | null, compareDir: string | null) {
@@ -177,6 +246,7 @@ const api = {
     const pixels = view(engine.frame());
     const out = spare?.byteLength === pixels.length ? spare : new ArrayBuffer(pixels.length);
     new Uint8Array(out).set(pixels);
+    count(prune);
     engine.visit(i, prune);
     engine.drop_frame();
     return out;
@@ -184,6 +254,7 @@ const api = {
   /** Stacks a photo that another worker has read. */
   visit(i: number, prune: boolean, pixels: ArrayBuffer): ArrayBuffer {
     view(engine.frame()).set(new Uint8Array(pixels));
+    count(prune);
     engine.visit(i, prune);
     engine.drop_frame();
     return pixels;
@@ -194,7 +265,8 @@ const api = {
       await save(dir, `cells-${slot}-${p}`, arrays.length / 2, (i) => bytes(arrays[2 * i]!, arrays[2 * i + 1]!));
     }
   },
-  async loadCells(dir: string, slot: string, pieces: number[], prune: boolean) {
+  async loadCells(dir: string, slot: string, pieces: number[], prune: boolean, done: number) {
+    [visits, pruning] = [done, prune];
     for (const p of pieces) {
       const arrays = engine.cells(p, prune);
       await restore(dir, `cells-${slot}-${p}`, arrays.length / 2, (i) => bytes(arrays[2 * i]!, arrays[2 * i + 1]!));
@@ -213,25 +285,63 @@ const api = {
     return start;
   },
   /** Joins the pieces, then saves the linear stack and a small copy for the sliders. */
-  async finish(dir: string, job: string, area: string, parts: { piece: number; start: number }[], side: number): Promise<Finished> {
-    const table = new Table(job, area);
-    const count = table.count();
-    for (const { piece, start } of parts) {
-      const file = await open(dir, `part-${piece}`);
-      const bytes = file.getSize() / count;
-      for (let i = 0; i < count && bytes > 0; i++) {
-        file.read(view(table.plane(i)).subarray(start * 4, start * 4 + bytes), { at: i * bytes });
-      }
-      file.close();
-    }
-    return (await keep(dir, table.finish(), side)).out;
+  async finish(dir: string, job: string, area: string, parts: Part[], side: number): Promise<Finished> {
+    return (await keep(dir, await join(dir, job, area, parts), side)).out;
   },
 
-  /** Opens one picture and saves it like a finished stack. */
-  async importPicture(dir: string, file: Blob, side: number): Promise<Finished & { frames: number }> {
+  // -------------------------------------------------------------------- comet
+  /** Parts of the photos around the comet that this worker has seen. */
+  takeCutouts: (): Float32Array => engine.take_cutouts(),
+  /** Saves the first stack and prepares the second one. Returns the header of the first stack and the
+   *  job of the second. */
+  async finishStars(dir: string, job: string, area: string, parts: Part[], cutouts: Float32Array): Promise<{ header: string; job: string }> {
+    const master = await join(dir, job, area, parts);
+    const comet = new Comet(job, master, cutouts);
+    const out = { header: master.header(), job: comet.job() };
+    const stars = comet.stars() as Uint8Array<ArrayBuffer>;
+    comet.free();
+    await save(dir, "stars.bin", master.count(), (i) => view(master.plane(i)));
+    await save(dir, "stars.map", 1, () => stars);
+    return out;
+  },
+  /** Only one worker at a time can open a file itself, so all get it from the page. */
+  async useStars(map: Blob) {
+    engine.set_stars(new Uint8Array(await map.arrayBuffer()));
+  },
+  /** Like `finish`, for the second stack. Joins it with the first one. */
+  async finishComet(dir: string, job: string, area: string, parts: Part[], side: number, map: Blob, header: string): Promise<Finished> {
+    const union = new Union(job, new Uint8Array(await map.arrayBuffer()), await join(dir, job, area, parts), header);
+    await restore(dir, "stars.bin", union.count(), (i) => view(union.plane(i)));
+    return (await keep(dir, union.finish(), side)).out;
+  },
+
+  // ------------------------------------------------------------- single photos
+  photoTone: (analyses: string, side: number): string => photo_tone(analyses, side),
+  /** Width, height and step as 32-bit numbers, then the pixels. */
+  async photoPreview(file: Blob, tone: string, side: number): Promise<ArrayBuffer> {
+    const raw = await read(file);
+    try {
+      return raw.preview(tone, side).buffer as ArrayBuffer;
+    } finally {
+      raw.free();
+    }
+  },
+  /** The file of an aligned photo. Needs `begin` without pieces. */
+  async aligned(i: number, file: Blob, choice: string): Promise<ArrayBuffer> {
+    return engine.aligned(i, await read(file), choice).buffer as ArrayBuffer;
+  },
+
+  /** Keeps what the file says about its place on the sky, for the star map. */
+  async saveHints(dir: string, file: Blob) {
+    const hints = sky_hints(new Uint8Array(await file.slice(0, 256 * 1024).arrayBuffer()));
+    await save(dir, "hints.json", 1, () => new TextEncoder().encode(hints));
+  },
+  /** Opens one picture and saves it like a finished stack. `values` says what its numbers mean. */
+  async importPicture(dir: string, file: Blob, side: number, values?: "light" | "display"): Promise<Finished & { frames: number }> {
+    await api.saveHints(dir, file);
     const inbox = new Inbox(file.size);
     view(inbox.span()).set(new Uint8Array(await file.arrayBuffer()));
-    const { out, header, small } = await keep(dir, Master.open(inbox), side);
+    const { out, header, small } = await keep(dir, Master.open(inbox, values), side);
     const before = small.original() as Uint8Array<ArrayBuffer>;
     await save(dir, "before.jpg", 1, () => before);
     return { ...out, frames: (JSON.parse(header) as { frames: number }).frames };
@@ -243,7 +353,8 @@ const api = {
     await restore(dir, "preview.bin", room.count(), (i) => view(room.plane(i)));
     const facts = {
       width: room.width(), height: room.height(), corners: room.has_flat(), lens: room.trusts_flat(),
-      land: room.has_land(), trails: room.has_trails(),
+      land: room.has_land(), trails: room.has_trails(), lamps: room.has_lamps(),
+      shape: JSON.parse(room.star_shape()) as StarShape,
     };
     easel = room.preview();
     return facts;
@@ -251,6 +362,26 @@ const api = {
   render: (look: string, layer?: number): ArrayBuffer => easel!.render(look, layer).buffer as ArrayBuffer,
   stages: (look: string): ArrayBuffer => easel!.stages(look).buffer as ArrayBuffer,
   mask: (look: string, layer: number): ArrayBuffer => easel!.mask(look, layer).buffer as ArrayBuffer,
+  /** A part of the picture as in the saved file, one pixel for each pixel. `area` is left, top, width and
+   *  height in the uncut picture, `size` the size of the picture. */
+  async detail(dir: string, look: string, area: number[], size: [number, number]): Promise<ArrayBuffer> {
+    const [x, y, width, height] = easel!.detail_area(...(area as [number, number, number, number])) as unknown as [number, number, number, number];
+    const file = await open(dir, "master.bin");
+    let planes: Float32Array;
+    try {
+      const plane = size[0] * size[1] * 4, count = Math.round(file.getSize() / plane), row = width * 4;
+      planes = new Float32Array(width * height * count);
+      const bytes = new Uint8Array(planes.buffer);
+      for (let p = 0, to = 0; p < count; p++) {
+        for (let line = y; line < y + height; line++, to += row) {
+          file.read(bytes.subarray(to, to + row), { at: p * plane + (line * size[0] + x) * 4 });
+        }
+      }
+    } finally {
+      file.close();
+    }
+    return easel!.detail(look, new Uint32Array(area), planes).buffer as ArrayBuffer;
+  },
   sample: (look: string, layer: number, x: number, y: number): number[] => [...easel!.sample(look, layer, x, y)],
   /** Full-size file. Needs a fresh worker, because the memory of a worker never shrinks. */
   async develop(dir: string, header: string, kind: "jpeg" | "tiff" | "fits" | "tiff32", look: string): Promise<ArrayBuffer> {
@@ -259,6 +390,46 @@ const api = {
     const bytes = kind === "fits" || kind === "tiff32" ? master[kind]() : master.edit()[kind](look);
     return bytes.buffer as ArrayBuffer;
   },
+
+  // ------------------------------------------------------------------- star map
+  /** Finds out where the picture points on the sky and saves the answer next to it. `header` is the
+   *  master header. `measured` is the folder of the measurement, for star trails. Needs a fresh worker,
+   *  because it reads the full picture. */
+  async findSky(dir: string, header: string, measured?: string): Promise<SkySolution> {
+    const old = await text(dir, "sky.json");
+    if (old) return JSON.parse(old) as SkySolution;
+    const { width, height, planes = 6, trails } = JSON.parse(header) as { width: number; height: number; planes?: number; trails?: boolean };
+    const plan = await text(dir, "plan.json");
+    const job = plan ? (JSON.parse(plan) as { plan: { width: number; camera: object; reference: number; out?: { zoom: number } } }).plan : undefined;
+    const finder = new SkyFinder(header);
+    const file = await open(dir, "master.bin");
+    try {
+      for (const i of [0, 1, 2, 6].filter((i) => i < planes)) {
+        const plane = view(finder.plane());
+        if (file.read(plane, { at: i * width * height * 4 }) !== plane.length) throw new Error("A saved file is incomplete.");
+        finder.add(i);
+      }
+    } finally {
+      file.close();
+    }
+    const list = trails && job && measured ? await text(measured, "analyses.json") : undefined;
+    finder.detect(list && JSON.stringify((JSON.parse(list) as unknown[])[job!.reference]));
+    const hints = (await text(dir, "hints.json")) ?? "{}";
+    const find = (deep?: Uint8Array) =>
+      JSON.parse(finder.find(job && JSON.stringify(job.camera), job?.out?.zoom ?? 1, hints, job?.width, deep)) as { solution?: SkySolution; problem?: string; text?: string };
+    let found = find();
+    if (found.problem === "needs_deep") {
+      const more = await fetch(new URL("./pkg/stars-deep.bin", import.meta.url));
+      if (more.ok) found = find(new Uint8Array(await more.arrayBuffer()));
+    }
+    finder.free();
+    if (!found.solution) throw new Error(found.text);
+    const bytes = new TextEncoder().encode(JSON.stringify(found.solution));
+    await save(dir, "sky.json", 1, () => bytes);
+    return found.solution;
+  },
+  /** Everything that the star map draws. */
+  skyChart: (solution: SkySolution): SkyChart => JSON.parse(sky_chart(JSON.stringify(solution))) as SkyChart,
   memory: (): number => memory_bytes(),
 };
 

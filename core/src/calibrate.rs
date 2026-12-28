@@ -87,6 +87,11 @@ impl Master {
         self.count
     }
 
+    /// Typical value. Astronomy cameras add a constant to all values.
+    fn level(&self) -> f32 {
+        median(&mut self.sum.iter().step_by(101).map(|s| s / self.count as f32).collect::<Vec<_>>())
+    }
+
     /// Empty when no frame was added.
     pub fn finish(self) -> Vec<f32> {
         let n = self.count as f32;
@@ -113,13 +118,128 @@ fn centre_mean(w: usize, h: usize, k: usize, level: &impl Fn(usize) -> f32) -> f
     (sum / n.max(1.0)) as f32
 }
 
+/// Joins the calibration photos of a session and chooses what fits its photos.
+pub struct Masters {
+    layout: Layout,
+    exposure_s: Option<f32>,
+    iso: Option<u32>,
+    dark: Master,
+    bias: Master,
+    flat: Master,
+    /// What the flats hold without light: the mean of the bias photos, or the level of the darks.
+    level: Option<Vec<f32>>,
+    /// Kinds with another picture size.
+    misfits: Vec<Kind>,
+}
+
+impl Masters {
+    /// `photo` is one of the photos to correct.
+    pub fn new(photo: &Frame) -> Self {
+        let meta = &photo.source.meta;
+        Self {
+            layout: (photo.width, photo.height, photo.source.pattern),
+            exposure_s: meta.exposure_s,
+            iso: meta.iso,
+            dark: Master::default(),
+            bias: Master::default(),
+            flat: Master::default(),
+            level: None,
+            misfits: Vec::new(),
+        }
+    }
+
+    /// All bias photos and darks must come before the first flat.
+    pub fn add(&mut self, frame: &Frame, kind: Kind) -> Result<(), String> {
+        if self.layout != (frame.width, frame.height, frame.source.pattern) {
+            if !self.misfits.contains(&kind) {
+                self.misfits.push(kind);
+            }
+            return Ok(());
+        }
+        match kind {
+            Kind::Dark => self.dark.add(frame, kind, None),
+            Kind::Bias => self.bias.add(frame, kind, None),
+            Kind::Flat => {
+                if self.level.is_none() && self.bias.count > 0 {
+                    self.level = Some(self.bias.clone().finish());
+                } else if self.level.is_none() && self.dark.count > 0 {
+                    self.level = Some(vec![self.dark.level(); frame.data.len()]);
+                }
+                self.flat.add(frame, kind, self.level.as_deref())
+            }
+        }
+    }
+
+    pub fn finish(self) -> Calibration {
+        /// A dark with a similar exposure time is better than none.
+        const NEAR: f32 = 1.26;
+        /// Dark current grows evenly with time, but its faults grow too.
+        const FAR: f32 = 5.0;
+        let mut out = Calibration { layout: self.layout, ..Calibration::default() };
+        for kind in &self.misfits {
+            let name = match kind {
+                Kind::Dark => "darks",
+                Kind::Bias => "bias photos",
+                Kind::Flat => "flats",
+            };
+            out.notes.push(format!("Some or all {name} were not used: they have a different picture size."));
+        }
+        let other = |iso: Option<u32>| self.iso.zip(iso).filter(|(a, b)| a != b);
+        // The constant of the camera must go before the flat counts, or the flat corrects too much. It is about
+        // the same for all settings.
+        let master = if self.bias.count > 0 { &self.bias } else { &self.dark };
+        let constant = (master.count > 0).then(|| master.level());
+        let bias = (self.bias.count > 0 && other(self.bias.iso).is_none()).then(|| self.bias.finish());
+        let mut dark = None;
+        if self.dark.count > 0 {
+            let times = self.exposure_s.zip(self.dark.exposure_s).filter(|(a, b)| *a > 0.0 && *b > 0.0);
+            let ratio = times.map_or(1.0, |(photo, dark)| photo / dark);
+            let far = ratio.max(1.0 / ratio);
+            let (photo, own) = times.unwrap_or_default();
+            if let Some((photo, own)) = other(self.dark.iso) {
+                out.notes
+                    .push(format!("The darks were not used: they have ISO or gain {own}, and the photos {photo}."));
+            } else if far <= NEAR {
+                dark = Some(self.dark.finish());
+            } else if let Some(bias) = bias.as_ref().filter(|_| far <= FAR) {
+                out.notes.push(format!(
+                    "The darks have {own} s and the photos {photo} s. The bias photos allowed the app to adapt them."
+                ));
+                let mut scaled = self.dark.finish();
+                scaled.iter_mut().zip(bias).for_each(|(d, b)| *d = b + (*d - b) * ratio);
+                dark = Some(scaled);
+            } else {
+                let tip = if far <= FAR { " Bias photos would allow the app to adapt them." } else { "" };
+                out.notes.push(format!("The darks were not used: they have {own} s, and the photos {photo} s.{tip}"));
+            }
+        }
+        if let Some(dark) = dark {
+            out.dark = Some((self.exposure_s, self.iso));
+            out.offset = dark;
+        } else if let Some(bias) = bias {
+            out.offset = bias;
+        } else if let Some(constant) = constant {
+            out.offset = vec![constant; self.layout.0 * self.layout.1];
+        }
+        if self.flat.count > 0 {
+            out.gain = self.flat.finish();
+            // Darker pixels are dust that hides all light, or defects.
+            out.gain.iter_mut().for_each(|v| *v = if *v > 0.05 { 1.0 / *v } else { f32::NAN });
+            out.share = share(&out.gain, self.layout);
+        }
+        out
+    }
+}
+
 /// Correction for each sensor pixel: subtract `offset`, then multiply by `gain`.
 /// Both can be empty.
 #[derive(Debug, Clone, Default)]
 pub struct Calibration {
     pub offset: Vec<f32>,
     pub gain: Vec<f32>,
-    /// Exposure time and ISO of the dark frames. `None` when the offset comes from bias frames.
+    /// What was not used and why, for the user.
+    pub notes: Vec<String>,
+    /// Exposure time and ISO that the dark photos stand for. `None` when the offset comes from bias photos.
     dark: Option<(Option<f32>, Option<u32>)>,
     /// Light loss of the flat on a coarse grid.
     share: SkyMap,
@@ -128,69 +248,35 @@ pub struct Calibration {
 }
 
 impl Calibration {
-    /// Joins the three kinds. Masters without frames have no effect.
-    pub fn new(dark: Master, bias: Master, flat: Master) -> Result<Self, String> {
-        let used: Vec<&Master> = [&dark, &bias, &flat].into_iter().filter(|m| m.count > 0).collect();
-        let Some(first) = used.first() else { return Ok(Self::default()) };
-        let kind = |m: &Master| (m.width, m.height, m.pattern);
-        if used.iter().any(|m| kind(m) != kind(first)) {
-            return Err("The calibration photos have different sizes.".into());
-        }
-        let (width, height, pattern) = kind(first);
-        let mut out = Self { layout: kind(first), ..Self::default() };
-        if dark.count > 0 {
-            out.dark = Some((dark.exposure_s, dark.iso));
-            out.offset = dark.finish();
-        } else if bias.count > 0 {
-            out.offset = bias.finish();
-        }
-        if flat.count > 0 {
-            out.gain = flat.finish();
-            // Darker pixels are dust that hides all light, or defects.
-            out.gain.iter_mut().for_each(|v| *v = if *v > 0.05 { 1.0 / *v } else { f32::NAN });
-            out.share = share(&out.gain, width, height, pattern);
-        }
-        Ok(out)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.offset.is_empty() && self.gain.is_empty()
     }
 
-    fn fits(&self, frame: &Frame) -> bool {
-        self.layout == (frame.width, frame.height, frame.source.pattern)
-    }
-
-    /// Reason why the dark frames do not fit to a photo.
-    pub fn mismatch(&self, frame: &Frame) -> Option<&'static str> {
-        if !self.is_empty() && !self.fits(frame) {
-            return Some("The calibration photos have a different size.");
-        }
+    /// Reason why the dark photos do not fit a photo.
+    fn mismatch(&self, frame: &Frame) -> Option<&'static str> {
         let (exposure, iso) = self.dark?;
         let meta = &frame.source.meta;
-        if let (Some(a), Some(b)) = (iso, meta.iso)
-            && a != b
-        {
-            return Some("The dark photos have a different ISO.");
+        if iso.zip(meta.iso).is_some_and(|(a, b)| a != b) {
+            return Some("Some photos have a different ISO than the darks, so they got no dark correction.");
         }
-        if let (Some(a), Some(b)) = (exposure, meta.exposure_s)
-            && (a / b - 1.0).abs() > 0.2
-        {
-            return Some("The dark photos have a different exposure time.");
-        }
-        None
+        let far = exposure.zip(meta.exposure_s).is_some_and(|(a, b)| !(0.5..=2.0).contains(&(a / b)));
+        far.then_some("Some photos have a different exposure time than the darks, so they got no dark correction.")
     }
 
-    /// Corrects a photo in place. Does nothing when the size is different.
-    pub fn apply(&self, frame: &mut Frame) {
-        if !self.fits(frame) {
-            return;
+    /// Corrects a photo in place. Returns what does not fit this photo, for the user.
+    pub fn apply(&self, frame: &mut Frame) -> Option<&'static str> {
+        if self.is_empty() {
+            return None;
         }
-        if self.offset.len() == frame.data.len() {
+        if self.layout != (frame.width, frame.height, frame.source.pattern) {
+            return Some("Some photos have a different size than the darks and flats, so they got no correction.");
+        }
+        let fault = self.mismatch(frame);
+        if !self.offset.is_empty() && fault.is_none() {
             // Saturated in the photo means saturated, also after the dark is subtracted.
             frame.data.iter_mut().zip(&self.offset).for_each(|(v, o)| *v = if *v >= 0.999 { *v } else { *v - o });
         }
-        if self.gain.len() == frame.data.len() {
+        if !self.gain.is_empty() {
             frame.data.iter_mut().zip(&self.gain).for_each(|(v, g)| *v *= g);
             let old = std::mem::replace(&mut frame.source.shading, self.share.clone());
             if old.cols > 0 {
@@ -203,12 +289,14 @@ impl Calibration {
                 }
             }
         }
+        fault
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let head = serde_json::to_vec(&Head {
             offset: self.offset.len(),
             gain: self.gain.len(),
+            notes: self.notes.clone(),
             dark: self.dark,
             share: self.share.clone(),
             layout: self.layout,
@@ -231,6 +319,7 @@ impl Calibration {
         (offset.len() == head.offset && gain.len() == head.gain).then_some(Calibration {
             offset,
             gain,
+            notes: head.notes,
             dark: head.dark,
             share: head.share,
             layout: head.layout,
@@ -242,13 +331,15 @@ impl Calibration {
 struct Head {
     offset: usize,
     gain: usize,
+    #[serde(default)]
+    notes: Vec<String>,
     dark: Option<(Option<f32>, Option<u32>)>,
     share: SkyMap,
     layout: Layout,
 }
 
 /// Light loss per colour in cells of about 1/16 of the width.
-fn share(gain: &[f32], w: usize, h: usize, pattern: [u8; 4]) -> SkyMap {
+fn share(gain: &[f32], (w, h, pattern): Layout) -> SkyMap {
     let cell = (w.max(h) / 16).next_multiple_of(2).max(16);
     let (cols, rows) = ((w / cell).max(1), (h / cell).max(1));
     let layers = [0u8, 1, 2].map(|c| {

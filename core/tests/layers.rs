@@ -23,7 +23,9 @@ fn scene(unit: usize, extra: impl Fn(usize, usize, usize) -> f32) -> Edit {
             let d2 = (px - NEBULA.0 as f32).powi(2) + (py - NEBULA.1 as f32).powi(2);
             let glow = 0.012 * (-d2 / (2.0 * 60f32.powi(2))).exp();
             let (dx, dy) = (px.rem_euclid(80.0) - 40.0, py.rem_euclid(80.0) - 40.0);
-            let star = 0.3 * (-(dx * dx + dy * dy) / 3.0).exp();
+            // Every star has its own brightness. Of equal stars, the noise would choose the brightest.
+            let step = ((px / 80.0).floor() * 5.0 + (py / 80.0).floor() * 3.0).rem_euclid(11.0);
+            let star = (0.3 + 0.02 * step) * (-(dx * dx + dy * dy) / 3.0).exp();
             for (c, p) in rgb.iter_mut().enumerate() {
                 p[y * w + x] = glow * [1.0, 0.4, 0.5][c]
                     + star * [1.0, 0.9, 0.8][c]
@@ -281,7 +283,9 @@ fn core_layer_shows_structure_in_a_bright_core() {
     println!("wave level {} to {}", grey(patch(&before, NEBULA, 9)), grey(patch(&after, NEBULA, 9)));
     println!("wave {} to {}", wave(&before), wave(&after));
     assert!(wave(&after) > 1.8 * wave(&before));
-    assert_eq!(patch(&after, SKY, 3), patch(&before, SKY, 3));
+    // Far less than one step of an 8-bit picture.
+    let same = patch(&after, SKY, 3).iter().zip(patch(&before, SKY, 3)).all(|(a, b)| (a - b).abs() < 1e-5);
+    assert!(same, "the sky stays as it is");
 }
 
 #[test]

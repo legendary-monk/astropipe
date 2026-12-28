@@ -21,4 +21,6 @@ fi
 
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release -p astro-wasm --target wasm32-unknown-unknown
 "$tools/wasm-bindgen" --target web --out-dir web/src/pkg target/wasm32-unknown-unknown/release/astro_wasm.wasm
+# Faint stars for the star map. The browser loads this file only for pictures of a small field.
+cp core/src/starmap/data/deep.bin web/src/pkg/stars-deep.bin
 ls -l web/src/pkg/astro_wasm_bg.wasm

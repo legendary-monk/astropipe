@@ -43,8 +43,9 @@ jobs:
           cargo run --release -p astro-synth --example write_frames -- /tmp/photos 70 1024 768 2500
           cargo run --release -p astro-synth --example write_frames -- /tmp/land 24 1024 768 1500 ground
           cargo run --release -p astro-synth --example write_frames -- /tmp/darks 8 1024 768 1500 dark
+          cargo run --release -p astro-core --example orion -- /tmp/orion.fits
           echo "not a photo" > /tmp/photos/broken.dng
           cargo run --release -p astro-pipe -- /tmp/photos -o /tmp/reference
           cp /tmp/reference.jpg /tmp/photos/copy.jpg
           cd web && npx playwright install --with-deps chromium
-          LANDSCAPE=/tmp/land DARKS=/tmp/darks npm run e2e -- /tmp/photos /tmp/reference.fits
+          LANDSCAPE=/tmp/land DARKS=/tmp/darks ORION=/tmp/orion.fits npm run e2e -- /tmp/photos /tmp/reference.fits

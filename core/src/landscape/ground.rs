@@ -5,10 +5,12 @@ use super::compose::Field;
 use super::trails::Trails;
 use crate::frame::Frame;
 use crate::register::{Placement, Plan};
-use crate::stack::Pass;
+use crate::stack::{Glance, Pass};
 
 /// Rows around a strip, for the neighbours of its pixels. Star trails look furthest.
 pub const HALO: usize = 6;
+/// Accepted difference in standard deviations of one sample.
+pub const CLIP: f32 = 3.5;
 const BLOCK: usize = 16;
 
 /// Horizontal part of the landscape.
@@ -92,11 +94,9 @@ impl Ground {
             return;
         }
         self.seal(plan);
-        /// Accepted difference in standard deviations of one sample.
-        const LIMIT: f32 = 3.5;
-        let clip = LIMIT.max(plan.clip * LIMIT / crate::stack::CLIP).max(0.0);
         // The centre has its own error.
-        let clip = clip * (1.0 + 1.35 / plan.accepted().max(1) as f32).sqrt();
+        let error = (1.0 + 1.35 / plan.accepted().max(1) as f32).sqrt();
+        let clip = plan.ground_clip.map(|c| c * error);
         let half = 0.5 * frame.step() * gain;
         let grain = view.place.grain;
         let (w, n) = (self.width, self.cells.len());
@@ -123,7 +123,7 @@ impl Ground {
                 light[i] = (star, (star - edge) / sd);
             }
             // The sky above the ground changes its brightness.
-            let mut most = clip * sd + half / pass + extra.abs();
+            let mut most = clip[usize::from(d > 0.0)] * sd + half / pass + extra.abs();
             if d.abs() > most {
                 // Edges and lamps change when the camera moves a little.
                 most += (0.5 * rest + 0.1) * steep();
@@ -176,6 +176,37 @@ impl Ground {
         let own = &self.cells[from..][..(self.y1 - self.y0) * self.width];
         let value = |c: &[f32; 3]| c[0] + if c[2] > 0.0 { c[1] / c[2] } else { 0.0 };
         [own.iter().map(value).collect(), own.iter().map(|c| c[2].max(1.0)).collect()]
+    }
+
+    /// Small picture of the unfinished ground, with the sky level at zero. `visits` is the number of
+    /// photos so far in the first visit, `share` the part of the second one that is done.
+    pub fn glance(&self, plan: &Plan, step: usize, visits: usize, share: f32, level: &[Field; 3]) -> Glance {
+        let mut out = Glance::new(self.width, self.y0, self.y1, step);
+        let pattern = plan.source.pattern;
+        let value = |cell: &[f32; 3]| match self.sealed {
+            false => (cell[0] + cell[1] + cell[2]) / visits.max(1) as f32,
+            true => cell[0] + if cell[2] > 0.0 { share * cell[1] / cell[2] } else { 0.0 },
+        };
+        for (y, line) in out.rows() {
+            let from = (y - self.rows.0) * self.width;
+            let row = &self.cells[from..][..self.width];
+            let stars = self.trails.as_ref().map(|t| &t.peak[from..][..self.width]);
+            let colour = |x: usize| pattern[(y & 1) * 2 + (x & 1)] as usize;
+            for (b, block) in out.line(line).iter_mut().enumerate() {
+                let x0 = b * step;
+                let sky = [0, 1, 2].map(|c| level[c].at(x0, y));
+                for (x, cell) in row.iter().enumerate().skip(x0).take(step) {
+                    let c = colour(x);
+                    block.sum[c] += value(cell) - sky[c] + stars.map_or(0.0, |s| s[x].max(0.0));
+                    block.count[c] += 1.0;
+                }
+                let x = x0 + usize::from(colour(x0) != 1);
+                if x + 2 < self.width {
+                    block.noise = value(&row[x]) - value(&row[x + 2]);
+                }
+            }
+        }
+        out
     }
 
     /// Star light and the number of its frame, for the rows of this strip.

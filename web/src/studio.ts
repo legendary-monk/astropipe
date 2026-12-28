@@ -1,12 +1,16 @@
 // The editor for one picture: draws it, holds the tools, and arranges the panels for the screen.
 import { BINS, empty } from "./charts";
 import type { Counts } from "./charts";
-import { $, button, clamp, closeMenu, element, menu, menuItem, pressed, row, say, segment, slider } from "./dom";
+import { $, button, clamp, closeMenu, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import type { Icon } from "./icons";
 import { KINDS, isPass, layer } from "./layers";
 import type { Kind, Layer, Pass, Point, Stroke } from "./layers";
 import type { Model } from "./model";
 import { Border } from "./border";
+import { describe, starmap } from "./starmap";
+import type { Parts as MapParts } from "./starmap";
+import type { StarShape } from "./worker";
+import type { Calibrator } from "./calibration";
 import { actionsPanel, basePanel, historyPanel, infoPanel, layersPanel, stackPanel, summary, thumb } from "./panels";
 import type { Panel } from "./panels";
 import { PassPanel } from "./pass";
@@ -39,9 +43,16 @@ const DESK = matchMedia("(min-width: 1360px) and (pointer: fine)");
 const WIDE = matchMedia("(min-width: 1720px) and (pointer: fine)");
 const PHONE = matchMedia("(max-width: 640px)");
 
-export type Opened = { width: number; height: number; corners: boolean; land: boolean; trails: boolean; before: HTMLCanvasElement };
-/** Stacks the same photos again. False when the photos are needed first. */
-export type Again = (settings: Settings, photos?: File[]) => boolean;
+export type Opened = { width: number; height: number; corners: boolean; land: boolean; trails: boolean; lamps: boolean; shape: StarShape; before: HTMLCanvasElement };
+/** The photos of this stack. The browser forgets them when the page closes. */
+export type Source = {
+  /** The photos by their number, or nothing when the user must select them first. */
+  files(selected?: File[]): Map<number, File> | undefined;
+  /** The calibration photos of the last stack, as long as the page knows them. */
+  calibrators(): Calibrator[];
+  /** Stacks them again. `calibrators` replace the ones of the last stack. */
+  stack(settings: Settings, calibrators?: Calibrator[]): void;
+};
 
 export class Studio {
   /** Pixels per brightness step in the picture, and in the input of the open pass. */
@@ -55,7 +66,9 @@ export class Studio {
   /** Colour under the pointer, and its position in the file. */
   point: { x: number; y: number; colour: number[] } | undefined;
   /** Sliders that only some pictures have. */
-  readonly has: { corners: boolean; land: boolean; stars: boolean; starlight: boolean };
+  readonly has: { corners: boolean; land: boolean; stars: boolean; starlight: boolean; deblur: boolean; glow: boolean };
+  /** What the deblur slider can do, or why it cannot. */
+  readonly starShape: StarShape;
   /** Lines that correct the border between sky and landscape. */
   readonly border: Border;
 
@@ -77,16 +90,20 @@ export class Studio {
   private end = new AbortController();
   private brushBox = element("div", { id: "brush" });
 
-  constructor(readonly model: Model, private remote: Remote, readonly file: Result, private opened: Opened, private leave: (open: boolean) => void, readonly again: Again) {
-    const { corners, land, trails } = opened;
-    this.has = { corners, land, stars: !trails, starlight: !trails };
+  constructor(readonly model: Model, private remote: Remote, readonly file: Result, private opened: Opened, private leave: (open: boolean) => void, readonly source: Source) {
+    const { corners, land, trails, lamps, shape } = opened;
+    this.has = { corners, land, stars: !trails, starlight: !trails, deblur: typeof shape !== "string", glow: lamps && !trails };
+    this.starShape = shape;
     const page = $<HTMLTemplateElement>("workspace").content.cloneNode(true);
     $("result").replaceChildren(page);
     this.border = new Border($("border"), () => this.update());
     this.border.strokes = structuredClone(file.settings?.strokes ?? []);
     this.viewer = new Viewer($("stage"), $("sheet"), $("crop"), {
       cropped: (crop) => this.model.try({ crop }),
-      zoomed: (scale) => ($("zoom").firstElementChild!.textContent = `${scale < 0.1 ? (scale * 100).toFixed(1) : Math.round(scale * 100)} %`),
+      zoomed: (scale) => {
+        $("zoom").firstElementChild!.textContent = `${scale < 0.1 ? (scale * 100).toFixed(1) : Math.round(scale * 100)} %`;
+        this.moved();
+      },
       hover: (x, y) => this.hover(x, y),
       twoTap: () => this.go(-1),
     });
@@ -100,14 +117,28 @@ export class Studio {
     for (const screen of [DESK, WIDE, PHONE]) screen.addEventListener("change", () => this.update(), { signal });
     addEventListener("keydown", (e) => this.key(e), { signal });
     addEventListener("keyup", (e) => e.key === "\\" && this.compare(false), { signal });
-    document.addEventListener("visibilitychange", () => document.hidden && model.keep(), { signal });
+    document.addEventListener("visibilitychange", () => document.hidden && this.keep(), { signal });
     addEventListener("resize", () => this.draw(), { signal });
     if (model.untouched) this.welcome();
     this.update();
   }
 
-  close() {
+  /** Saves the edits, and a small copy of the picture for the start page. */
+  private keep() {
     this.model.keep();
+    const view = $<HTMLCanvasElement>("view"), k = Math.min(1, 1100 / Math.max(view.width, view.height));
+    if (!this.current) return;
+    const small = element("canvas", { width: Math.round(view.width * k), height: Math.round(view.height * k) });
+    small.getContext("2d")!.drawImage(view, 0, 0, small.width, small.height);
+    try {
+      localStorage.setItem(`shown ${this.file.dir}`, small.toDataURL("image/jpeg", 0.85));
+    } catch {
+      // The start page shows the first photo when there is no room.
+    }
+  }
+
+  close() {
+    this.keep();
     this.end.abort();
     clearTimeout(this.later);
     closeMenu();
@@ -235,12 +266,14 @@ export class Studio {
       this.pixels = new Uint8ClampedArray(bytes, 12 + 24 * BINS);
       this.paint(width, height, share);
       this.current = key;
+      $("pixels").hidden = true;
       const { turn, crop } = this.shown(), full = (crop[2] - crop[0]) * (turn % 2 ? this.file.height : this.file.width);
       this.viewer.resize(width, height, (full * width) / Math.max(1, width - 2 * border));
       if (isPassPanel(this.open)) this.panels.pass.draw();
       if (DESK.matches || this.open === "info") this.panels.info.draw();
     }
     $("busy").textContent = "";
+    this.moved();
     clearTimeout(this.later);
     this.later = window.setTimeout(() => void this.stages(), 200);
   }
@@ -261,6 +294,7 @@ export class Studio {
       }
     }
     if (view.width !== width || view.height !== height) [view.width, view.height] = [width, height];
+    this.drawMap();
     view.getContext("2d")!.putImageData(new ImageData(shades as Uint8ClampedArray<ArrayBuffer>, width), 0, 0);
     mask.hidden = !share;
     if (!share) return;
@@ -268,6 +302,57 @@ export class Studio {
     const red = new ImageData(width - 2 * border, height - 2 * border);
     share.forEach((v, i) => red.data.set([255, 40, 40, v * 0.55], i * 4));
     mask.getContext("2d")!.putImageData(red, border, border);
+  }
+
+  /** Places a canvas over the picture without its border, or over a part of it. */
+  private lay(canvas: HTMLCanvasElement, [l, t, r, b]: number[] = [0, 0, 1, 1]) {
+    const { width, height } = $<HTMLCanvasElement>("view"), { edge } = this, [w, h] = [width - 2 * edge, height - 2 * edge];
+    const share = (v: number) => `${v * 100}%`;
+    Object.assign(canvas.style, { left: share((edge + l! * w) / width), top: share((edge + t! * h) / height), width: share(((r! - l!) * w) / width), height: share(((b! - t!) * h) / height) });
+  }
+
+  private settling = 0;
+  /** After a zoom or an edit: the map and the sharp view follow when the user pauses. */
+  private moved() {
+    clearTimeout(this.settling);
+    this.settling = window.setTimeout(() => {
+      if (this.end.signal.aborted || this.running) return;
+      if (this.map.on) this.drawMap();
+      void this.sharpen();
+    }, 180);
+  }
+
+  private wanted = "";
+  /** The editor works on a small copy. When the user comes closer than its pixels, this reads the visible
+   *  part from the full picture, so it looks like the saved file. */
+  private async sharpen() {
+    const canvas = $<HTMLCanvasElement>("pixels"), view = $<HTMLCanvasElement>("view"), { file, viewer, edge } = this, look = this.shown();
+    const { crop, turn } = look, own = [file.width, file.height] as [number, number], [tw, th] = turn % 2 ? [own[1], own[0]] : own;
+    const [w, h] = [view.width - 2 * edge, view.height - 2 * edge], small = w / ((crop[2] - crop[0]) * tw);
+    // The visible part in pixels of the turned picture.
+    const place = (v: number, size: number, k: 0 | 1) => crop[k] + clamp((v * (size + 2 * edge) - edge) / size) * (crop[k + 2]! - crop[k]);
+    const [l, t, r, b] = viewer.visible;
+    const [x0, y0] = [Math.floor(place(l, w, 0) * tw), Math.floor(place(t, h, 1) * th)], [x1, y1] = [Math.ceil(place(r, w, 0) * tw), Math.ceil(place(b, h, 1) * th)];
+    const memory = (navigator as { deviceMemory?: number }).deviceMemory ?? 4;
+    const key = JSON.stringify([this.current, x0, y0, x1, y1]);
+    if (small > 0.95 || viewer.scale < 1.15 * small || (x1 - x0) * (y1 - y0) > (memory > 4 ? 6e6 : 3e6) || this.clipping) {
+      canvas.hidden = true;
+      this.wanted = "";
+      return;
+    }
+    if (key === this.wanted) return;
+    this.wanted = key;
+    // Back to the picture as it lies in the file.
+    const [ax, ay, aw, ah] = [[x0, y0, x1 - x0, y1 - y0], [y0, tw - x1, y1 - y0, x1 - x0], [tw - x1, th - y1, x1 - x0, y1 - y0], [th - y1, x0, y1 - y0, x1 - x0]][((turn % 4) + 4) % 4]!;
+    const bytes = await this.remote.call("detail", file.dir, JSON.stringify(look), [ax!, ay!, aw!, ah!], own).catch(() => undefined);
+    // A newer view is on its way, or the picture has changed.
+    if (!bytes || this.wanted !== key || this.end.signal.aborted) return;
+    const [width, height] = new Uint32Array(bytes, 0, 2) as unknown as [number, number];
+    [canvas.width, canvas.height] = [width, height];
+    canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(bytes, 8), width), 0, 0);
+    const part = (v: number, size: number, k: 0 | 1) => (v / size - crop[k]) / (crop[k + 2]! - crop[k]);
+    this.lay(canvas, [part(x0, tw, 0), part(y0, th, 1), part(x1, tw, 0), part(y1, th, 1)]);
+    canvas.hidden = false;
   }
 
   private staged = "";
@@ -571,7 +656,7 @@ export class Studio {
   }
 
   /** Position in the picture before turn and crop, from a position in the shown picture. */
-  private source(x: number, y: number): Point {
+  private origin(x: number, y: number): Point {
     const { width, height } = $<HTMLCanvasElement>("view"), { edge: border } = this, { turn, crop } = this.shown();
     const along = (v: number, size: number, from: number, to: number) => from + clamp((v * size - border) / (size - 2 * border)) * (to - from);
     const u = along(x, width, crop[0], crop[2]), v = along(y, height, crop[1], crop[3]);
@@ -591,7 +676,7 @@ export class Studio {
         for (let i = Math.max(b, px - 1); i <= Math.min(width - b - 1, px + 1); i++, n++) sum.forEach((_, c) => (sum[c]! += pixels[(j * width + i) * 4 + c]!));
       }
       const scale = this.file.width / (this.opened.width || 1);
-      const [u, v] = this.source(x!, y!);
+      const [u, v] = this.origin(x!, y!);
       this.point = { x: Math.floor(u * this.opened.width * scale), y: Math.floor(v * this.opened.height * scale), colour: sum.map((s) => s / n) };
     }
     if (DESK.matches || this.open === "info") this.panels.info.draw();
@@ -617,7 +702,7 @@ export class Studio {
         if (phase !== "cancel") this.hover(x, y);
         if (phase !== "end" || !this.tone || !model.draft) return;
         const { tone } = this, { at } = model.draft;
-        void this.remote.call("sample", JSON.stringify(this.shown()), at, ...this.source(x, y)).then((colour) => {
+        void this.remote.call("sample", JSON.stringify(this.shown()), at, ...this.origin(x, y)).then((colour) => {
           const l = model.draft?.layer;
           if (!l || model.draft?.at !== at) return;
           // A layer that changes only the brightness cannot remove a tint.
@@ -648,7 +733,7 @@ export class Studio {
         c.lineTo(p[0] + 0.01, p[1]);
         c.stroke();
         last = p;
-        points.push(this.source(x, y).map((v) => Math.round(v * 1e5) / 1e5) as Point);
+        points.push(this.origin(x, y).map((v) => Math.round(v * 1e5) / 1e5) as Point);
       }
       const at = model.target, l = model.live().layers[at];
       if (phase !== "end" || !l) return;
@@ -681,6 +766,58 @@ export class Studio {
     c.drawImage(before, -w / 2, -h / 2);
   }
 
+  // ------------------------------------------------------------------------------ star map
+
+  private map: { on: boolean; solved: boolean; parts: MapParts } = { on: false, solved: false, parts: { figures: true, names: true, objects: true, grid: false } };
+
+  /** Shows or hides the star map. The first time it finds the place of the picture in the sky. */
+  private async showMap(on: boolean) {
+    const { map, file } = this;
+    if (on && !map.solved) {
+      say("Finding the place in the sky");
+      try {
+        await starmap.solve(file.dir, file.master, file.measured?.dir);
+      } catch (e) {
+        return say(`No star map: ${e instanceof Error ? e.message : e}`);
+      }
+      if (this.end.signal.aborted) return;
+      map.solved = true;
+      say("The star map lies over the picture");
+    }
+    map.on = on;
+    this.drawMap();
+    this.sync.forEach((f) => f());
+  }
+
+  private drawMap() {
+    const canvas = $<HTMLCanvasElement>("starmap"), { on, parts } = this.map, view = $<HTMLCanvasElement>("view");
+    canvas.hidden = !on;
+    if (!on) return;
+    const { crop, turn } = this.shown();
+    this.lay(canvas);
+    starmap.draw(canvas, view.width - 2 * this.edge, view.height - 2 * this.edge, { crop, turn }, parts);
+  }
+
+  private mapMenu(from: HTMLElement) {
+    const { map } = this;
+    const part = (key: keyof MapParts, label: string) => {
+      const t = toggle(`map-${key}`, label, (on) => {
+        map.parts[key] = on;
+        this.drawMap();
+      });
+      t.show(map.parts[key]);
+      return t.box;
+    };
+    const english = toggle("map-english", "English names", (to) => {
+      starmap.english = to;
+      this.drawMap();
+    });
+    english.show(starmap.english);
+    const on = toggle("map-on", "Show star map", (to) => void this.showMap(to));
+    on.show(map.on);
+    menu(from, element("div", { className: "group" }, on.box, element("hr"), part("figures", "Constellation lines"), part("names", "Names"), part("objects", "Nebulae, clusters, galaxies"), part("grid", "Grid"), english.box, ...(map.solved && starmap.solution && starmap.chart ? [element("p", { className: "dim", textContent: describe(starmap.solution, starmap.chart) })] : [])));
+  }
+
   // ---------------------------------------------------------------------------- fixed bars
 
   /** Number of the entries in `sync` that belong to the fixed bars. */
@@ -698,8 +835,14 @@ export class Studio {
       menuItem({ icon: "fit", text: "Fit the window", key: "0" }, () => viewer.reset()),
       menuItem({ icon: "full", text: "Fill the window", key: "9" }, () => viewer.fill()),
       menuItem({ icon: "eye", text: "100 %, one pixel to one", key: "1" }, () => viewer.actual()),
-      menuItem({ icon: "full", text: "Picture only", key: "F" }, () => this.bare())));
+      menuItem({ icon: "full", text: "Picture only", key: "F" }, () => this.bare()),
+      element("hr"),
+      menuItem({ icon: "mono", text: `${localStorage.getItem("surround") ? "Black" : "Grey"} around the picture` }, () => this.surround(!localStorage.getItem("surround")))));
     zoom.id = "zoom";
+    this.surround(!!localStorage.getItem("surround"));
+    const map = button({ icon: "map", text: "Star map", label: "Star map", className: "b bare" }, () => this.mapMenu(map));
+    map.id = "map";
+    this.sync.push(() => pressed(map, this.map.on));
     const clip = button({ icon: "clip", text: "Clipping", label: "Mark clipped areas", key: "J", className: "b bare" }, () => this.clip());
     const undo = button({ icon: "undo", text: "Undo", key: "Ctrl Z", label: "Undo", className: "b bare desk" }, () => this.go(-1));
     const redo = button({ icon: "redo", text: "Redo", key: "Ctrl Shift Z", label: "Redo", className: "b bare desk" }, () => this.go(1));
@@ -718,7 +861,7 @@ export class Studio {
         button({ text: "Fit", key: "0", className: "b bare wide" }, () => viewer.reset()),
         button({ text: "Fill", key: "9", className: "b bare wide desk" }, () => viewer.fill()),
         button({ text: "100 %", key: "1", className: "b bare wide desk" }, () => viewer.actual())),
-      clip, button({ icon: "full", label: "Picture only", key: "F", className: "b sq bare wide" }, () => this.bare()), save);
+      map, clip, button({ icon: "full", label: "Picture only", key: "F", className: "b sq bare wide" }, () => this.bare()), save);
   }
 
   private tools() {
@@ -754,6 +897,13 @@ export class Studio {
     this.fixed = this.sync.length;
   }
 
+  /** A black surround shows how dark the sky is. A grey one shows the same tones as paper does. */
+  private surround(grey: boolean) {
+    if (grey) localStorage.setItem("surround", "grey");
+    else localStorage.removeItem("surround");
+    $("stage").classList.toggle("grey", grey);
+  }
+
   private bare() {
     $("app").classList.toggle("bare");
   }
@@ -768,7 +918,7 @@ export class Studio {
     };
     const share = navigator.canShare?.({ files: [new File(["x"], "x.jpg", { type: "image/jpeg" })] });
     return [
-      item("jpeg", "Save JPEG", "Ctrl S"), item("tiff", "Save 16-bit TIFF"),
+      item("jpeg", "Save JPEG", "Ctrl S"), ...(this.map.on ? [menuItem({ icon: "map", text: "Save JPEG with star map" }, () => void this.saveMap())] : []), item("tiff", "Save 16-bit TIFF"),
       item("tiff32", "Save 32-bit TIFF, without edits"), item("fits", "Save FITS, without edits"),
       ...(share ? [menuItem({ icon: "share", text: "Share" }, () => void this.share())] : []),
     ];
@@ -794,11 +944,26 @@ export class Studio {
 
   private async save(kind: FileKind) {
     const file = await this.develop(kind);
-    if (!file) return;
+    if (file) this.download(file);
+  }
+
+  private download(file: File) {
     const link = element("a", { href: URL.createObjectURL(file), download: file.name });
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
     say("Saved to downloads");
+  }
+
+  private async saveMap() {
+    const file = await this.develop("jpeg");
+    if (!file) return;
+    const picture = await createImageBitmap(file), out = element("canvas", { width: picture.width, height: picture.height }), over = element("canvas");
+    const { crop, turn } = this.shown(), c = out.getContext("2d")!;
+    const edge = Math.round((this.edge / $<HTMLCanvasElement>("view").width) * out.width);
+    starmap.draw(over, out.width - 2 * edge, out.height - 2 * edge, { crop, turn }, this.map.parts);
+    c.drawImage(picture, 0, 0);
+    c.drawImage(over, edge, edge);
+    out.toBlob((b) => b && this.download(new File([b], file.name.replace(".jpg", "-star-map.jpg"), { type: "image/jpeg" })), "image/jpeg", 0.95);
   }
 
   private async share() {

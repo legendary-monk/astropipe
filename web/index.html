@@ -3,69 +3,92 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#191919" />
-    <meta name="description" content="Photo editor made for astrophotography. Photos are never uploaded." />
+    <meta name="theme-color" content="#000000" />
+    <meta name="description" content="Stacks and edits photos of the night sky in the browser. Photos are never uploaded." />
     <title>astro-pipe</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
-    <main id="home" class="screen">
-      <canvas class="trails" id="home-trails" aria-hidden="true"></canvas>
-      <div>
-      <h1>The photo editor for the night sky</h1>
-      <p>Combine all photos of one night into one clean picture, then finish it here with tools that only star photos need. Your photos stay on this device.</p>
-
-      <p id="problem" class="problem" role="alert" hidden></p>
-      <button id="last" hidden>Continue with last picture</button>
-
-      <section id="unfinished" hidden>
-        <h2>Unfinished session</h2>
-        <p id="unfinished-text"></p>
-        <label class="button primary" for="again">Select the same photos to continue</label>
-        <input id="again" type="file" multiple />
-        <button class="quiet" id="discard">Delete unfinished session</button>
+    <main id="home" class="bench">
+      <section class="object">
+        <div class="frame" id="drop">
+          <canvas id="example" role="img" aria-label="Drawn example of a night sky"></canvas>
+          <button id="last" hidden><img id="shown" alt="Your last picture" /></button>
+        </div>
+        <div class="under" id="try">
+          <div class="f">
+            <label for="photos-in-example">Drawn example: drag to add photos</label>
+            <output id="example-now"></output>
+            <input id="photos-in-example" type="range" min="0" max="8" step="0.05" value="4" style="--ticks: 8" />
+          </div>
+        </div>
+        <div class="under row" id="back" hidden>
+          <p><strong id="last-name"></strong><small id="last-facts"></small></p>
+          <button class="b" id="go-on">Continue with last picture</button>
+        </div>
       </section>
-
-      <section class="card">
-        <h2>Edit a picture</h2>
-        <label class="button primary" for="picture">Open a picture</label>
-        <input id="picture" type="file" />
-        <p class="small">JPEG, PNG, TIFF, FITS, or RAW (DNG). TIFF and FITS keep the most detail. A new picture replaces the last one. On a computer you can also drop a file here.</p>
-      </section>
-      <section id="stacking" class="card">
-        <h2>Stack photos</h2>
-        <div id="options"></div>
-        <label class="button primary" id="pick" for="files">Select photos</label>
+      <section class="column">
+        <h1>Stack the photos of one night</h1>
+        <p>Choose all of them at once, or drop them here. The app lines up the stars and adds the light. One picture alone opens for editing.</p>
+        <p id="problem" class="flag" role="alert" hidden></p>
         <input id="files" type="file" multiple />
-        <p class="small">Select all photos of one session: RAW, FITS, TIFF or JPEG. RAW gives the best result.</p>
+        <label class="b go tall" id="pick" for="files">Choose photos</label>
+        <p class="quiet">RAW gives the best result. FITS, TIFF, JPEG and PNG work too. Nothing leaves this device.</p>
+        <div id="calibration"></div>
+
+        <section id="unfinished" hidden>
+          <h2>Unfinished stack</h2>
+          <p id="unfinished-text"></p>
+          <input id="again" type="file" multiple />
+          <label class="b go" for="again">Select the same photos to continue</label>
+          <button class="b" id="discard">Delete unfinished stack</button>
+        </section>
+
+        <details id="stacking">
+          <summary>Stack settings <small id="stacking-now"></small></summary>
+          <div id="options"></div>
+          <p class="quiet">You can choose the base photo, mark a comet and switch photos off after the first stack.</p>
+        </details>
+        <details>
+          <summary>How to take good photos</summary>
+          <ul>
+            <li>Use a tripod, and do not move it. On a phone, use the main 1x camera.</li>
+            <li>Save as RAW (DNG). Focus by hand on a bright star.</li>
+            <li>Expose 5 to 10 seconds at ISO 1600 to 3200. Longer times stretch the stars.</li>
+            <li>Take 100 photos or more.</li>
+          </ul>
+        </details>
       </section>
-      <details>
-        <summary>How to take good photos</summary>
-        <ul>
-          <li>Use a tripod. On a phone, use the main 1x camera.</li>
-          <li>Save as RAW (DNG). Focus by hand on a bright star.</li>
-          <li>Expose 5 to 10 seconds. Longer times stretch the stars.</li>
-          <li>Use ISO 1600 to 3200.</li>
-          <li>Take 100 photos or more, and do not move the tripod.</li>
-        </ul>
-      </details>
-      </div>
     </main>
 
-    <main id="work" class="screen" hidden>
-      <canvas class="trails" id="work-trails" aria-hidden="true"></canvas>
-      <h1 id="step" role="status"></h1>
-      <p id="count" class="count"></p>
-      <progress id="bar" max="1" value="0" aria-label="Total progress"></progress>
-      <p id="left"></p>
-      <p>Keep this page open and the screen on. A charger helps.</p>
-      <details id="rejects" hidden>
-        <summary></summary>
-        <ul class="files"></ul>
-      </details>
-      <button id="stop">Stop</button>
+    <main id="work" class="bench" hidden>
+      <section class="object">
+        <div class="frame"><canvas id="live" role="img" aria-label="The picture so far"></canvas><canvas id="callouts" aria-hidden="true"></canvas></div>
+        <div class="under" id="scale" tabindex="0" role="slider" aria-label="Measured values of the photos" aria-valuemin="1" aria-valuemax="1" aria-valuenow="1">
+          <canvas id="ticks"></canvas>
+          <div class="lane"><p>Star width <b id="now-width"></b></p><canvas id="lane-width"></canvas></div>
+          <div class="lane"><p>Sky <b id="now-sky"></b></p><canvas id="lane-sky"></canvas></div>
+          <div class="lane"><p>Weight <b id="now-weight"></b></p><canvas id="lane-weight"></canvas></div>
+          <i id="needle" hidden></i>
+          <p class="ends"><span id="from"></span><span id="photo"></span><span id="until"></span></p>
+        </div>
+      </section>
+      <section class="column">
+        <h1 id="step" role="status"></h1>
+        <p id="counted"><span id="count"></span> <span id="left"></span></p>
+        <progress id="bar" max="1" value="0" aria-label="Total progress"></progress>
+        <figure class="gauge"><figcaption>Noise <b id="noise-now"></b></figcaption><canvas id="fall" role="img" aria-label="Noise against the number of photos"></canvas></figure>
+        <figure class="gauge"><figcaption>Drift of the stars <b id="drift-now"></b></figcaption><canvas id="drift" role="img" aria-label="Path of the stars over the sensor"></canvas><span id="drift-size"></span></figure>
+        <details id="rejects" class="flag" hidden>
+          <summary></summary>
+          <ul class="files"></ul>
+        </details>
+        <p id="advice" hidden></p>
+        <p class="quiet">Keep this page open and the screen on.</p>
+        <button class="b tall" id="stop">Stop</button>
+      </section>
     </main>
 
     <div id="result" hidden></div>
@@ -79,8 +102,10 @@
           <div id="stage">
             <div id="sheet">
               <canvas id="view" role="img" aria-label="Your picture"></canvas>
+              <canvas id="pixels" aria-hidden="true" hidden></canvas>
               <canvas id="before" role="img" aria-label="Picture before editing" hidden></canvas>
               <canvas id="mask" aria-hidden="true" hidden></canvas>
+              <canvas id="starmap" aria-hidden="true" hidden></canvas>
               <canvas id="border" aria-label="Painted corrections of the horizon" hidden></canvas>
               <i id="ring" aria-hidden="true" hidden></i>
               <div id="crop" hidden>

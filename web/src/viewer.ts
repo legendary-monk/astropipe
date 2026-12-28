@@ -6,7 +6,7 @@ type Phase = "start" | "move" | "end" | "cancel";
 
 type Hooks = {
   cropped(c: Crop, done: boolean): void;
-  /** The zoom has changed. The number is picture pixels to screen pixels. */
+  /** The zoom or the position has changed. The number is picture pixels to screen pixels. */
   zoomed(scale: number): void;
   /** Position of a mouse or pen over the picture, from 0 to 1. Nothing when it leaves. */
   hover(x?: number, y?: number): void;
@@ -77,7 +77,16 @@ export class Viewer {
     this.by(1 / this.scale);
   }
 
-  private get scale(): number {
+  /** The part of the picture inside the window: left, top, right, bottom from 0 to 1. */
+  get visible(): Crop {
+    const { clientWidth: w, clientHeight: h } = this.stage, [fw, fh] = [this.fit.w * this.zoom, this.fit.h * this.zoom];
+    const part = (view: number, own: number, at: number) => [(own - view) / 2 - at, (own + view) / 2 - at].map((v) => clamp(v / own)) as [number, number];
+    const [[l, r], [t, b]] = [part(w, fw, this.at.x), part(h, fh, this.at.y)];
+    return [l, t, r, b];
+  }
+
+  /** Screen pixels for one pixel of the file. */
+  get scale(): number {
     return (this.fit.w * this.zoom * devicePixelRatio) / this.full;
   }
 

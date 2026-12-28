@@ -81,6 +81,12 @@ impl Cell {
     }
 }
 
+/// How far the mean of `n` samples without the two brightest lies below the true mean, in standard
+/// deviations of a sample. A fit of the order statistics, exact to 0.06.
+fn low(n: f32) -> f32 {
+    if n < 4.0 { 0.5 } else { (1.25 + 0.85 * n.ln()) / n }
+}
+
 /// What one frame gives to one output value.
 struct Sample {
     v: f32,
@@ -93,24 +99,102 @@ struct Sample {
 /// Fewer frames than this use the wide kernel, because red and blue have few samples.
 pub const FEW: usize = 8;
 
-/// Weights of the `N` pixels around a position `t` from the middle one, from -0.5 to 0.5.
-#[inline(always)]
-fn kernel<const N: usize>(t: f32) -> [f32; N] {
-    std::array::from_fn(|i| {
-        let d = i as f32 - (N / 2) as f32 - t;
-        match (N, i) {
-            // Quadratic B-spline, sigma 0.5.
-            (3, 1) => 0.75 - d * d,
-            (3, _) => 0.5 * (1.5 - d.abs()) * (1.5 - d.abs()),
-            // Gaussian, sigma 0.7.
-            _ => (-d * d / 0.98).exp(),
-        }
-    })
+/// Size of the drops for a result of double size. Red and blue samples are two pixels apart, and a drop
+/// reaches 1.5 times its size. So this is about the smallest size with which each photo gives all colours to
+/// each pixel. Smaller drops leave holes and add noise.
+const DROP: f32 = 0.7;
+
+/// How the sensor pixels enter the pixels of the result.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sampling {
+    /// Quadratic B-spline over 3x3 sensor pixels.
+    Spline,
+    /// Gaussian over 5x5 sensor pixels.
+    Wide,
+    /// Area that a sensor pixel and an output pixel of 2x2 sensor pixels share.
+    Bin,
+    /// B-spline of this size, below 1: drops smaller than a sensor pixel.
+    Drop(f32),
 }
 
-/// `integral k / integral k^2` of the kernel. With it the weights count sensor pixels.
-const fn count<const N: usize>() -> f32 {
-    if N == 3 { 400.0 / 121.0 } else { 2.0 }
+impl Sampling {
+    /// Variance of the blur on one axis, in sensor pixels. The size of the pixels does not count.
+    pub fn blur(self) -> f32 {
+        match self {
+            Sampling::Spline => 0.25,
+            Sampling::Drop(size) => 0.25 * size * size,
+            Sampling::Wide => 0.49,
+            Sampling::Bin => 0.0,
+        }
+    }
+}
+
+/// Weights of sensor pixels around a position.
+trait Kernel<const N: usize>: Copy {
+    /// `integral k / integral k^2`. With it the weights count sensor pixels.
+    const COUNT: f32;
+
+    /// The `N` pixels around a position `t` from the middle one, from -0.5 to 0.5.
+    fn at(self, t: f32) -> [f32; N];
+}
+
+/// Distances of the pixels.
+#[inline(always)]
+fn around<const N: usize>(t: f32, k: impl Fn(f32) -> f32) -> [f32; N] {
+    std::array::from_fn(|i| k(i as f32 - (N / 2) as f32 - t))
+}
+
+#[derive(Clone, Copy)]
+struct Spline;
+
+impl Kernel<3> for Spline {
+    const COUNT: f32 = 400.0 / 121.0;
+
+    #[inline(always)]
+    fn at(self, t: f32) -> [f32; 3] {
+        [0.5 * (0.5 - t) * (0.5 - t), 0.75 - t * t, 0.5 * (0.5 + t) * (0.5 + t)]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Wide;
+
+impl Kernel<5> for Wide {
+    const COUNT: f32 = 2.0;
+
+    #[inline(always)]
+    fn at(self, t: f32) -> [f32; 5] {
+        around(t, |d| (-d * d / 0.98).exp())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bin;
+
+impl Kernel<3> for Bin {
+    const COUNT: f32 = 36.0 / 25.0;
+
+    #[inline(always)]
+    fn at(self, t: f32) -> [f32; 3] {
+        around(t, |d| (1.5 - d.abs()).min(1.0))
+    }
+}
+
+/// Holds one divided by the size.
+#[derive(Clone, Copy)]
+struct Drop(f32);
+
+impl Kernel<3> for Drop {
+    const COUNT: f32 = Spline::COUNT;
+
+    #[inline(always)]
+    fn at(self, t: f32) -> [f32; 3] {
+        around(t, |d| {
+            let d = d.abs() * self.0;
+            let far = (1.5 - d).max(0.0);
+            if d < 0.5 { 0.75 - d * d } else { 0.5 * far * far }
+        })
+    }
 }
 
 /// Horizontal part of the output image. Several strips can run in parallel.
@@ -121,11 +205,61 @@ pub struct Strip {
     pub width: usize,
     pub y0: usize,
     pub y1: usize,
-    /// One more row on each side makes the result independent of the division into strips.
+    /// Distance of the neighbours that show the slope: one sensor pixel, or the next pixel.
+    side: usize,
+    /// More rows on each side for these neighbours make the result independent of the division into strips.
     rows: (usize, usize),
     cells: Vec<[Cell; 3]>,
     /// The cells hold centres.
     sealed: bool,
+}
+
+/// A small picture for the screen while the stack grows. Each value stands for a block of `step` x
+/// `step` pixels. Large blocks read only half of their rows, so the stack does not wait for it.
+pub struct Glance {
+    pub step: usize,
+    pub width: usize,
+    /// First block row that starts in the strip.
+    pub first: usize,
+    y0: usize,
+    y1: usize,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Block {
+    pub sum: [f32; 3],
+    pub count: [f32; 3],
+    /// Difference between two pixels near each other. NaN when one of them has no light.
+    pub noise: f32,
+}
+
+impl Glance {
+    pub fn new(width: usize, y0: usize, y1: usize, step: usize) -> Self {
+        let (first, end, columns) = (y0.div_ceil(step), y1.div_ceil(step), width.div_ceil(step));
+        let empty = Block { sum: [0.0; 3], count: [0.0; 3], noise: f32::NAN };
+        Glance { step, width: columns, first, y0, y1, blocks: vec![empty; columns * end.saturating_sub(first)] }
+    }
+
+    /// The rows to read, each with its row of blocks. Two rows hold all colours of the sensor.
+    pub fn rows(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let (first, step) = (self.first, self.step);
+        ((first * step).max(self.y0)..self.y1)
+            .filter(move |y| step < 4 || y % step % 4 < 2)
+            .map(move |y| (y, y / step - first))
+    }
+
+    pub fn line(&mut self, line: usize) -> &mut [Block] {
+        &mut self.blocks[line * self.width..][..self.width]
+    }
+
+    /// Red, green, blue and noise of each block.
+    pub fn values(&self) -> Vec<f32> {
+        self.blocks
+            .iter()
+            .flat_map(|b| [b.sum[0] / b.count[0], b.sum[1] / b.count[1], b.sum[2] / b.count[2], b.noise])
+            .collect()
+    }
 }
 
 /// Block size of the coverage map in pixels.
@@ -135,9 +269,10 @@ const BLOCK: usize = 16;
 
 impl Strip {
     pub fn new(plan: &Plan, y0: usize, y1: usize) -> Self {
-        let rows = (y0.saturating_sub(1), (y1 + 1).min(plan.height));
-        let cells = vec![[Cell::default(); 3]; plan.width * (rows.1 - rows.0)];
-        Strip { width: plan.width, y0, y1, rows, cells, sealed: false }
+        let side = plan.out.scaled(1).max(1);
+        let rows = (y0.saturating_sub(side), (y1 + side).min(plan.out.height));
+        let cells = vec![[Cell::default(); 3]; plan.out.width * (rows.1 - rows.0)];
+        Strip { width: plan.out.width, y0, y1, side, rows, cells, sealed: false }
     }
 
     /// Visits one frame. The typical sky level becomes zero in the stack.
@@ -146,12 +281,18 @@ impl Strip {
         if pass == Pass::Prune {
             self.seal();
         }
-        let few = plan.accepted() < FEW;
-        match (pass, few) {
-            (Pass::Add, false) => self.collect::<3>(frame, plan, place),
-            (Pass::Add, true) => self.collect::<5>(frame, plan, place),
-            (Pass::Prune, false) => self.average::<3>(frame, plan, place),
-            (Pass::Prune, true) => self.average::<5>(frame, plan, place),
+        match plan.sampling() {
+            Sampling::Bin => self.enter(frame, plan, place, pass, Bin),
+            Sampling::Wide => self.enter(frame, plan, place, pass, Wide),
+            Sampling::Spline => self.enter(frame, plan, place, pass, Spline),
+            Sampling::Drop(size) => self.enter(frame, plan, place, pass, Drop(1.0 / size)),
+        }
+    }
+
+    fn enter<const N: usize, K: Kernel<N>>(&mut self, f: &Frame, plan: &Plan, place: &Placement, pass: Pass, k: K) {
+        match pass {
+            Pass::Add => self.collect(f, plan, place, k),
+            Pass::Prune => self.average(f, plan, place, k),
         }
     }
 
@@ -163,27 +304,32 @@ impl Strip {
         }
     }
 
-    fn collect<const N: usize>(&mut self, frame: &Frame, plan: &Plan, place: &Placement) {
-        self.run::<N>(frame, plan, place, |cells, i, c, s, _| cells[i][c].collect(s.v));
+    fn collect<const N: usize, K: Kernel<N>>(&mut self, frame: &Frame, plan: &Plan, place: &Placement, k: K) {
+        self.run(frame, plan, place, k, |cells, i, c, s, _| cells[i][c].collect(s.v));
     }
 
-    fn average<const N: usize>(&mut self, frame: &Frame, plan: &Plan, place: &Placement) {
-        let clip = plan.clip;
-        // The centre has noise too.
-        let clip = clip * (1.0 + 2.0 / (plan.accepted() as f32).max(2.0)).sqrt();
-        let width = self.width;
-        self.run::<N>(frame, plan, place, |cells, i, c, s, corner| {
+    fn average<const N: usize, K: Kernel<N>>(&mut self, frame: &Frame, plan: &Plan, place: &Placement, k: K) {
+        let n = (plan.accepted() as f32).max(2.0);
+        let clip = [plan.clip[0] - low(n), plan.clip[1] + low(n)];
+        let grain = 3.0 / n.sqrt();
+        // The slope counts over one sensor pixel.
+        let side = self.side;
+        let line = side * self.width;
+        self.run(frame, plan, place, k, |cells, i, c, s, corner| {
             let mid = cells[i][c].0;
             let d = s.v - mid;
             let variance = corner.dark[c] + corner.gain[c] * mid.max(0.0);
-            let sure = clip * (variance * s.calm).sqrt() + corner.half[c];
+            let sd = (variance * s.calm).sqrt();
+            let sure = clip[usize::from(d > 0.0)] * sd + corner.half[c];
             // Almost all samples end at this first test.
             if d.abs() > sure {
                 // `max` ignores NaN. The step to a pixel outside the strip counts as zero.
-                let near = [i.wrapping_sub(1), i + 1, i.wrapping_sub(width), i + width];
+                let near = [i.wrapping_sub(side), i + side, i.wrapping_sub(line), i + line];
                 let steps = near.map(|j| cells.get(j).map_or(0.0, |n| (n[c].0 - mid).abs()));
                 let steep = steps.into_iter().fold(0f32, f32::max);
-                if d.abs() > sure + SLOPE * steep + SHARE * mid.max(0.0) {
+                // Steps that the noise of the centres can make are no slope.
+                let clear = |step: f32| (step - grain * sd).max(0.0);
+                if d.abs() > sure + SLOPE * clear(steep) + SHARE * clear(mid) {
                     return;
                 }
             }
@@ -194,14 +340,15 @@ impl Strip {
     }
 
     #[inline(always)]
-    fn run<const N: usize>(
+    fn run<const N: usize, K: Kernel<N>>(
         &mut self,
         frame: &Frame,
         plan: &Plan,
         place: &Placement,
+        kernel: K,
         op: impl Fn(&mut [[Cell; 3]], usize, usize, Sample, &Corner) + Copy,
     ) {
-        let (count, reach) = (count::<N>(), N / 2);
+        let (count, reach) = (K::COUNT, N / 2);
         let (w, h) = (frame.width, frame.height);
         // Colour of each pixel in the window, for the four Bayer phases of its first pixel.
         let colours: [[[usize; N]; N]; 4] = std::array::from_fn(|at| {
@@ -211,7 +358,7 @@ impl Strip {
         let camera_sky = plan.rounding.background(&plan.camera_sky, &place.gradient, &plan.source, w, h);
         let corners = |y: usize| -> Vec<Option<Corner>> {
             (0..=self.width.div_ceil(BLOCK))
-                .map(|i| Corner::new(plan, &camera_sky, place, frame, [(i * BLOCK) as f64, y as f64]))
+                .map(|i| Corner::new(plan, &camera_sky, place, frame, plan.out.sensor((i * BLOCK) as f64, y as f64)))
                 .collect()
         };
         // Blocks have fixed places in the image, so all strips interpolate between the same corners.
@@ -238,8 +385,8 @@ impl Strip {
                             continue;
                         }
                         let (ix, iy) = (sx as usize, sy as usize);
-                        let kx = kernel::<N>(sx - ix as f32 - 0.5);
-                        let ky = kernel::<N>(sy - iy as f32 - 0.5);
+                        let kx = kernel.at(sx - ix as f32 - 0.5);
+                        let ky = kernel.at(sy - iy as f32 - 0.5);
                         let (px, py) = (ix - reach, iy - reach);
                         let colour = &colours[(py & 1) * 2 + (px & 1)];
                         let mut sum = [[0f32; 3]; 3];
@@ -276,6 +423,47 @@ impl Strip {
         }
         self.sealed = second;
         &mut self.cells
+    }
+
+    /// Small picture of the unfinished stack, see [`Glance`]. `share` is the part of the second visit
+    /// that is done. Without it, the first photos of that visit would bring the noise back.
+    pub fn glance(&self, step: usize, share: f32) -> Glance {
+        let mut out = Glance::new(self.width, self.y0, self.y1, step);
+        let green = |c: &Cell| match (self.sealed, c.weight()) {
+            (false, _) => c.0 / c.1,
+            (true, w) if w > 0.0 => c.0 + share * c.1 / w,
+            _ => c.0,
+        };
+        let width = self.width;
+        for (y, line) in out.rows() {
+            let row = self.own(y);
+            for (b, (out, block)) in out.line(line).iter_mut().zip(row.chunks(step)).enumerate() {
+                for c in 0..3 {
+                    // Sums need no division for each pixel.
+                    let (mut v, mut n, mut d, mut w) = (0f32, 0f32, 0f32, 0f32);
+                    for cell in block {
+                        let cell = &cell[c];
+                        if !self.sealed {
+                            v += cell.0;
+                            n += cell.1;
+                        } else if !cell.0.is_nan() {
+                            v += cell.0;
+                            n += 1.0;
+                            d += cell.1;
+                            w += cell.weight();
+                        }
+                    }
+                    out.sum[c] += v + if w > 0.0 { share * d / w * n } else { 0.0 };
+                    out.count[c] += n;
+                }
+                // Pixels at this distance share no sensor pixel, so their difference is noise.
+                const APART: usize = 3;
+                if b * step + APART < width {
+                    out.noise = green(&row[b * step][1]) - green(&row[b * step + APART][1]);
+                }
+            }
+        }
+        out
     }
 
     fn own(&self, y: usize) -> &[[Cell; 3]] {
@@ -322,14 +510,28 @@ impl Strip {
 }
 
 impl Plan {
+    pub fn sampling(&self) -> Sampling {
+        let few = self.accepted() < FEW;
+        if self.out.zoom < 1.0 {
+            Sampling::Bin
+        } else if self.out.zoom > 1.0 {
+            Sampling::Drop(if few { 1.0 } else { DROP })
+        } else if few {
+            Sampling::Wide
+        } else {
+            Sampling::Spline
+        }
+    }
+
     /// Variance of one sample of the typical frame for a row of blocks: at the sky level, and its
     /// growth with the brightness.
     fn grain(&self, y: usize) -> Vec<[[f32; 2]; 3]> {
         let Ok(place) = &self.frames[self.typical] else { return Vec::new() };
         let (w, h) = (self.width as f64, self.height as f64);
-        (0..self.width.div_ceil(BLOCK))
+        (0..self.out.width.div_ceil(BLOCK))
             .map(|i| {
-                let p = [((i * BLOCK + BLOCK / 2) as f64).min(w - 1.0), y as f64];
+                let [x, y] = self.out.sensor((i * BLOCK + BLOCK / 2) as f64, y as f64);
+                let p = [x.min(w - 1.0), y];
                 [0, 1, 2].map(|c| {
                     let level = place.gradient[c].at(2.0 * p[0] / w - 1.0, 2.0 * p[1] / h - 1.0)
                         + self.camera_sky.at(c, p[0], p[1]);

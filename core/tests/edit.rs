@@ -1,9 +1,12 @@
+use std::io::Cursor;
+
 use astro_core::edit::{Edit, Look, Picture};
 use astro_core::export;
 use astro_core::frame::Source;
 use astro_core::landscape::compose::Field;
 use astro_core::linear::Linear;
 use astro_synth::rng::Rng;
+use image::{ImageDecoder, ImageReader};
 
 const W: usize = 640;
 const H: usize = 480;
@@ -62,6 +65,31 @@ fn removes_the_gradient_and_keeps_the_nebula() {
     assert!(nebula[0] > nebula[1] * 1.3, "nebula must stay red");
 }
 
+/// The oxygen light of a dual-band filter is teal. It must not become blue, and airglow must still go.
+#[test]
+fn green_removal_keeps_teal() {
+    let mut l = stack(0.0, 0.0);
+    for i in 0..W * H {
+        for (x, colour) in [(140.0, [0.05, 0.95, 1.0]), (420.0, [0.5, 1.0, 0.45])] {
+            let d2 = ((i % W) as f32 - x).powi(2) + ((i / W) as f32 - 240.0).powi(2);
+            let light = 0.02 * (-d2 / (2.0 * 30f32.powi(2))).exp();
+            for (c, p) in l.rgb.iter_mut().enumerate() {
+                p[i] += light * colour[c] / [2.0, 1.0, 1.5][c];
+            }
+        }
+    }
+    let edit = Edit::new(l);
+    let [kept, limited] = [0.0, 1.0].map(|green| edit.render(&Look { green, ..Look::default() }));
+    // The squares lie between the stars.
+    let [teal, before] = [&limited, &kept].map(|p| patch(p, 135, 235));
+    let [airglow, green] = [&limited, &kept].map(|p| patch(p, 415, 235));
+    println!("teal {before:.3?} to {teal:.3?}, airglow {green:.3?} to {airglow:.3?}");
+    assert!(teal[1] > 0.93 * teal[2] && teal[1] > 1.3 * teal[0], "teal must stay");
+    assert!(green[1] > 1.2 * green[0] && airglow[1] < 1.05 * airglow[0].max(airglow[2]), "airglow must go");
+    let sky = patch(&limited, 285, 435);
+    assert!(sky.iter().all(|v| (v - grey(sky)).abs() < 0.01), "the sky stays neutral: {sky:?}");
+}
+
 #[test]
 fn stars_have_no_dark_rings() {
     let p = Edit::new(stack(0.0, 0.0)).render(&Look::default());
@@ -77,6 +105,37 @@ fn stars_have_no_dark_rings() {
             }
         }
     }
+}
+
+/// The noise reduction must not cut discs with spots out of faint stars.
+#[test]
+fn faint_stars_stay_smooth() {
+    let field = |noise: f32| {
+        let mut l = stack(0.0, 0.0);
+        let mut rng = Rng::new(9);
+        for i in 0..W * H {
+            let (dx, dy) = (((i % W) % 40) as f32 - 20.0, ((i / W) % 40) as f32 - 20.0);
+            let star = 10.0 * NOISE * (-(dx * dx + dy * dy) / 8.0).exp();
+            for (c, p) in l.rgb.iter_mut().enumerate() {
+                p[i] = star / [2.0, 1.0, 1.5][c] + noise * rng.normal() as f32;
+            }
+        }
+        l
+    };
+    let [clean, noisy] = [0.0, NOISE].map(|noise| Edit::new(field(noise)).render(&Look::default()));
+    // Colour does not depend on the curve, which differs a little.
+    let spots = |p: &Picture| {
+        let (mut sum, mut n) = (0f32, 0f32);
+        for i in (0..W * H).filter(|i| ((i % W) % 40).abs_diff(20) < 3 && ((i / W) % 40).abs_diff(20) < 3) {
+            let at = |c: usize| p.rgb[i * 3 + c] as f32 / 65535.0;
+            sum += (at(0) - at(1)).powi(2) + (at(2) - at(1)).powi(2);
+            n += 2.0;
+        }
+        (sum / n).sqrt()
+    };
+    let (clean, noisy) = (spots(&clean), spots(&noisy));
+    println!("colour spots {clean:.4} without noise, {noisy:.4} with noise");
+    assert!(noisy < clean + 0.03);
 }
 
 #[test]
@@ -147,12 +206,21 @@ fn small_and_empty_images_do_not_crash() {
 fn exports_have_the_right_size() {
     let l = stack(0.0, 0.0);
     let p = Edit::new(l.clone()).render(&Look::default());
-    assert_eq!(export::tiff(&p).len(), 8 + 2 + 132 + 4 + 12 + W * H * 6);
+    let tiff = export::tiff(&p);
+    assert!(tiff.ends_with(&p.rgb.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()));
+    assert_eq!(export::tiff32(&l).len(), 8 + 2 + 132 + 4 + 12 + W * H * 12);
     let fits = export::fits(&l);
     assert_eq!(fits.len() % 2880, 0);
     assert!(fits.starts_with(b"SIMPLE  =                    T"));
     let jpeg = export::jpeg(&p).unwrap();
     assert_eq!(&jpeg[..3], [0xFF, 0xD8, 0xFF]);
+    // Both finished files carry the same colour profile.
+    let profile = |file: Vec<u8>| {
+        let reader = ImageReader::new(Cursor::new(file)).with_guessed_format().unwrap();
+        reader.into_decoder().unwrap().icc_profile().unwrap().expect("a colour profile")
+    };
+    let [a, b] = [tiff, jpeg].map(profile);
+    assert!(a == b && &a[36..40] == b"acsp" && a[..4] == (a.len() as u32).to_be_bytes());
 }
 
 /// A dark hill below a sky with a strong glow at the horizon. `wrong` moves the border of the mask.

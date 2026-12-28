@@ -1,8 +1,10 @@
 //! Browser bindings. Large arrays stay in WebAssembly memory; JavaScript reads and writes
 //! them in place through a pointer and a length in bytes.
 
+use astro_core::aligned::{Aligner, Tone, block, small};
 use astro_core::analyse::Analysis;
-use astro_core::calibrate::{Calibration, Kind};
+use astro_core::calibrate::{Calibration, Kind, Masters};
+use astro_core::comet::Stars;
 use astro_core::defects::{Defects, SensorStats};
 use astro_core::edit::{Edit, Look, Preview};
 use astro_core::frame::Frame;
@@ -10,7 +12,11 @@ use astro_core::landscape::Cues;
 use astro_core::linear::{Linear, Rect};
 use astro_core::session::{Job, Piece, Settings, Sums, Survey};
 use astro_core::stack::Pass;
-use astro_core::{calibrate, export, import};
+use astro_core::starmap::detect::{Ground, Plate};
+use astro_core::starmap::hints::{Hints, Solved};
+use astro_core::starmap::solve::Spot;
+use astro_core::starmap::{self, Solution, catalogue};
+use astro_core::{export, import};
 use wasm_bindgen::prelude::*;
 
 type Outcome<T> = Result<T, JsError>;
@@ -74,6 +80,44 @@ impl Raw {
     pub fn new(file: Inbox) -> Outcome<Raw> {
         import::photo(file.0).map(Raw).map_err(fail)
     }
+
+    /// Small picture for the screen. As 32-bit numbers: width, height, and the pixels of the photo along
+    /// one pixel of the picture. Then the pixels as 8-bit RGBA. `tone` is from [`photo_tone`].
+    pub fn preview(&self, tone: &str, side: usize) -> Outcome<Vec<u8>> {
+        let step = block(self.0.width, self.0.height, side);
+        let picture = small(&self.0, step, &parse::<Tone>(tone)?);
+        let numbers = [picture.width, picture.height, picture.step].map(|v| v as u32);
+        let mut out: Vec<u8> = numbers.iter().flat_map(|v| v.to_le_bytes()).collect();
+        out.extend(picture.rgba);
+        Ok(out)
+    }
+
+    /// Small picture of the photo as it is: width, height and the size of a block, then red, green and
+    /// blue. Each value is one sensor pixel, the first of its colour in the block. `side` is the
+    /// longest side of the picture.
+    pub fn glance(&self, side: usize) -> Vec<f32> {
+        let f = &self.0;
+        // An even step meets the same colours in all blocks.
+        let step = f.width.max(f.height).div_ceil(side.max(1)).next_multiple_of(2);
+        let (w, h) = (f.width / step, f.height / step);
+        let place = [0, 1, 2].map(|c| (0..4).find(|p| f.channel_at(p & 1, p >> 1) == c).unwrap_or(0));
+        let mut out = vec![w as f32, h as f32, step as f32];
+        out.reserve(3 * w * h);
+        for y in 0..h {
+            for x in 0..w {
+                out.extend(place.map(|p| f.data[(y * step + (p >> 1)) * f.width + x * step + (p & 1)]));
+            }
+        }
+        out
+    }
+}
+
+/// The common look for small pictures of all photos. `analyses` is the list for [`Engine::plan`].
+#[wasm_bindgen]
+pub fn photo_tone(analyses: &str, side: usize) -> Outcome<String> {
+    let known: Vec<Analysis> = parse::<Vec<Option<Analysis>>>(analyses)?.into_iter().flatten().collect();
+    let step = known.first().map_or(2, |a| block(a.width, a.height, side));
+    json(&Tone::of_session(&known, step))
 }
 
 /// Picture area with enough frames. `cover` joins the coverage of all pieces, top to bottom.
@@ -82,40 +126,40 @@ pub fn covered_area(job: &str, cover: &[f32]) -> Outcome<String> {
     json(&parse::<Job>(job)?.area(cover))
 }
 
+/// Path of the sky at a place in the picture: two numbers for each photo, see [`Job::path`]. NaN without a place in the stack.
+#[wasm_bindgen]
+pub fn sky_path(job: &str, x: f64, y: f64) -> Outcome<Vec<f64>> {
+    Ok(parse::<Job>(job)?.path([x, y]).into_iter().flat_map(|p| p.unwrap_or([f64::NAN; 2])).collect())
+}
+
 /// Joins calibration photos of all kinds.
 #[wasm_bindgen]
-#[derive(Default)]
 pub struct Calibrator {
-    dark: calibrate::Master,
-    bias: calibrate::Master,
-    flat: calibrate::Master,
-    level: Option<Vec<f32>>,
+    photo: Frame,
+    masters: Masters,
 }
 
 #[wasm_bindgen]
 impl Calibrator {
+    /// Takes one of the photos to correct.
     #[wasm_bindgen(constructor)]
-    pub fn new() -> Calibrator {
-        Calibrator::default()
+    pub fn new(photo: Raw) -> Calibrator {
+        let masters = Masters::new(&photo.0);
+        Calibrator { photo: Frame { data: Vec::new(), ..photo.0 }, masters }
     }
 
-    /// `kind` is "dark", "bias" or "flat". All bias photos must come before the first flat.
-    pub fn add(&mut self, kind: &str, raw: &Raw) -> Outcome<()> {
-        match kind {
-            "dark" => self.dark.add(&raw.0, Kind::Dark, None),
-            "bias" => self.bias.add(&raw.0, Kind::Bias, None),
-            _ => {
-                if self.level.is_none() && self.bias.count() > 0 {
-                    self.level = Some(self.bias.clone().finish());
-                }
-                self.flat.add(&raw.0, Kind::Flat, self.level.as_deref())
-            }
-        }
-        .map_err(fail)
+    /// `kind` is "dark", "bias" or "flat". All bias photos and darks must come before the first flat.
+    pub fn add(&mut self, kind: &str, file: Inbox) -> Outcome<()> {
+        let kind = match kind {
+            "dark" => Kind::Dark,
+            "bias" => Kind::Bias,
+            _ => Kind::Flat,
+        };
+        import::calibrator(file.0, &self.photo).and_then(|frame| self.masters.add(&frame, kind)).map_err(fail)
     }
 
-    pub fn finish(self) -> Outcome<Vec<u8>> {
-        Ok(Calibration::new(self.dark, self.bias, self.flat).map_err(fail)?.to_bytes())
+    pub fn finish(self) -> Vec<u8> {
+        self.masters.finish().to_bytes()
     }
 }
 
@@ -125,11 +169,15 @@ impl Calibrator {
 pub struct Engine {
     survey: Survey,
     calibration: Calibration,
-    mismatch: Option<String>,
+    misfit: Option<String>,
     defects: Defects,
     job: Option<Job>,
     pieces: Vec<(usize, Piece)>,
     frame: Option<Frame>,
+    /// Parts of the photos around a comet, and the stars that the second stack does not get.
+    cutouts: Vec<f32>,
+    stars: Option<Stars>,
+    aligner: Option<Aligner>,
 }
 
 impl Engine {
@@ -142,12 +190,8 @@ impl Engine {
     }
 
     fn calibrate(&mut self, frame: &mut Frame) {
-        if self.calibration.is_empty() {
-            return;
-        }
-        match self.calibration.mismatch(frame) {
-            None => self.calibration.apply(frame),
-            Some(reason) => self.mismatch = Some(reason.into()),
+        if let Some(fault) = self.calibration.apply(frame) {
+            self.misfit = Some(fault.into());
         }
     }
 }
@@ -165,9 +209,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Why the calibration photos do not fit the last photos.
-    pub fn mismatch(&self) -> Option<String> {
-        self.mismatch.clone()
+    /// Why some calibration photos were not used, or not for all photos of this worker.
+    pub fn calibration_notes(&self) -> Vec<String> {
+        self.calibration.notes.iter().chain(&self.misfit).cloned().collect()
     }
 
     /// Measures photo `i` of `count` and learns the sensor defects. Returns the analysis.
@@ -235,10 +279,11 @@ impl Engine {
         let job: Job = parse(job)?;
         self.survey = Survey::default();
         self.defects = Defects::from_bytes(defects).ok_or_else(|| fail("The defect map is damaged"))?;
-        let (h, rows) = (job.plan.height, job.piece_height(total));
+        let (h, rows) = (job.plan.out.height, job.piece_height(total));
         self.pieces =
             pieces.iter().map(|&k| (k, Piece::new(&job, (k * rows).min(h), ((k + 1) * rows).min(h)))).collect();
         self.job = Some(job);
+        self.aligner = None;
         Ok(())
     }
 
@@ -255,9 +300,37 @@ impl Engine {
     pub fn load(&mut self, i: usize, raw: Raw) -> Outcome<()> {
         let mut frame = raw.0;
         self.calibrate(&mut frame);
-        self.job()?.prepare(&mut frame, i, &self.defects);
+        let job = self.job.as_ref().ok_or_else(|| fail("The session has no plan"))?;
+        job.prepare(&mut frame, i, &self.defects);
+        self.cutouts.extend(job.cutout(&frame, i));
+        if let Some(stars) = &self.stars {
+            stars.remove(&mut frame, job, i);
+        }
         self.frame = Some(frame);
         Ok(())
+    }
+
+    /// Parts of all photos that this worker has loaded, for [`Comet`]. Empty without a comet.
+    pub fn take_cutouts(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.cutouts)
+    }
+
+    /// Takes the result of [`Comet::stars`] before the second stack.
+    pub fn set_stars(&mut self, bytes: &[u8]) -> Outcome<()> {
+        self.stars = Some(Stars::from_bytes(bytes).ok_or_else(|| fail("The list of stars is damaged"))?);
+        Ok(())
+    }
+
+    /// The file of photo `i` with the position and the look of all others. Call [`Engine::begin`] without
+    /// pieces first. `choice` must be the same for all photos.
+    pub fn aligned(&mut self, i: usize, raw: Raw, choice: &str) -> Outcome<Vec<u8>> {
+        let mut frame = raw.0;
+        self.calibrate(&mut frame);
+        if self.aligner.is_none() {
+            self.aligner = Some(Aligner::new(self.job()?, parse(choice)?));
+        }
+        let aligner = self.aligner.as_ref().ok_or_else(|| fail("No look"))?;
+        aligner.file(self.job()?, frame, i, &self.defects).map_err(fail)
     }
 
     /// Pixels of the current frame. Creates an empty frame when there is none, so that
@@ -286,6 +359,16 @@ impl Engine {
     /// Frees the current frame. The decoder needs the room.
     pub fn drop_frame(&mut self) {
         self.frame = None;
+    }
+
+    /// Small picture of a piece while the stack grows: first row and width in blocks of `step` pixels,
+    /// then red, green, blue and noise of each block. `share` is the part of the second pass that is
+    /// done, and nothing in the first.
+    pub fn glance(&self, piece: usize, step: usize, visits: usize, share: Option<f32>) -> Outcome<Vec<f32>> {
+        let small = self.piece(piece)?.glance(self.job()?, step, visits, share.unwrap_or(0.0));
+        let mut out = vec![small.first as f32, small.width as f32];
+        out.extend(small.values());
+        Ok(out)
     }
 
     pub fn cover(&mut self, piece: usize) -> Outcome<Vec<f32>> {
@@ -370,9 +453,11 @@ pub struct Master(Linear);
 
 #[wasm_bindgen]
 impl Master {
-    /// Opens one picture of any supported format.
-    pub fn open(file: Inbox) -> Outcome<Master> {
-        astro_core::import::open(file.0).map(Master).map_err(fail)
+    /// Opens one picture of any supported format. `values` is the choice of the user, `light` or
+    /// `display`. Without it, `source.meta.unsure` in the header tells that the user should be asked.
+    pub fn open(file: Inbox, values: Option<String>) -> Outcome<Master> {
+        let values = values.map(|v| v.parse()).transpose().map_err(fail)?;
+        astro_core::import::open_as(file.0, values).map(Master).map_err(fail)
     }
 
     /// Empty stack with the header of a saved one. The planes come from the saved file.
@@ -411,6 +496,66 @@ impl Master {
         let job: Job = parse(job)?;
         let place = job.plan.frames.get(i).and_then(|f| f.as_ref().ok());
         Ok(Master(Linear::single(&raw.0, place.ok_or_else(|| fail("This photo is not in the plan"))?.noise)))
+    }
+}
+
+/// Step from the first stack to the second one, which follows the comet.
+#[wasm_bindgen]
+pub struct Comet {
+    job: Job,
+    stars: Stars,
+}
+
+#[wasm_bindgen]
+impl Comet {
+    /// `cutouts` joins [`Engine::take_cutouts`] of all workers.
+    #[wasm_bindgen(constructor)]
+    pub fn new(job: &str, stack: &Master, cutouts: &[f32]) -> Outcome<Comet> {
+        let (job, stars) =
+            parse::<Job>(job)?.follow(&stack.0, cutouts).ok_or_else(|| fail("This session follows no comet"))?;
+        Ok(Comet { job, stars })
+    }
+
+    pub fn job(&self) -> Outcome<String> {
+        json(&self.job)
+    }
+
+    pub fn stars(&self) -> Vec<u8> {
+        self.stars.to_bytes()
+    }
+}
+
+/// Joins the stack of the comet with the stack of the stars. JavaScript fills in the planes of the second.
+#[wasm_bindgen]
+pub struct Union {
+    job: Job,
+    stars: Stars,
+    comet: Linear,
+    stack: Linear,
+}
+
+#[wasm_bindgen]
+impl Union {
+    /// `job` and `stars` are from [`Comet`], `header` is from the stack of the stars.
+    #[wasm_bindgen(constructor)]
+    pub fn new(job: &str, stars: &[u8], comet: Master, header: &str) -> Outcome<Union> {
+        let stars = Stars::from_bytes(stars).ok_or_else(|| fail("The list of stars is damaged"))?;
+        let mut comet = comet.0;
+        // Room for the other stack.
+        (comet.variance, comet.land) = Default::default();
+        Ok(Union { job: parse(job)?, stars, comet, stack: Master::from_header(header)?.0 })
+    }
+
+    pub fn count(&self) -> usize {
+        self.stack.plane_count()
+    }
+
+    pub fn plane(&mut self, i: usize) -> Span {
+        span(self.stack.plane_mut(i))
+    }
+
+    pub fn finish(self) -> Master {
+        Master(self.job.unite(self.stack, &self.comet, &self.stars))
     }
 }
 
@@ -469,6 +614,19 @@ impl Darkroom {
         self.0.has_trails()
     }
 
+    /// The measured shape of the stars, or the reason why the picture cannot be deblurred, as JSON.
+    pub fn star_shape(&self) -> Outcome<String> {
+        match self.0.star_shape() {
+            Ok(shape) => json(&shape),
+            Err(reason) => json(&reason.to_string()),
+        }
+    }
+
+    /// Some stars are bright enough to glow.
+    pub fn has_lamps(&self) -> bool {
+        self.0.has_lamps()
+    }
+
     pub fn has_flat(&self) -> bool {
         self.0.has_flat()
     }
@@ -519,8 +677,125 @@ impl Easel {
         Ok(self.0.mask(&parse::<Look>(look)?, layer))
     }
 
+    /// Left, top, width and height of the part of the full picture that [`Self::detail`] needs.
+    pub fn detail_area(&self, x: usize, y: usize, width: usize, height: usize) -> Vec<usize> {
+        let r = self.0.detail_area(Rect { x, y, width, height });
+        vec![r.x, r.y, r.width, r.height]
+    }
+
+    /// A part of the picture as in the saved file. `planes` holds the needed part of each plane, one after
+    /// the other. As 32-bit numbers: width and height, then the pixels as 8-bit RGBA.
+    pub fn detail(&mut self, look: &str, area: &[usize], planes: Vec<f32>) -> Outcome<Vec<u8>> {
+        let [x, y, width, height] = area[..] else { return Err(fail("Unknown part of the picture")) };
+        let area = Rect { x, y, width, height };
+        let need = self.0.detail_area(area);
+        let parts = planes.chunks((need.width * need.height).max(1)).map(<[f32]>::to_vec).collect();
+        drop(planes);
+        let p = self.0.detail(&parse::<Look>(look)?, area, parts).ok_or_else(|| fail("Unknown part of the picture"))?;
+        let mut out = Vec::with_capacity(8 + p.width * p.height * 4);
+        out.extend([p.width as u32, p.height as u32].iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(p.rgba8());
+        Ok(out)
+    }
+
     /// Average colour that a layer receives around a position in the uncut picture.
     pub fn sample(&mut self, look: &str, layer: usize, x: f32, y: f32) -> Outcome<Vec<f32>> {
         Ok(self.0.sample(&parse::<Look>(look)?, layer, x, y).to_vec())
+    }
+}
+
+// -------------------------------------------------------------------------------- star map
+
+/// What the start of a file tells about its direction and time, as JSON.
+#[wasm_bindgen]
+pub fn sky_hints(head: &[u8]) -> Outcome<String> {
+    json(&Hints::read(head))
+}
+
+/// Everything that the star map draws, from a solution of [`SkyFinder::find`].
+#[wasm_bindgen]
+pub fn sky_chart(solution: &str) -> Outcome<String> {
+    json(&parse::<Solution>(solution)?.chart())
+}
+
+/// Finds out where a picture points on the sky.
+#[wasm_bindgen]
+pub struct SkyFinder {
+    header: Linear,
+    plate: Option<Plate>,
+    plane: Vec<f32>,
+    stars: Vec<Spot>,
+    /// Places with the most light, to check the position in a file.
+    bright: Vec<[f64; 2]>,
+    ground: Option<Ground>,
+}
+
+#[wasm_bindgen]
+impl SkyFinder {
+    /// Takes the header of a [`Master`].
+    #[wasm_bindgen(constructor)]
+    pub fn new(header: &str) -> Outcome<SkyFinder> {
+        let header = parse::<Stored<Linear>>(header)?.inner;
+        let plate = Some(Plate::new(header.width, header.height, &header.source));
+        Ok(SkyFinder { header, plate, plane: Vec::new(), stars: Vec::new(), bright: Vec::new(), ground: None })
+    }
+
+    /// Room for one plane of the picture. The same memory serves all planes.
+    pub fn plane(&mut self) -> Span {
+        self.plane.resize(self.header.width * self.header.height, 0.0);
+        span(&mut self.plane)
+    }
+
+    /// The room holds plane `i` now. Only the colours, 0 to 2, and the landscape, 6, matter.
+    pub fn add(&mut self, i: usize) {
+        if let Some(plate) = &mut self.plate {
+            plate.add(i, &self.plane);
+        }
+    }
+
+    /// Finds the stars. A picture of star trails has none, so a session can give the measurement of its
+    /// reference photo.
+    pub fn detect(&mut self, photo: Option<String>) -> Outcome<usize> {
+        self.plane = Vec::new();
+        if let Some(plate) = self.plate.take() {
+            self.bright = plate.bright();
+            (self.stars, self.ground) = plate.stars();
+        }
+        if let Some(photo) = photo {
+            let size = [self.header.width as f64, self.header.height as f64];
+            let ground = self.ground.as_ref();
+            let stars = parse::<Analysis>(&photo)?.stars.into_iter().map(|s| [s.x as f64, s.y as f64, s.flux as f64]);
+            self.stars = stars.filter(|s| ground.is_none_or(|g| !g.hides(s[0] / size[0], s[1] / size[1]))).collect();
+        }
+        Ok(self.stars.len())
+    }
+
+    /// `camera` is the one of the session, and `zoom` the size of the picture against the sensor. `width`
+    /// is that of the photo that the hints come from, when that is not the picture itself. `deep` holds the file with faint stars. Returns `{"solution": ...}` or `{"problem": ..., "text": ...}`.
+    pub fn find(
+        &self,
+        camera: Option<String>,
+        zoom: f64,
+        hints: &str,
+        width: Option<f64>,
+        deep: Option<Vec<u8>>,
+    ) -> Outcome<String> {
+        let camera = camera.map(|c| parse(&c)).transpose()?;
+        let camera = camera.map(|c| starmap::placed(&c, self.header.origin, zoom));
+        let mut hints: Hints = parse(hints)?;
+        hints.time = hints.time.or_else(|| self.header.source.meta.taken_at.clone());
+        if let Some(width) = width {
+            let cut = |s: Solved| s.cut(width * zoom, self.header.origin, self.header.width as f64);
+            hints.solved = hints.solved.map(cut);
+        }
+        let size = [self.header.width, self.header.height];
+        if let Some(solved) = hints.solved.take() {
+            let stars = catalogue::load(deep.as_deref()).map_err(fail)?;
+            hints.solved = Some(solved.check(size, &self.bright, &stars));
+        }
+        match starmap::find(&self.stars, size, camera, &hints, self.ground.clone(), deep.as_deref()) {
+            Ok(solution) => json(&serde_json::json!({ "solution": solution })),
+            Err(problem) => json(&serde_json::json!({ "problem": problem, "text": problem.to_string() })),
+        }
     }
 }

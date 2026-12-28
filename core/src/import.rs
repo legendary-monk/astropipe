@@ -4,17 +4,48 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use image::{ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use serde::{Deserialize, Serialize};
 
 use crate::analyse::{analyse, median};
+use crate::calibrate::Kind;
 use crate::decode::decode;
 use crate::frame::{Frame, Meta, Source};
+use crate::icc;
 use crate::linear::{Linear, Rect};
 
 /// Larger pictures are reduced, because a phone browser cannot hold them.
 const MOST_PIXELS: usize = 26_000_000;
 
-/// The error text is written for the end user.
+/// What the numbers in a TIFF or PNG file mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Values {
+    /// Brightness on a screen, as in a finished picture.
+    Display,
+    /// Proportional to light, as in a stack.
+    Light,
+}
+
+impl std::str::FromStr for Values {
+    type Err = String;
+    fn from_str(name: &str) -> Result<Self, String> {
+        match name {
+            "display" => Ok(Values::Display),
+            "light" => Ok(Values::Light),
+            _ => Err(format!("Unknown kind of values: {name}. Use light or display")),
+        }
+    }
+}
+
+/// Opens a picture and decides by itself what its numbers mean. [`Meta::unsure`] tells if that was
+/// a guess. The error text is written for the end user.
 pub fn open(bytes: Vec<u8>) -> Result<Linear, String> {
+    open_as(bytes, None)
+}
+
+/// The same with the choice of the user. It has no effect on RAW and FITS files.
+pub fn open_as(bytes: Vec<u8>, values: Option<Values>) -> Result<Linear, String> {
+    let picture = |b: &[u8]| picture(b, values, true);
     if bytes.starts_with(b"SIMPLE") {
         return fits(&bytes);
     }
@@ -38,6 +69,13 @@ pub fn open(bytes: Vec<u8>) -> Result<Linear, String> {
 /// Opens one photo for stacking. RAW gives the best result, but finished pictures and FITS files
 /// of astronomy cameras work too. The error text is written for the end user.
 pub fn photo(bytes: Vec<u8>) -> Result<Frame, String> {
+    photo_as(bytes, None)
+}
+
+/// The same with the choice of the user for TIFF and PNG files.
+pub fn photo_as(bytes: Vec<u8>, values: Option<Values>) -> Result<Frame, String> {
+    // Without a guess from the brightness, because it could change in the middle of a session.
+    let picture = |b: &[u8]| picture(b, values, false);
     if bytes.starts_with(b"SIMPLE") {
         let fits = Fits::read(&bytes)?;
         return match fits.pattern()? {
@@ -54,6 +92,32 @@ pub fn photo(bytes: Vec<u8>) -> Result<Frame, String> {
         // Some editors add the marks of a RAW file to finished pictures.
         Some(ImageFormat::Tiff) => decode(bytes.clone()).or_else(|e| picture(&bytes).map(mosaic).map_err(|_| e)),
         _ => decode(bytes),
+    }
+}
+
+/// Opens a dark, bias or flat for the correction of `photo`. Some cameras name no colour pattern in these files.
+pub fn calibrator(bytes: Vec<u8>, photo: &Frame) -> Result<Frame, String> {
+    if bytes.starts_with(b"SIMPLE") && !photo.source.meta.developed {
+        let fits = Fits::read(&bytes)?;
+        if fits.planes == 1 && fits.pattern()?.is_none() {
+            return Ok(fits.sensor(photo.source.pattern));
+        }
+    }
+    self::photo(bytes)
+}
+
+/// What a FITS file says about its purpose. Nothing for photos of the sky, and for other files. The start of
+/// the file is enough.
+pub fn purpose(b: &[u8]) -> Option<Kind> {
+    let (cards, _) = cards(b.strip_prefix(b"SIMPLE").map(|_| b)?).ok()?;
+    let name = cards.get("IMAGETYP").or(cards.get("FRAME"))?.to_ascii_lowercase();
+    let has = |word: &str| name.contains(word);
+    match () {
+        // Darks for the flats do the work of bias photos.
+        _ if has("bias") || has("offset") || (has("dark") && has("flat")) => Some(Kind::Bias),
+        _ if has("dark") => Some(Kind::Dark),
+        _ if has("flat") => Some(Kind::Flat),
+        _ => None,
     }
 }
 
@@ -158,12 +222,34 @@ fn remove_hot_pixels(frame: &mut Frame, noise: [f32; 3]) {
 
 // ------------------------------------------------------------------------ TIFF, PNG, JPEG
 
-/// Display value to linear light.
-fn linear(v: f32) -> f32 {
-    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+enum Pixels {
+    Float(Vec<f32>),
+    Word(Vec<u16>),
+    Byte(Vec<u8>),
 }
 
-fn picture(bytes: &[u8]) -> Result<Linear, String> {
+/// Tells what the numbers of a picture mean, and if this is only a guess. `sky` holds values of the
+/// whole picture from 0 to 1.
+fn meaning(whole: bool, profile: Option<bool>, sky: &mut [f32]) -> (Values, bool) {
+    if profile == Some(true) {
+        return (Values::Light, false);
+    }
+    let level = median(sky);
+    let black = sky.iter().filter(|v| **v <= 0.0).count() as f32 / sky.len().max(1) as f32;
+    // Such a dark sky with all its noise is of no use on a screen. Stacks look like that. Some programs
+    // add the profile of a screen to all their files, so it proves nothing here.
+    if level < 0.02 && black < 0.01 {
+        return (Values::Light, false);
+    }
+    // 32 bits are usual for stacks only, but a bright one can be finished already.
+    if !whole {
+        return (Values::Light, level > 0.12);
+    }
+    (Values::Display, level < 0.12 && profile.is_none())
+}
+
+/// `values` is the choice of the user. `guess` permits a decision from the brightness.
+fn picture(bytes: &[u8], values: Option<Values>, guess: bool) -> Result<Linear, String> {
     let damaged = |e: image::ImageError| format!("This picture could not be opened. {e}");
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     reader.no_limits();
@@ -174,32 +260,54 @@ fn picture(bytes: &[u8]) -> Result<Linear, String> {
     }
     let turn = decoder.orientation().map_err(damaged)?;
     let kind = decoder.color_type();
+    let profile = decoder.icc_profile().ok().flatten();
+    let own = profile.as_ref().is_some_and(|p| *p == icc::srgb());
+    let profile = profile.and_then(|p| icc::is_linear(&p));
     let mut image = DynamicImage::from_decoder(decoder).map_err(damaged)?;
     image.apply_orientation(turn);
     let (w, h) = (image.width() as usize, image.height() as usize);
 
-    // Stacking programs write light values as 32-bit numbers. All others are display values.
-    let light = matches!(kind, ColorType::Rgb32F | ColorType::Rgba32F);
-    let deep = !matches!(kind, ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8);
-    let get: Box<dyn Fn(usize, usize) -> f32> = if light {
-        let v = image.into_rgb32f();
-        Box::new(move |i, c| v.as_raw()[3 * i + c])
-    } else if deep {
-        let v = image.into_rgb16();
-        let table: Vec<f32> = (0..=65535).map(|v| linear(v as f32 / 65535.0)).collect();
-        Box::new(move |i, c| table[v.as_raw()[3 * i + c] as usize])
-    } else {
-        let v = image.into_rgb8();
-        let table: Vec<f32> = (0..=255).map(|v| linear(v as f32 / 255.0)).collect();
-        Box::new(move |i, c| table[v.as_raw()[3 * i + c] as usize])
+    let pixels = match kind {
+        ColorType::Rgb32F | ColorType::Rgba32F => Pixels::Float(image.into_rgb32f().into_raw()),
+        ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8 => {
+            Pixels::Byte(image.into_rgb8().into_raw())
+        }
+        _ => Pixels::Word(image.into_rgb16().into_raw()),
     };
-    let mut out = collect(w, h, light, get);
-    out.finished = !light;
-    if !light {
+    let (whole, deep) = (!matches!(pixels, Pixels::Float(_)), !matches!(pixels, Pixels::Byte(_)));
+    let top = if deep { 65535 } else { 255 };
+    let (found, unsure) = match values {
+        Some(v) => (v, false),
+        None if deep && guess && !own => {
+            let green = (0..w * h).step_by(31).map(|i| match &pixels {
+                Pixels::Float(v) => v[3 * i + 1],
+                Pixels::Word(v) => v[3 * i + 1] as f32 / 65535.0,
+                Pixels::Byte(v) => v[3 * i + 1] as f32 / 255.0,
+            });
+            meaning(whole, profile, &mut green.filter(|v| v.is_finite()).collect::<Vec<_>>())
+        }
+        None if !whole || profile == Some(true) => (Values::Light, false),
+        None => (Values::Display, false),
+    };
+    let light = found == Values::Light;
+    let change = if light { |v| v } else { icc::linear };
+    let table: Vec<f32> = (0..=top).map(|v| change(v as f32 / top as f32)).collect();
+    let mut out = collect(w, h, !whole && light, |i, c| match &pixels {
+        Pixels::Float(v) => change(v[3 * i + c]),
+        Pixels::Word(v) => table[v[3 * i + c] as usize],
+        Pixels::Byte(v) => table[v[3 * i + c] as usize],
+    });
+    drop(pixels);
+    (out.finished, out.source.meta.unsure) = (!light, unsure);
+    if whole {
         // Distance between two display values at the brightness of the sky, in linear light.
         let sky = median(&mut out.rgb[1].iter().step_by(31).copied().collect::<Vec<_>>()).clamp(0.0, 1.0);
-        let slope = if sky < 0.003_130_8 { 1.0 / 12.92 } else { 2.4 / 1.055 * (sky.powf(1.0 / 2.4)).powf(1.4) };
-        let steps = if deep { 65535.0 } else { 255.0 };
+        let slope = match sky {
+            _ if light => 1.0,
+            ..0.003_130_8 => 1.0 / 12.92,
+            _ => 2.4 / 1.055 * (sky.powf(1.0 / 2.4)).powf(1.4),
+        };
+        let steps = top as f32;
         out.source.meta = Meta { bits: if deep { 16 } else { 8 }, white: steps / slope, ..out.source.meta };
         estimate_noise(&mut out);
     }
@@ -253,10 +361,34 @@ fn estimate_noise(l: &mut Linear) {
 
 fn fits(b: &[u8]) -> Result<Linear, String> {
     let file = Fits::read(b)?;
-    if file.cards.contains_key("BAYERPAT") && file.planes == 1 {
+    if file.pattern()?.is_some() {
         return Err("This FITS file holds unprocessed sensor data. Open the finished stack instead.".into());
     }
     file.picture()
+}
+
+/// The header of a FITS file, and the place where it ends.
+fn cards(b: &[u8]) -> Result<(HashMap<String, String>, usize), String> {
+    let mut cards = HashMap::new();
+    let mut at = 0;
+    loop {
+        let card = b.get(at..at + 80).ok_or("This FITS file is incomplete.")?;
+        at += 80;
+        let text = String::from_utf8_lossy(card).into_owned();
+        let key = text.get(..8).unwrap_or("").trim().to_string();
+        if key == "END" {
+            break;
+        }
+        if let Some(value) = text.get(10..).filter(|_| text.get(8..9) == Some("=")) {
+            let value = value.trim();
+            let value = match value.strip_prefix('\'') {
+                Some(rest) => rest.split('\'').next().unwrap_or(""),
+                None => value.split('/').next().unwrap_or(""),
+            };
+            cards.insert(key, value.trim().to_string());
+        }
+    }
+    Ok((cards, at))
 }
 
 struct Fits<'a> {
@@ -270,25 +402,7 @@ struct Fits<'a> {
 
 impl<'a> Fits<'a> {
     fn read(b: &'a [u8]) -> Result<Self, String> {
-        let mut cards = HashMap::new();
-        let mut at = 0;
-        loop {
-            let card = b.get(at..at + 80).ok_or("This FITS file is incomplete.")?;
-            at += 80;
-            let text = String::from_utf8_lossy(card).into_owned();
-            let key = text.get(..8).unwrap_or("").trim().to_string();
-            if key == "END" {
-                break;
-            }
-            if let Some(value) = text.get(10..).filter(|_| text.get(8..9) == Some("=")) {
-                let value = value.trim();
-                let value = match value.strip_prefix('\'') {
-                    Some(rest) => rest.split('\'').next().unwrap_or(""),
-                    None => value.split('/').next().unwrap_or(""),
-                };
-                cards.insert(key, value.trim().to_string());
-            }
-        }
+        let (cards, at) = cards(b)?;
         let mut out = Fits { cards, width: 0, height: 0, planes: 1, bits: 0, data: &[] };
         let size = |k: &str| out.number(k).unwrap_or(0.0) as usize;
         let (w, h, bits) = (size("NAXIS1"), size("NAXIS2"), out.number("BITPIX").unwrap_or(0.0) as i32);
@@ -337,7 +451,8 @@ impl<'a> Fits<'a> {
 
     /// Bayer pattern of the first two rows, for files with unprocessed sensor data.
     fn pattern(&self) -> Result<Option<[u8; 4]>, String> {
-        let Some(name) = self.cards.get("BAYERPAT").filter(|_| self.planes == 1) else { return Ok(None) };
+        let name = self.cards.get("BAYERPAT").filter(|n| self.planes == 1 && !n.is_empty());
+        let Some(name) = name else { return Ok(None) };
         let codes: Vec<u8> =
             name.bytes().filter_map(|b| b"RGB".iter().position(|c| *c == b)).map(|c| c as u8).collect();
         let codes: [u8; 4] = codes.try_into().map_err(|_| format!("The colour pattern {name} is not supported."))?;
@@ -365,9 +480,9 @@ impl<'a> Fits<'a> {
         data.iter_mut().for_each(|v| *v /= white);
         let text = |k: &str| self.cards.get(k).cloned();
         let meta = Meta {
-            model: text("INSTRUME").unwrap_or_default(),
+            model: text("INSTRUME").or(text("CAMERA")).unwrap_or_default(),
             exposure_s: self.number("EXPTIME").or(self.number("EXPOSURE")).map(|v| v as f32),
-            iso: self.number("GAIN").map(|v| v as u32),
+            iso: self.number("GAIN").or(self.number("ISOSPEED")).map(|v| v as u32),
             focal_mm: self.number("FOCALLEN").map(|v| v as f32),
             taken_at: text("DATE-OBS"),
             bits: self.bits.unsigned_abs() as usize,

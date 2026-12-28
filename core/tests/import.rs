@@ -1,8 +1,13 @@
 use astro_core::analyse::analyse;
+use astro_core::calibrate::Kind;
 use astro_core::edit::{Edit, Look, Picture};
+use astro_core::import::Values;
+use astro_core::linear::Linear;
 use astro_core::{export, import};
 use astro_synth::frame_dng;
 use astro_synth::scene::Scene;
+use image::{ImageBuffer, ImageFormat, Rgb};
+use std::io::Cursor;
 
 /// Median colour of a square, away from bright stars.
 fn patch(p: &Picture, x0: usize, y0: usize) -> [f32; 3] {
@@ -159,8 +164,13 @@ fn photos_of_other_formats_become_frames() {
     let mut bytes = head("16", "32768");
     let data = scene.render(0, astro_synth::PATTERN);
     bytes.extend(data.iter().flat_map(|v| ((*v as i32 * 60 - 32768) as i16).to_be_bytes()));
-    let f = import::photo(bytes).unwrap();
+    let f = import::photo(bytes.clone()).unwrap();
     assert_eq!((f.source.pattern, f.source.meta.exposure_s), (astro_synth::PATTERN, Some(6.0)));
+    // Some cameras leave the pattern of a flat empty.
+    let at = bytes.windows(4).position(|w| w == b"BGGR").unwrap();
+    bytes[at..at + 4].fill(b' ');
+    let flat = import::calibrator(bytes, &f).unwrap();
+    assert_eq!((flat.source.pattern, &flat.data), (f.source.pattern, &f.data));
     // Decimal numbers. The brightest pixel must not change the scale of a photo.
     for top in [15000.0, 17000.0] {
         let mut bytes = head("-32", "0");
@@ -181,6 +191,17 @@ fn photos_of_other_formats_become_frames() {
 }
 
 #[test]
+fn a_fits_file_tells_its_purpose() {
+    let purpose = |name: &str| {
+        let cards = ["SIMPLE  =                    T".to_string(), format!("IMAGETYP= '{name}'"), "END".into()];
+        import::purpose(cards.map(|c| format!("{c:<80}")).concat().as_bytes())
+    };
+    let kinds = ["LIGHT", "Dark Frame", "Flat Field", "BIAS", "DARKFLAT"].map(purpose);
+    assert_eq!(kinds, [None, Some(Kind::Dark), Some(Kind::Flat), Some(Kind::Bias), Some(Kind::Bias)]);
+    assert_eq!(import::purpose(b"II*\0"), None);
+}
+
+#[test]
 fn the_32_bit_tiff_opens_again() {
     let scene = Scene::phone(320, 240, 300, 3);
     let l = import::open(frame_dng(&scene, 0)).unwrap();
@@ -188,4 +209,45 @@ fn the_32_bit_tiff_opens_again() {
     assert!(!back.finished);
     let shift = back.rgb[1][1000] - l.rgb[1][1000];
     assert!((back.rgb[1][50_000] - l.rgb[1][50_000] - shift).abs() < 1e-5);
+}
+
+/// Stacking programs also write light values with 16 bits. Read as display values, the stars would be
+/// too bright and the sky almost black.
+#[test]
+fn light_values_with_16_bits_are_recognised() {
+    let l = import::open(frame_dng(&Scene::phone(320, 240, 300, 3), 0)).unwrap();
+    let file = |sky: f32, display: bool| {
+        let level = l.rgb[1].iter().sum::<f32>() / l.rgb[1].len() as f32;
+        let value = |v: f32| {
+            let v = (v * sky / level).clamp(0.0, 1.0);
+            if display { 1.055 * v.max(0.003_130_8).powf(1.0 / 2.4) - 0.055 } else { v }
+        };
+        let rgb = (0..3 * 320 * 240).map(|i| (value(l.rgb[i % 3][i / 3]) * 65535.0) as u16).collect();
+        let mut out = Cursor::new(Vec::new());
+        ImageBuffer::<Rgb<u16>, Vec<u16>>::from_raw(320, 240, rgb)
+            .unwrap()
+            .write_to(&mut out, ImageFormat::Tiff)
+            .unwrap();
+        out.into_inner()
+    };
+    let read = |b: &[u8], v| import::open_as(b.to_vec(), v).unwrap();
+    let sky = |l: &Linear| l.rgb[1].iter().sum::<f32>() / l.rgb[1].len() as f32;
+    // A dark stack is certain, a brighter one is a question for the user, a finished picture is certain.
+    for (level, display, finished, unsure) in
+        [(0.008, false, false, false), (0.05, false, true, true), (0.05, true, true, false)]
+    {
+        let bytes = file(level, display);
+        let l = read(&bytes, None);
+        assert_eq!((l.finished, l.source.meta.unsure), (finished, unsure), "sky {level}");
+        let right = read(&bytes, Some(if display { Values::Display } else { Values::Light }));
+        assert!(!right.source.meta.unsure && right.finished == display);
+        assert!((sky(&right) / level - 1.0).abs() < 0.03, "sky {} for {level}", sky(&right));
+    }
+    // This program writes a profile, so its own dark picture is no question.
+    let rgb = l.rgb[1].iter().flat_map(|v| [(v * 1000.0) as u16 + 9; 3]).collect();
+    let own = Picture { width: 320, height: 240, rgb, border: 0 };
+    let own = import::open(export::tiff(&own)).unwrap();
+    assert!(own.finished && !own.source.meta.unsure);
+    // Photos for a stack are never guessed, or one session could be read in two ways.
+    assert!(import::photo(file(0.008, false)).unwrap().data[5000] < 0.002);
 }
