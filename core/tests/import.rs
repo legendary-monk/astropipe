@@ -69,6 +69,14 @@ fn a_central_nebula_is_not_a_lens() {
             *v = 0.03 + 0.05 * [1.0, 0.4, 0.5][c] * (-r / 120.0).exp() + (i * 7919 % 101) as f32 * 1e-5;
         }
     }
+    assert!(!Edit::new(raw.clone()).trusts_flat());
+    // A nebula that fills the picture, after the sky level was removed.
+    for (c, p) in raw.rgb.iter_mut().enumerate() {
+        for (i, v) in p.iter_mut().enumerate() {
+            let r = ((i % w) as f32 - w as f32 / 2.0).hypot((i / w) as f32 - h as f32 / 2.0);
+            *v = 0.0004 + 0.05 * [1.0, 0.9, 0.8][c] * (1.0 - r / 620.0).max(0.0) + (i * 7919 % 101) as f32 * 1e-6;
+        }
+    }
     assert!(!Edit::new(raw).trusts_flat());
 }
 

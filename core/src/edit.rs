@@ -12,7 +12,7 @@ use crate::deblur::{Blocked, Change, Measured, Shape};
 use crate::flat::Flat;
 use crate::glow::Lamps;
 use crate::landscape::compose::Field;
-use crate::layers::{self, Area, Effect, Layer};
+use crate::layers::{self, Area, Dark, Effect, Layer};
 use crate::linear::{Linear, Rect};
 use crate::par;
 use crate::surface::Surface;
@@ -575,7 +575,7 @@ impl Edit {
         }
         structure(&mut rgb, w, h, look, self.scale);
         // The colours of the picture are already stronger.
-        halo.strong = 2.8 * look.colour.clamp(0.0, 1.0);
+        halo.strong = colour_strength(look.colour);
         self.glow_after(&mut rgb, look, &halo, &curve);
         darken_sky(&mut rgb, look);
         natural_stars(&mut rgb, w, h);
@@ -803,9 +803,15 @@ fn warm(rgb: &mut Planes, warmth: f32, known: &mut Option<[f32; 3]>) {
     }
 }
 
+/// 0.5 gives a moderate boost, because the stretch pulls colours towards grey. The upper half of the
+/// slider goes up faster.
+fn colour_strength(colour: f32) -> f32 {
+    let c = colour.clamp(0.0, 1.0);
+    2.8 * c + 7.0 * (c - 0.5).max(0.0).powi(2)
+}
+
 fn saturate(rgb: &mut Planes, colour: f32) {
-    // 0.5 gives a moderate boost, because the stretch pulls colours towards grey.
-    let k = 2.8 * colour.clamp(0.0, 1.0);
+    let k = colour_strength(colour);
     par::pixels(rgb, |_, p| {
         let l = luminance(p);
         if l >= 1.0 {
@@ -1701,7 +1707,9 @@ impl Preview {
                         p[1] = (p[1] * high as f32 - around.y as f32) / around.height as f32;
                     }
                 }
-                layers::apply(&[own], rgb, around.width, around.height, 1);
+                // A part of the picture does not show how dark the sky is.
+                let sky = own.effect.is_calm().then(|| Dark::of(self.below(look, n)));
+                layers::apply_with(&[own], rgb, around.width, around.height, 1, sky);
                 continue;
             }
             let below = match small.take() {

@@ -1,5 +1,5 @@
 // The editor for one picture: draws it, holds the tools, and arranges the panels for the screen.
-import { BINS, empty } from "./charts";
+import { BINS, empty, quantile } from "./charts";
 import type { Counts } from "./charts";
 import { $, button, clamp, closeMenu, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import type { Icon } from "./icons";
@@ -24,6 +24,7 @@ import { Viewer } from "./viewer";
 export type Tool = "hand" | "crop" | "pick" | "in" | "out" | "lasso" | "sky" | "land";
 export type PanelName = Pass["kind"] | "layers" | "actions" | "base" | "stack" | "history" | "info";
 
+const DARK = "The layer is there, but the picture is still dark. First open Levels and tap Auto and Apply";
 const PASSES = ["levels", "curves", "hyperbolic"] as const;
 const isPassPanel = (p: PanelName | undefined): p is Pass["kind"] => PASSES.includes(p as Pass["kind"]);
 const RAIL: [PanelName, string, string][] = [
@@ -466,6 +467,12 @@ export class Studio {
     this.update();
   }
 
+  /** Nothing has stretched the picture yet, so a tool can hardly show its effect. */
+  private get dark() {
+    const { linear, layers } = this.model.look;
+    return linear && !layers.some((l) => l.on && isPass(l.effect)) && [0, 1, 2].every((c) => quantile(this.result, c, 0.5) < 0.03);
+  }
+
   addLayer(kind: Kind) {
     if (isPassPanel(kind as PanelName)) {
       this.model.settle();
@@ -473,6 +480,7 @@ export class Studio {
       return this.update();
     }
     this.insert([layer(KINDS[kind].start())], `Add ${KINDS[kind].label.toLowerCase()}`);
+    if (this.dark) say(DARK);
   }
 
   /** Runs an action: new layers, or the width of a border. */
@@ -481,6 +489,7 @@ export class Studio {
       this.model.change({ frame: made }, name);
       this.update();
     } else this.insert(made, name);
+    if (typeof made !== "number" && this.dark) return say(DARK);
     say(typeof made === "number" ? "Border added. Its width is in the crop tool" : `${name}: ${made.length === 1 ? "one layer" : `${made.length} layers`} added`);
   }
 
@@ -705,8 +714,7 @@ export class Studio {
         void this.remote.call("sample", JSON.stringify(this.shown()), at, ...this.origin(x, y)).then((colour) => {
           const l = model.draft?.layer;
           if (!l || model.draft?.at !== at) return;
-          // A layer that changes only the brightness cannot remove a tint.
-          model.set({ effect: pick(l.effect as Pass, colour, tone), blend: l.blend === "light" && l.effect.kind !== "hyperbolic" ? "normal" : l.blend }, true);
+          model.set({ effect: pick(l.effect as Pass, colour, tone) }, true);
           this.use("hand");
         });
       };

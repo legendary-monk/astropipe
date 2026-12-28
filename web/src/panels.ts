@@ -148,6 +148,11 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
     if (model.draft?.at !== at) left.append(button({ icon: effect.kind, text: `Open in ${info.label}` }, () => s.openPass(at)));
   } else {
     if (info.help) left.append(element("p", { className: "dim", textContent: info.help }));
+    for (const p of info.picks ?? []) {
+      const own1 = list(p.label, `effect-${p.key}`, p.items.map((text, i) => [String(i), text]), (v) => set({ effect: write(own().effect, p.key, Number(v)) }, p.label.toLowerCase()));
+      sync.push(() => (own1.select.value = String(read(own().effect, p.key) ?? 0)));
+      left.append(own1.box);
+    }
     for (const f of info.fields ?? []) {
       const own1 = slider(`effect-${f.key.replaceAll(".", "-")}`, f, (v, done) => set({ effect: write(own().effect, f.key, v) }, f.label.toLowerCase(), done));
       sync.push(() => own1.show(read(own().effect, f.key) as number));

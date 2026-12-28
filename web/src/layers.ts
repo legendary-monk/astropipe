@@ -4,10 +4,10 @@ import type { Levels } from "./tools";
 export type Point = [number, number];
 export type Curves = [Point[], Point[], Point[], Point[]];
 export type Effect =
-  | { kind: "curves"; points: Curves }
-  | { kind: "levels"; points: Levels[]; out: [number, number] }
-  | { kind: "hyperbolic"; amount: number; focus: number; centre: number; low: number; high: number }
-  | { kind: "colour"; saturation: number; vibrance: number; hue: number; warmth: number; tint: number }
+  | { kind: "curves"; points: Curves; keep?: boolean }
+  | { kind: "levels"; points: Levels[]; out: [number, number]; keep?: boolean }
+  | { kind: "hyperbolic"; amount: number; focus: number; centre: number; low: number; high: number; keep?: boolean }
+  | { kind: "colour"; saturation: number; vibrance: number; hue: number; warmth: number; tint: number; calm?: boolean; only?: number }
   | { kind: "mixer"; rows: [number, number, number][] }
   | { kind: "mono"; mix: [number, number, number]; colour: [number, number, number]; negative: boolean }
   | { kind: "gradient"; fine: number; tint_only: boolean; keep: boolean }
@@ -39,8 +39,10 @@ export const AREAS: [Area, string][] = [
 /** `from` is the lowest slider position, `unit` the number shown at 1. */
 export type Field = { key: string; label: string; from?: number; to?: number; step?: number; unit?: number; help?: string };
 export type Switch = { key: string; label: string };
+/** A list. The value is the position in it. */
+export type Pick = { key: string; label: string; items: string[] };
 
-type Info = { label: string; help: string; start: () => Effect; fields?: Field[]; switches?: Switch[] };
+type Info = { label: string; help: string; start: () => Effect; picks?: Pick[]; fields?: Field[]; switches?: Switch[] };
 
 const line = (): Point[] => [[0, 0], [1, 1]];
 export const straight = (): Curves => [line(), line(), line(), line()];
@@ -49,13 +51,14 @@ const neutral = (): Levels[] => [0, 1, 2, 3].map(() => [0, 0.5, 1]);
 export type Pass = Extract<Effect, { kind: "levels" | "curves" | "hyperbolic" }>;
 export const isPass = (e: Effect): e is Pass => ["levels", "curves", "hyperbolic"].includes(e.kind);
 const both = { from: -1 };
+const colour = (change: Partial<Extract<Effect, { kind: "colour" }>>): Effect => ({ kind: "colour", saturation: 0, vibrance: 0, hue: 0, warmth: 0, tint: 0, calm: true, only: 0, ...change });
 
 export const KINDS: Record<Kind, Info> = {
-  curves: { label: "Curves", help: "", start: () => ({ kind: "curves", points: straight() }) },
-  levels: { label: "Levels", help: "", start: () => ({ kind: "levels", points: neutral(), out: [0, 1] }) },
+  curves: { label: "Curves", help: "", start: () => ({ kind: "curves", points: straight(), keep: true }) },
+  levels: { label: "Levels", help: "", start: () => ({ kind: "levels", points: neutral(), out: [0, 1], keep: true }) },
   hyperbolic: {
     label: "Hyperbolic", help: "",
-    start: () => ({ kind: "hyperbolic", amount: 0, focus: 2, centre: 0, low: 0, high: 1 }),
+    start: () => ({ kind: "hyperbolic", amount: 0, focus: 2, centre: 0, low: 0, high: 1, keep: true }),
     fields: [
       { key: "amount", label: "Strength", to: 8, unit: 1 },
       { key: "focus", label: "Gather around the centre", from: -1, to: 12, step: 0.1, unit: 1 },
@@ -66,7 +69,9 @@ export const KINDS: Record<Kind, Info> = {
   },
   colour: {
     label: "Colour", help: "The brightness stays the same.",
-    start: () => ({ kind: "colour", saturation: 0.3, vibrance: 0.3, hue: 0, warmth: 0, tint: 0 }),
+    start: () => colour({ saturation: 0.3, vibrance: 0.3 }),
+    picks: [{ key: "only", label: "Changes", items: ["All colours", "Only reds", "Only yellows", "Only greens", "Only cyans", "Only blues", "Only magentas"] }],
+    switches: [{ key: "calm", label: "No stronger colours in the empty sky" }],
     fields: [
       { key: "saturation", label: "Saturation", ...both }, { key: "vibrance", label: "Pale colours", ...both },
       { key: "hue", label: "Hue shift", ...both, unit: 180 }, { key: "warmth", label: "Blue to orange", ...both }, { key: "tint", label: "Green to magenta", ...both },
@@ -183,6 +188,14 @@ export const ACTIONS: { group: string; items: [string, () => Layer[] | number][]
       layer({ kind: "gradient", fine: 1, tint_only: false, keep: false }, "Light pollution"),
       layer(all([[0, 0], [0.12, 0.08], [0.4, 0.4], [1, 1]]), "Darker sky", { area: "sky", blend: "light" }),
     ]],
+  ] },
+  { group: "Colour", items: [
+    ["Stronger colours", () => [layer(colour({ saturation: 0.35, vibrance: 0.4 }), "Stronger colours")]],
+    ["Stronger red nebulae", () => [layer(colour({ saturation: 0.6, only: 1 }), "Stronger reds")]],
+    ["Stronger blue", () => [layer(colour({ saturation: 0.6, only: 5 }), "Stronger blues")]],
+    ["Warmer", () => [layer(colour({ warmth: 0.35 }), "Warmer")]],
+    ["Cooler", () => [layer(colour({ warmth: -0.35 }), "Cooler")]],
+    ["Grey sky", () => [layer(colour({ saturation: -0.9 }), "Grey sky", { area: "sky" })]],
   ] },
   { group: "Noise and banding", items: [
     ["Light noise reduction", () => [layer({ kind: "noise", light: 0.3, colour: 0.5, blotch: 0 }, "Noise")]],
