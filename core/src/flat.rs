@@ -29,6 +29,11 @@ impl Flat {
             if tiles.len() < 200 || floor < 1e-5 || floor < 0.2 * noise[c] as f64 {
                 return None;
             }
+            // Places below zero show that the sky level was removed before, as in a stack of this app. A lens
+            // takes a share of that level, so nobody can find the share without it.
+            if tiles.iter().filter(|t| t.2 <= 0.0).count() > tiles.len() / 50 {
+                return None;
+            }
             let distance = |i: usize| radius(tiles[i].0, tiles[i].1, w, h);
             let mut pass = vec![1f64; tiles.len()];
             for _ in 0..8 {
