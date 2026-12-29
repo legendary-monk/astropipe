@@ -300,6 +300,20 @@ fn core_layer_shows_structure_in_a_bright_core() {
 }
 
 #[test]
+fn core_layer_draws_no_dark_rim_around_a_burnt_out_core() {
+    let edit = scene(1, |_, x, y| {
+        let far = (x as f32 - NEBULA.0 as f32).hypot(y as f32 - NEBULA.1 as f32);
+        3.0 * (-(far / 26.0).powi(2)).exp() + 0.12 * (-(far / 90.0).powi(2)).exp()
+    });
+    let look = |contrast| Look { stretch: 0.8, ..with(vec![Layer::new(Effect::Core { amount: 1.0, contrast })]) };
+    let (plain, strong) = (edit.render(&look(0.0)), edit.render(&look(1.0)));
+    let rim = |p: &Picture, r: usize| grey(patch(p, (NEBULA.0, NEBULA.1 + r), 1));
+    let least = (20..90).map(|r| rim(&strong, r) / rim(&plain, r)).fold(1.0, f32::min);
+    println!("least {least}");
+    assert!(least > 0.8);
+}
+
+#[test]
 fn gradient_layer_levels_the_sky_and_keeps_the_nebula() {
     let edit = scene(1, |c, x, _| 0.006 * [1.0, 0.7, 0.4][c] * x as f32 / W as f32);
     let look = |layers| Look { background: 0.0, ..with(layers) };

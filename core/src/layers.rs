@@ -1670,6 +1670,20 @@ fn nebula(rgb: &mut Planes, g: &Grid, [lift, contrast, colour, stars]: [f32; 4])
     );
 }
 
+/// The large shape of a plane with its strong edges: a guided filter with the plane as its own guide.
+fn slope(plane: &[f32], g: &Grid) -> Vec<f32> {
+    let wide = |mut p: Vec<f32>| {
+        g.blur(&mut p, &[1, 2, 4, 8]);
+        p
+    };
+    let mean = wide(plane.to_vec());
+    let square = wide(plane.iter().map(|v| v * v).collect());
+    let strong: Vec<f32> =
+        mean.iter().zip(&square).map(|(m, s)| (s - m * m).max(0.0)).map(|v| v / (v + 0.002)).collect();
+    let rest = wide(mean.iter().zip(&strong).map(|(m, a)| m * (1.0 - a)).collect());
+    wide(strong).iter().zip(rest).zip(plane).map(|((a, b), p)| a * p + b).collect()
+}
+
 /// Makes the bright area darker, but keeps white white, and strengthens its structures.
 fn core(rgb: &mut Planes, g: &Grid, amount: f32, contrast: f32) {
     let light = g.light(rgb);
@@ -1683,7 +1697,10 @@ fn core(rgb: &mut Planes, g: &Grid, amount: f32, contrast: f32) {
     // Spreads the values just below white, where a stretch pushes a whole core together.
     let spread = |l: f32, part: f32| 1.0 - (1.0 - l.clamp(0.0, 1.0)).powf(1.0 - 0.5 * amount * part);
     let held: Vec<f32> = calm.iter().zip(&part).map(|(l, k)| spread(*l, *k)).collect();
-    let mut change = structures(&held, g, [2.0, 4.0, 6.0, 6.0, 5.0, 3.0, 0.0].map(|k| k * contrast));
+    // The slope of the core itself is no structure. It would give a burnt-out area a dark rim.
+    let slope = slope(&held, g);
+    let flat: Vec<f32> = held.iter().zip(&slope).map(|(l, s)| l - s).collect();
+    let mut change = structures(&flat, g, [2.0, 4.0, 6.0, 6.0, 5.0, 3.0, 0.0].map(|k| k * contrast));
     change.iter_mut().zip(&part).for_each(|(c, k)| *c *= k);
     g.each(rgb, [&change, &part], |p, [change, part]| {
         let l = luminance(p);
