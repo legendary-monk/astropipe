@@ -344,6 +344,45 @@ fn a_wide_lens_keeps_a_faint_cloud_in_the_centre() {
     }
 }
 
+/// Coloured light of a town at the edge stays with the camera, so it goes away. The Milky Way moves with the stars, so
+/// it stays, with and without the town.
+#[test]
+fn town_light_goes_and_the_milky_way_stays() {
+    for (town, band) in [(1.0, 0.0), (0.0, 1.0), (1.0, 0.25), (1.0, 1.0)] {
+        let mut scene = Scene::phone(1200, 900, 1000, 47);
+        (scene.exposure_s, scene.interval_s, scene.satellite_rate, scene.gradient) = (20.0, 62.0, 0.0, 0.1);
+        scene.town = [60.0 * town, 45.0 * town, 15.0 * town];
+        // A band from the top left to the bottom right.
+        for i in 0..25 {
+            let t = i as f64 / 24.0;
+            let dir = scene.unproject([1500.0 * t - 150.0, 1100.0 * t - 100.0], 12);
+            let level = [7.0, 10.0, 7.0].map(|v| v * band * 0.35);
+            scene.glows.push(astro_synth::scene::Glow { dir, radius: 100.0, level });
+        }
+        let s = stack(&scene, 25, Options::default());
+        let l = &s.linear;
+        let level = |c: usize, x: usize, y: usize| {
+            let mut v: Vec<f32> = (0..3600).map(|i| l.rgb[c][(y - 30 + i / 60) * l.width + x - 30 + i % 60]).collect();
+            v.sort_by(f32::total_cmp);
+            v[1440] as f64
+        };
+        let smooth = [0, 1, 2].map(|c| Surface::fit(&l.rgb[c], l.width, l.height));
+        let at = |c: usize, x: usize, y: usize| {
+            let unit = |p: usize, n: usize| 2.0 * p as f64 / n as f64 - 1.0;
+            (level(c, x, y) - smooth[c].at(unit(x, l.width), unit(y, l.height))) * (scene.white - scene.black) as f64
+        };
+        let (x, y) = (l.width, l.height);
+        let edge = [(x - 40, y * 3 / 10), (x - 40, y / 2), (x - 120, y * 3 / 10), (x - 300, y / 3), (x - 40, 40)];
+        let edge = edge.map(|(x, y)| [0, 1, 2].map(|c| at(c, x, y).abs()).into_iter().fold(0.0, f64::max));
+        let milky = at(1, x / 2, y / 2) - (at(1, x / 5, y * 4 / 5) + at(1, x * 3 / 5, y / 5)) / 2.0;
+        println!("town {town}, band {band}: rest at the edge {edge:.1?}, Milky Way {milky:.2}");
+        // Before: 34 sensor units at the edge, and 10.5 for the full band.
+        assert!(edge.iter().all(|v| *v < 12.0));
+        assert!(band < 1.0 || milky > 9.0);
+        assert!(band != 0.25 || milky > 1.4);
+    }
+}
+
 /// Typical distance of the stack from the exact scene, in sensor units, for some pixels.
 fn error(scene: &Scene, s: &Session, truth: &[f32], wanted: impl Fn(usize, usize) -> bool) -> f32 {
     let (l, w) = (&s.linear, scene.width);

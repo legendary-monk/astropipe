@@ -74,6 +74,8 @@ pub struct Scene {
     pub sky: [f32; 3],
     /// Relative sky brightness change from left to right.
     pub gradient: f32,
+    /// Light of a town at the right edge, per channel. It stays with the camera.
+    pub town: [f32; 3],
     /// Loss of light towards the corners per channel: 0.6 leaves 40% there.
     pub shading: [f32; 3],
     /// Store the shading in the file, as most phones do.
@@ -157,6 +159,7 @@ impl Scene {
             psf_sigma: 0.8,
             sky: [35.0, 60.0, 45.0],
             gradient: 0.4,
+            town: [0.0; 3],
             shading: [0.0; 3],
             shading_map: false,
             gain: 2.0,
@@ -526,7 +529,10 @@ impl Scene {
                 let slope = 1.0 + self.gradient * (x as f32 / w as f32 - 0.5);
                 // Cloud reflects the light of the ground.
                 let glow = 1.0 + 0.8 * (1.0 - self.clarity(frame, x as f64, y as f64));
-                light[y * w + x] = self.sky[channel(x, y)] * slope * sky_gain * glow;
+                let c = channel(x, y);
+                let (dx, dy) = (1.0 - x as f32 / w as f32, y as f32 / h as f32 - 0.3);
+                let town = self.town[c] * (-dx / 0.15 - (dy / 0.4).powi(2)).exp();
+                light[y * w + x] = (self.sky[c] * slope + town) * sky_gain * glow;
             }
         }
         self.sky_light(&mut light, frame, sigma, channel, clear);

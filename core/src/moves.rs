@@ -17,8 +17,9 @@ pub struct Seen<const N: usize> {
 /// Strength of each shape on the sensor, and its error.
 ///
 /// The sky has the same light in all frames, so only the changes along the way of a place over the sensor
-/// count. A quadratic per frame takes up changes of the sky brightness. A brightness factor per frame takes up
-/// thin cloud, which changes a nebula and the shading alike. `part` tells for each place in which part
+/// count. A quadratic per frame takes up changes of the sky brightness. With `cloud`, a brightness factor per frame takes
+/// up thin cloud, which changes a nebula and the shading alike. But it also takes up light that falls exponentially from
+/// the edge, because such a light only changes by a factor along the way. Without `cloud`, the frame gets a cubic instead. `part` tells for each place in which part
 /// of the picture it is, and the errors follow from the differences between these parts. `hold` keeps shapes
 /// without evidence at zero.
 pub fn on_sensor<const N: usize>(
@@ -26,18 +27,22 @@ pub fn on_sensor<const N: usize>(
     frames: usize,
     part: &[usize],
     hold: f64,
+    cloud: bool,
 ) -> Option<([f64; N], [f64; N])> {
     /// Rounds that remove the means of the places and the terms of the frames. The two depend on each other a little.
     const ROUNDS: usize = 12;
-    /// Terms of a frame: a quadratic, and the typical picture times a factor.
-    const TERMS: usize = 7;
+    /// Terms of a frame: a quadratic, and either the typical picture times a factor or a cubic.
+    const TERMS: usize = 11;
     let parts = part.iter().max()? + 1;
     let mut picture = vec![(0f64, 0f64); part.len()];
     seen.iter().for_each(|s| picture[s.place] = (picture[s.place].0 + s.value, picture[s.place].1 + 1.0));
     let picture: Vec<f64> = picture.iter().map(|(v, n)| v / n.max(1.0)).collect();
     let terms = |s: &Seen<N>| {
         let [x, y] = s.at;
-        [1.0, x, y, x * x, x * y, y * y, picture[s.place]]
+        let k = if cloud { 0.0 } else { 1.0 };
+        let cubic = [k * x * x * x, k * x * x * y, k * x * y * y, k * y * y * y];
+        let factor = if cloud { picture[s.place] } else { 0.0 };
+        [1.0, x, y, x * x, x * y, y * y, factor, cubic[0], cubic[1], cubic[2], cubic[3]]
     };
     let mut weight = vec![1f64; seen.len()];
     let mut out = ([0f64; N], [0f64; N]);

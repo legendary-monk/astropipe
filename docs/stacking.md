@@ -82,7 +82,7 @@ Real phone photos on a tripod: Shantanu Parmar, [MobilTelesco](https://zenodo.or
 | 4 January | 87 | **3** | 35 % | **0 %** |
 | 17 January | 73 | **2** | 41 % | **6 %** |
 | 27 February | 54 | **12** | 49 % | **16 %** |
-| 3 March, lamp in the picture | 24 | **10** | 30 % | **18 %** |
+| 3 March, Moon in the picture | 24 | **10** | 30 % | **18 %** |
 | 4 March, lamp at the edge | 7 | **5** | 30 % | **18 %** |
 | 10 March | 19 | **4** | 2 % | 2 % |
 | 16 March, lamp at the edge | **13** | 21 | 24 % | **21 %** |
@@ -92,11 +92,49 @@ The stacks of M42 (130 photos) and M13 (45 photos) are the same as before, byte 
 Limits:
 
 - The phone photos come from one phone and show no bright Milky Way. The limits 0.04 and 0.6 were chosen with these photos.
-- Light from a lamp at the edge of the picture stays. In the session of 16 March, the rings differ more than before for this reason.
+- In the session of 16 March, the rings differ more than before, because of the light of a lamp. The next section corrects this.
 - With only 5 photos, a disc can stay.
 - The linear stack (FITS) keeps a part of the dark corners. The movement cannot separate it from sky glow, and the background removal of the editor takes it away.
 - A telescope that follows the sky exactly, without flats, keeps its dark corners. Flats correct this.
 - Strong shading together with a large nebula gets no correction. Flats correct this too.
+
+## Light of a town or a lamp
+
+Light from a lamp or a town is steeper than a sky gradient. A part of it stayed as yellow, pink and green patches. It does not move with the stars, so the app can measure it (`Session::glow` in `core/src/vignette.rs`):
+
+1. Subtract the shading and one gradient for all photos. The typical rest is the light that may belong to the camera side.
+2. Measure in nine overlapping parts of the picture which share of this rest stays with the sensor.
+3. Take nothing below a share of 0.55 and all above 0.85. Parts with a large error follow the other parts.
+
+Each part counts on its own, so the Milky Way in one part stays when a town shines in another. The same seven sessions, "before" is the result of the section above:
+
+| Session | Rings before | Rings after | Uneven before | Uneven after |
+|---|---|---|---|---|
+| 4 January | 3 | 3 | 0 % | 0 % |
+| 17 January | **2** | 3 | 6 % | **0 %** |
+| 27 February | 12 | **3** | 16 % | **0 %** |
+| 3 March, Moon in the picture | 10 | **4** | 18 % | **8 %** |
+| 4 March, lamp at the edge | 5 | **2** | 18 % | **2 %** |
+| 10 March | 4 | **2** | 2 % | **0 %** |
+| 16 March, lamp at the edge | 21 | **3** | 21 % | **2 %** |
+
+Synthetic scenes, 25 photos, in sensor units (green channel for the Milky Way, worst channel for the town):
+
+| Scene | Light left at the right edge | Milky Way |
+|---|---|---|
+| Town | 10.5 at most (34 without this step) | |
+| Milky Way | | 10.3 |
+| Town and Milky Way | 11.6 at most | 9.6 |
+| Town and weak Milky Way | 6.0 at most | 1.75 |
+
+M42 and M13 are the same as before, byte for byte, because the step needs a wide lens (focal length below 1.5 picture widths).
+
+Limits:
+
+- The limits 0.55 and 0.85 were chosen with these seven sessions of one phone. The bright Milky Way was only tested in synthetic scenes.
+- The halo of the Moon moves with the sky, so it stays.
+- A weak rest of the light can stay at the edge next to a lamp.
+- Landscapes keep the light above the horizon. Phone photos with smoothed (rounded) RAW data do not get this step.
 
 ## What we tested
 
