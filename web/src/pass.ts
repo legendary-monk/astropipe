@@ -48,7 +48,8 @@ export class PassPanel {
     this.s.update();
   }
 
-  private use(effect: Pass, label: string) {
+  private use(preset: Pass, label: string) {
+    const effect = { ...preset, keep: preset.keep ?? this.effect.keep };
     this.preset = { label, settings: JSON.stringify(effect) };
     this.held = 0;
     this.set(effect, true);
@@ -90,11 +91,13 @@ export class PassPanel {
     if (kind === "levels") body.append(this.channels(), this.levels(), this.view(), this.picks(), this.output());
     else if (kind === "curves") body.append(this.channels(), this.curves(), this.view(), this.picks());
     else body.append(this.stretch(), this.view(), this.picks());
-    const colours = toggle("keep-colours", "Keep the star colours", (on) => {
-      model.set({ blend: on ? "light" : "normal" }, true);
+    // Passes from an older version kept their colours with the blend mode.
+    const old = () => model.draft?.layer.blend === "light";
+    const colours = toggle("keep-colours", "Keep the colours", (on) => {
+      model.set({ effect: { ...this.effect, keep: on }, ...(old() ? { blend: "normal" } : {}) }, true);
       s.update();
     });
-    this.sync.push(() => colours.show(model.draft?.layer.blend === "light"));
+    this.sync.push(() => colours.show(!!this.effect.keep || old()));
     colours.box.classList.add("a-keep");
     body.append(colours.box);
 
@@ -225,7 +228,7 @@ export class PassPanel {
   auto() {
     void this.s.idle().then(() => {
       this.use(automatic(this.effect, this.s.below), "Auto");
-      say(this.kind === "levels" ? "Black point of each colour set to the foot of its peak" : this.kind === "curves" ? "Sky made neutral, then lifted a little" : "Centre set to the sky");
+      say(this.kind === "levels" ? "The sky of each colour is now the same dark grey" : this.kind === "curves" ? "Sky made neutral, then lifted a little" : "Centre set to the sky");
     });
   }
 
@@ -564,7 +567,7 @@ export class PassPanel {
       set({}, true);
     };
     const sliders = KINDS.hyperbolic.fields!.map((f) => {
-      const key = f.key as Exclude<keyof Own, "kind">;
+      const key = f.key as Exclude<keyof Own, "kind" | "keep">;
       const own = slider(`stretch-${key}`, f, (v, done) => set({ [key]: v }, done));
       this.sync.push(() => own.show(e()[key]));
       return own.box;

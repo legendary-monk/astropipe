@@ -12,7 +12,7 @@ use crate::deblur::{Blocked, Change, Measured, Shape};
 use crate::flat::Flat;
 use crate::glow::Lamps;
 use crate::landscape::compose::Field;
-use crate::layers::{self, Area, Effect, Layer};
+use crate::layers::{self, Area, Dark, Effect, Layer};
 use crate::linear::{Linear, Rect};
 use crate::par;
 use crate::surface::Surface;
@@ -575,7 +575,7 @@ impl Edit {
         }
         structure(&mut rgb, w, h, look, self.scale);
         // The colours of the picture are already stronger.
-        halo.strong = 2.8 * look.colour.clamp(0.0, 1.0);
+        halo.strong = colour_strength(look.colour);
         self.glow_after(&mut rgb, look, &halo, &curve);
         darken_sky(&mut rgb, look);
         natural_stars(&mut rgb, w, h);
@@ -595,7 +595,7 @@ impl Edit {
     /// Adds the halos of the bright stars to light.
     fn glow(&self, rgb: &mut Planes, look: &Look, halo: &Halo) {
         // A star without its light has no halo.
-        let amount = look.glow.clamp(0.0, 1.0) * look.starlight.clamp(0.0, 1.0);
+        let amount = 2.5 * look.glow.clamp(0.0, 1.0) * look.starlight.clamp(0.0, 1.0);
         let from = [0, 1].map(|k| self.place()[k] * self.scale);
         self.lamps.add(rgb, self.width, (from, self.scale), amount, halo.unit, |p| halo.colour(p));
     }
@@ -803,9 +803,15 @@ fn warm(rgb: &mut Planes, warmth: f32, known: &mut Option<[f32; 3]>) {
     }
 }
 
+/// 0.5 gives a moderate boost, because the stretch pulls colours towards grey. The upper half of the
+/// slider goes up faster.
+fn colour_strength(colour: f32) -> f32 {
+    let c = colour.clamp(0.0, 1.0);
+    2.8 * c + 7.0 * (c - 0.5).max(0.0).powi(2)
+}
+
 fn saturate(rgb: &mut Planes, colour: f32) {
-    // 0.5 gives a moderate boost, because the stretch pulls colours towards grey.
-    let k = 2.8 * colour.clamp(0.0, 1.0);
+    let k = colour_strength(colour);
     par::pixels(rgb, |_, p| {
         let l = luminance(p);
         if l >= 1.0 {
@@ -1418,10 +1424,16 @@ fn structure(rgb: &mut Planes, w: usize, h: usize, look: &Look, scale: usize) {
         let above = ((b - sky) / 0.12).clamp(0.0, 1.0);
         let mut to = b + 2.5 * detail * (b - wide[i]) * above;
         if to > 0.35 {
-            to = 0.35 + (to - 0.35) * (1.0 - 0.7 * cores);
+            // White stays white. Only the light below it goes down, so that a core shows its structure.
+            let x = ((to - 0.35) / 0.65).min(1.0);
+            to = to.min(1.0) + 0.65 * (x.powf(1.0 + 2.5 * cores) - x);
         }
         let k = (to.max(0.3 * b) / b.max(1e-4)).min(3.0);
-        p.map(|v| v * k)
+        // A burnt-out star looks white because all colours are above 1. It keeps its white centre, also where
+        // its surroundings get darker.
+        let p = layers::paler(p);
+        let full = ((luminance(p) - 0.8) / 0.2).clamp(0.0, 1.0);
+        p.map(|v| v * (k + (1.0 - k).max(0.0) * full))
     });
 }
 
@@ -1701,7 +1713,9 @@ impl Preview {
                         p[1] = (p[1] * high as f32 - around.y as f32) / around.height as f32;
                     }
                 }
-                layers::apply(&[own], rgb, around.width, around.height, 1);
+                // A part of the picture does not show how dark the sky is.
+                let sky = own.effect.is_calm().then(|| Dark::of(self.below(look, n)));
+                layers::apply_with(&[own], rgb, around.width, around.height, 1, sky);
                 continue;
             }
             let below = match small.take() {

@@ -111,15 +111,33 @@ pub struct Stroke {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Effect {
-    /// Points of a smooth curve, input then output: for all colours, then red, green, blue.
-    Curves { points: [Vec<[f32; 2]>; 4] },
+    /// Points of a smooth curve, input then output: for all colours, then red, green, blue. In the
+    /// three stretches, `keep` holds the colours that a stretch of each colour would make pale.
+    Curves {
+        points: [Vec<[f32; 2]>; 4],
+        #[serde(default)]
+        keep: bool,
+    },
     /// Black point, midtone, white point like [`crate::edit::Look::levels`], then the darkest and
     /// the brightest output.
-    Levels { points: [[f32; 3]; 4], out: [f32; 2] },
+    Levels {
+        points: [[f32; 3]; 4],
+        out: [f32; 2],
+        #[serde(default)]
+        keep: bool,
+    },
     /// The generalised hyperbolic stretch: most contrast at the brightness `centre`, less on both
     /// sides. `amount` is the logarithm of the strength, `focus` gathers the contrast near the
     /// centre. Below `low` and above `high` the curve goes on as a straight line.
-    Hyperbolic { amount: f32, focus: f32, centre: f32, low: f32, high: f32 },
+    Hyperbolic {
+        amount: f32,
+        focus: f32,
+        centre: f32,
+        low: f32,
+        high: f32,
+        #[serde(default)]
+        keep: bool,
+    },
     Colour {
         saturation: f32,
         /// Saturation of pale colours only.
@@ -129,6 +147,12 @@ pub enum Effect {
         warmth: f32,
         /// Negative is green, positive is magenta.
         tint: f32,
+        /// The empty sky gets no stronger colours, because its colours are noise.
+        #[serde(default)]
+        calm: bool,
+        /// 0 for all colours, or 1 to 6 for red, yellow, green, cyan, blue and magenta only.
+        #[serde(default)]
+        only: u8,
     },
     /// Share of the old red, green and blue in each new colour.
     Mixer { rows: [[f32; 3]; 3] },
@@ -175,6 +199,11 @@ const LEAST: usize = 48;
 /// Applies the layers from bottom to top. `scale` is the number of pixels of the full picture per
 /// pixel of this copy.
 pub(crate) fn apply(layers: &[Layer], rgb: &mut Planes, w: usize, h: usize, scale: usize) {
+    apply_with(layers, rgb, w, h, scale, None);
+}
+
+/// `sky` is the sky level of the whole picture, for a part of it.
+pub(crate) fn apply_with(layers: &[Layer], rgb: &mut Planes, w: usize, h: usize, scale: usize, sky: Option<Dark>) {
     if w == 0 || h == 0 {
         return;
     }
@@ -184,7 +213,8 @@ pub(crate) fn apply(layers: &[Layer], rgb: &mut Planes, w: usize, h: usize, scal
         let nebula = layer.marked(&grid);
         let mask = if nebula.is_some() { None } else { mask(&layer.mask, rgb, &grid) };
         let weight = |i: usize| opacity * mask.as_ref().map_or(1.0, |m| m[i]);
-        if let Some(f) = layer.effect.pixel() {
+        let dark = if layer.effect.is_calm() { sky.unwrap_or_else(|| Dark::of(rgb)) } else { Dark::default() };
+        if let Some(f) = layer.effect.pixel(dark) {
             let mut i = 0;
             each_pixel(rgb, |p| {
                 let k = weight(i);
@@ -243,7 +273,7 @@ fn with_light(p: [f32; 3], light: f32) -> [f32; 3] {
 }
 
 /// Moves a colour towards grey until no channel is above 1. Keeps the brightness.
-fn paler(p: [f32; 3]) -> [f32; 3] {
+pub(crate) fn paler(p: [f32; 3]) -> [f32; 3] {
     let l = luminance(p);
     let top = p[0].max(p[1]).max(p[2]);
     if top <= 1.0 {
@@ -259,6 +289,24 @@ fn paler(p: [f32; 3]) -> [f32; 3] {
 fn smooth(from: f32, to: f32, v: f32) -> f32 {
     let t = ((v - from) / (to - from)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Brightness of the empty sky: up to the first value there is only sky, above the second one there
+/// is none. It comes from the darkest quarter, because a nebula or the Milky Way can fill the rest.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Dark(f32, f32);
+
+impl Dark {
+    pub(crate) fn of(rgb: &Planes) -> Self {
+        let n = rgb[0].len();
+        let mut light: Vec<f32> =
+            (0..n).step_by((n / 50_000).max(1)).map(|i| luminance([rgb[0][i], rgb[1][i], rgb[2][i]])).collect();
+        light.sort_by(f32::total_cmp);
+        let at = |share: f32| light.get((light.len() as f32 * share) as usize).copied().unwrap_or(0.0);
+        let (low, sky) = (at(0.05), at(0.25));
+        let spread = (sky - low).max(0.05 * sky);
+        Dark(sky + spread, sky + 5.0 * spread)
+    }
 }
 
 // ---------------------------------------------------------------------------------- grid
@@ -746,39 +794,50 @@ fn inside(points: &[[f32; 2]], r: f32, g: &Grid) -> Vec<f32> {
 type PixelChange = Box<dyn Fn([f32; 3]) -> [f32; 3]>;
 
 impl Effect {
+    pub(crate) fn is_calm(&self) -> bool {
+        matches!(self, Effect::Colour { calm: true, .. })
+    }
+
     /// The change of one pixel, for effects that look at nothing else.
-    fn pixel(&self) -> Option<PixelChange> {
+    fn pixel(&self, dark: Dark) -> Option<PixelChange> {
         Some(match self.clone() {
-            Effect::Curves { points: [all, each @ ..] } => {
+            Effect::Curves { points: [all, each @ ..], keep } => {
                 let all = Curve::new(&all);
-                let tables = each.map(|p| {
-                    let own = Curve::new(&p);
-                    Table::new(|v| all.at(own.at(v)))
-                });
-                Box::new(move |p| std::array::from_fn(|c| tables[c].at(p[c])))
+                let (all, each) = (Table::new(|v| all.at(v)), each.map(|p| Curve::new(&p)));
+                let each = each.map(|own| Table::new(|v| own.at(v)));
+                stretch(keep, move |c, v| each[c].at(v), move |v| all.at(v))
             }
-            Effect::Levels { points: [all, each @ ..], out: [dark, bright] } => {
-                Box::new(move |p| std::array::from_fn(|c| dark + (bright - dark) * level(level(p[c], each[c]), all)))
+            Effect::Levels { points: [all, each @ ..], out: [dark, bright], keep } => {
+                stretch(keep, move |c, v| level(v, each[c]), move |v| dark + (bright - dark) * level(v, all))
             }
-            Effect::Hyperbolic { amount, focus, centre, low, high } => {
+            Effect::Hyperbolic { amount, focus, centre, low, high, keep } => {
                 let table = Table::new(hyperbolic(amount, focus, centre, low, high));
-                Box::new(move |p| p.map(|v| table.at(v)))
+                stretch(keep, |_, v| v, move |v| table.at(v))
             }
-            Effect::Colour { saturation, vibrance, hue, warmth, tint } => {
+            Effect::Colour { saturation, vibrance, hue, warmth, tint, calm, only } => {
                 let turn = turn(hue * PI);
                 let gain = [(0.7 * warmth).exp2(), (-0.7 * tint).exp2(), (-0.7 * warmth).exp2()];
                 let k = if saturation < 0.0 { 1.0 + saturation.max(-1.0) } else { 1.0 + 4.0 * saturation };
-                Box::new(move |p| {
-                    let l = luminance(p);
+                Box::new(move |old| {
+                    let (l, part) = (luminance(old), if only == 0 { 1.0 } else { hue_share(old, only) });
+                    if part <= 0.0 {
+                        return old;
+                    }
+                    let p = old;
                     let p = with_light(std::array::from_fn(|c| p[c] * gain[c]), l);
-                    let (top, low) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
-                    let pale = 1.0 - (top - low) / top.max(1e-6);
+                    let pale = 1.0 - strength(p);
                     let k = k * (1.0 + if vibrance > 0.0 { 4.0 } else { 1.0 } * vibrance * pale * pale).max(0.0);
+                    // Weaker colours in the sky are welcome, stronger ones are not.
+                    let k = if calm && k > 1.0 { 1.0 + (k - 1.0) * smooth(dark.0, dark.1, l) } else { k };
                     let d = p.map(|v| (v - l) * k);
                     let d: [f32; 3] = std::array::from_fn(|r| (0..3).map(|c| turn[r][c] * d[c]).sum());
                     // The turn can change the brightness, because the eye sees green best.
                     let shift = luminance(d);
-                    paler(d.map(|v| (l + v - shift).max(0.0)))
+                    let d = d.map(|v| v - shift);
+                    // The strongest colour that this brightness can have. More would make it brighter.
+                    let (top, low) = (d[0].max(d[1]).max(d[2]), -d[0].min(d[1]).min(d[2]));
+                    let most = (l / low.max(1e-9)).min((1.0 - l).max(0.0) / top.max(1e-9)).min(1.0);
+                    std::array::from_fn(|c| old[c] + (l + d[c] * most - old[c]) * part)
                 })
             }
             Effect::Mixer { rows } => {
@@ -838,6 +897,53 @@ impl Effect {
             _ => {}
         }
     }
+}
+
+/// A stretch: `own` balances the single colours, then `all` changes the brightness. A steep curve
+/// moves the three colours close together, so everything bright turns grey. With `keep`, bright
+/// parts take their colour from before the curve. In the dark sky that would only show noise.
+fn stretch(keep: bool, own: impl Fn(usize, f32) -> f32 + 'static, all: impl Fn(f32) -> f32 + 'static) -> PixelChange {
+    Box::new(move |p| {
+        let p: [f32; 3] = std::array::from_fn(|c| own(c, p[c]));
+        let q = p.map(&all);
+        if !keep {
+            return q;
+        }
+        let light = luminance(q);
+        let full = with_light(p, light);
+        // Where the curve makes a colour stronger instead, nothing is lost.
+        let lost = strength(full) - strength(q);
+        let k = KEEP * smooth(0.1, 0.4, light) * smooth(0.0, 0.1, lost);
+        std::array::from_fn(|c| q[c] + (full[c] - q[c]) * k)
+    })
+}
+
+/// How far a colour is from grey, compared with its brightness.
+fn strength(p: [f32; 3]) -> f32 {
+    let (top, low) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+    (top - low) / top.max(1e-6)
+}
+
+/// Share of the old colour that a stretch keeps. All of it looks too strong.
+const KEEP: f32 = 0.7;
+
+/// How much a colour belongs to one of the six main colours, from 0 to 1. Grey belongs to none.
+fn hue_share([r, g, b]: [f32; 3], colour: u8) -> f32 {
+    let (top, low) = (r.max(g).max(b), r.min(g).min(b));
+    let d = top - low;
+    if d <= 1e-6 {
+        return 0.0;
+    }
+    let hue = if top == r {
+        (g - b) / d
+    } else if top == g {
+        2.0 + (b - r) / d
+    } else {
+        4.0 + (r - g) / d
+    };
+    let away = (hue - f32::from(colour - 1)).rem_euclid(6.0);
+    let away = away.min(6.0 - away);
+    (1.0 - smooth(0.5, 1.0, away)) * smooth(0.02, 0.12, d / top)
 }
 
 /// Turn of a colour around the grey axis.
@@ -1167,7 +1273,9 @@ fn shift(l: f32, change: f32) -> f32 {
 fn detail(rgb: &mut Planes, g: &Grid, bands: [f32; 3], fade: f32) {
     let light = g.light(rgb);
     let found = Stars::find(&light, &g.glow(rgb), g);
-    let gain = [0, 0, 1, 1, 2, 2, 2].map(|band: usize| if bands[band] > 0.0 { 6.0 * bands[band] } else { bands[band] });
+    // Small structures are weak, so they need more to show.
+    let gain = [(0, 12.0), (0, 12.0), (1, 11.0), (1, 11.0), (2, 6.0), (2, 6.0), (2, 6.0)]
+        .map(|(band, most): (usize, f32)| if bands[band] > 0.0 { most * bands[band] } else { bands[band] });
     let calm = found.without(&light, g);
     let mut change = structures(&calm, g, gain);
     // Empty sky holds only the rest of the noise.

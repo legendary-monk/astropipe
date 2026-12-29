@@ -29,6 +29,11 @@ impl Flat {
             if tiles.len() < 200 || floor < 1e-5 || floor < 0.2 * noise[c] as f64 {
                 return None;
             }
+            // Places below zero show that the sky level was removed before, as in a stack of this app. A lens
+            // takes a share of that level, so nobody can find the share without it.
+            if tiles.iter().filter(|t| t.2 <= 0.0).count() > tiles.len() / 50 {
+                return None;
+            }
             let distance = |i: usize| radius(tiles[i].0, tiles[i].1, w, h);
             let mut pass = vec![1f64; tiles.len()];
             for _ in 0..8 {
@@ -45,11 +50,12 @@ impl Flat {
     }
 
     /// The loss looks like that of a lens. A lens loses more and more light up to the corners. Next
-    /// to a large nebula in the centre, the outer half is even instead.
+    /// to a large nebula in the centre, the outer half is even instead. And no lens loses almost all
+    /// light: then the light in the centre is a nebula, and the sky was removed before.
     pub fn is_lens(&self) -> bool {
         (0..3).all(|c| {
             let loss = |r: f64| 1.0 - self.0[c].at(r) / self.1[c];
-            loss(0.95) > 0.03 && loss(0.5) < 0.82 * loss(0.95)
+            (0.03..0.88).contains(&loss(0.95)) && loss(0.5) < 0.82 * loss(0.95)
         })
     }
 

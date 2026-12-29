@@ -134,6 +134,8 @@ const feet = (below: Counts) => [0, 1, 2].map((c) => {
 export function automatic(e: Pass, below: Counts): Pass {
   const black = feet(below);
   if (e.kind === "levels") {
+    // A picture as recorded is still dark. There the step has to bring the light first.
+    if ([0, 1, 2].every((c) => quantile(below, c, 0.5) < TARGET.black / 2)) return { ...fullStretch(below, 0.1), keep: e.keep };
     const kept = black.map((v, c) => clamp((quantile(below, c, 0.5) - TARGET.black) / (1 - TARGET.black), 0, v));
     return { ...e, points: [[0, 0.5, 1], ...kept.map((v): Levels => [v, 0.5, 1])] };
   }
@@ -142,11 +144,15 @@ export function automatic(e: Pass, below: Counts): Pass {
   return { ...e, amount: clamp(Math.log(1 + 0.6 / sky), 0.5, 5), focus: 4, centre: sky, low: 0, high: 1 };
 }
 
-/** The whole stretch in one pass: the sky of each colour goes to the same dark grey. */
-export function fullStretch(below: Counts): Pass {
-  const black = feet(below);
-  const points = black.map((v, c): Levels => [v, midtone(Math.max(1e-4, (quantile(below, c, 0.5) - v) / (1 - v)), 0.16), 1]);
-  return { kind: "levels", points: [[0, 0.5, 1], ...points], out: [0, 1] };
+/** The whole stretch in one pass, up to the brightness `to` of the sky. The black points make the sky
+ *  neutral, and one midtone for all colours brings the light. A midtone of each colour would also
+ *  change the colours of stars and nebulae. */
+export function fullStretch(below: Counts, to = 0.16): Pass {
+  const skies = [0, 1, 2].map((c) => quantile(below, c, 0.5));
+  // What stays of the sky above the black points.
+  const wide = feet(below).reduce((sum, v, c) => sum + (skies[c]! - v) / 3, 0);
+  const rest = Math.max(1e-4, Math.min(wide, ...skies));
+  return { kind: "levels", points: [[0, midtone(rest, to), 1], ...skies.map((v): Levels => [Math.max(0, v - rest), 0.5, 1])], out: [0, 1], keep: true };
 }
 
 export const LEVELS: [string, Levels][] = [

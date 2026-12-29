@@ -38,9 +38,9 @@ export type Tool = { key: Slider; label: string; help: string; middle?: boolean 
 export const GROUPS: { label: string; tools: Tool[] }[] = [
   { label: "Sky", tools: [
     { key: "background", label: "Light pollution removal", help: "Makes an uneven glow level." },
-    { key: "corners", label: "Dark corner repair", help: "Replaces flat frames. Starts at 0 when a large nebula fills the centre." },
+    { key: "corners", label: "Dark corner repair", help: "Replaces flat frames. The app offers it only when the darkness looks like that of a lens." },
     { key: "sky", label: "Sky darkness", help: "Deepens the background. Too much hides faint nebulae.", middle: true },
-    { key: "noise", label: "Noise reduction", help: "Cleans the sky and leaves the stars sharp." },
+    { key: "noise", label: "Noise reduction", help: "Cleans the sky and leaves the stars sharp. The middle is enough for most pictures." },
     { key: "deblur", label: "Deblur", help: "Makes stars smaller and rounder, from their measured shape. Nothing is invented." },
   ] },
   { label: "Light", tools: [

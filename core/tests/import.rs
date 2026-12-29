@@ -69,7 +69,33 @@ fn a_central_nebula_is_not_a_lens() {
             *v = 0.03 + 0.05 * [1.0, 0.4, 0.5][c] * (-r / 120.0).exp() + (i * 7919 % 101) as f32 * 1e-5;
         }
     }
+    assert!(!Edit::new(raw.clone()).trusts_flat());
+    // A nebula that fills the picture, after the sky level was removed.
+    for (c, p) in raw.rgb.iter_mut().enumerate() {
+        for (i, v) in p.iter_mut().enumerate() {
+            let r = ((i % w) as f32 - w as f32 / 2.0).hypot((i / w) as f32 - h as f32 / 2.0);
+            *v = 0.0004 + 0.05 * [1.0, 0.9, 0.8][c] * (1.0 - r / 620.0).max(0.0) + (i * 7919 % 101) as f32 * 1e-6;
+        }
+    }
     assert!(!Edit::new(raw).trusts_flat());
+}
+
+/// A stack of this app has its sky near zero. The share of light that the lens takes is gone with it.
+#[test]
+fn a_stack_without_sky_level_has_no_corner_repair() {
+    let raw = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    assert!(Edit::new(raw.clone()).trusts_flat());
+    // With 8 % the loss still looks like that of a lens, but the darkest corners are below zero.
+    for part in [0.08, 0.2, 0.4] {
+        let mut stack = raw.clone();
+        for p in &mut stack.rgb {
+            let mut sorted = p.clone();
+            sorted.sort_by(f32::total_cmp);
+            let sky = sorted[(sorted.len() as f64 * part) as usize];
+            p.iter_mut().for_each(|v| *v -= sky);
+        }
+        assert!(!Edit::new(stack).trusts_flat(), "{part}");
+    }
 }
 
 #[test]
