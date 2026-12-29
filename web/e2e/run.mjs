@@ -432,7 +432,8 @@ async function linearPhotos() {
     await page.setInputFiles("#files", files);
     await visible(page, "Is this picture stretched?");
     await page.getByRole("button", { name: answer }).click();
-    await page.locator("#result").waitFor({ timeout: 60_000 });
+    await finished(page);
+    await onward(page);
     await editor(page).idle();
     const [{ values }, sky] = await page.evaluate(async () => {
       const root = await navigator.storage.getDirectory();
@@ -451,7 +452,8 @@ async function badFiles(folder, darks) {
   const page = await window({ viewport: { width: 1440, height: 900 } });
   await page.setInputFiles("#first-dark", darks);
   await page.setInputFiles("#files", [...Array.from({ length: 6 }, (_, i) => ({ name: `a${i}.dng`, mimeType: "", buffer: Buffer.from("not a photo") })), ...list(folder, 8)]);
-  await page.locator("#result").waitFor({ timeout: 120_000 });
+  await finished(page);
+  await onward(page);
   await editor(page).idle();
   assert.match(await page.locator("#facts").textContent(), /of 14 photos/);
   await page.context().close();
@@ -460,7 +462,7 @@ async function badFiles(folder, darks) {
   const dead = await other.newPage();
   await other.route(/worker-.*\.js/, (route) => route.abort());
   await dead.goto(address);
-  await dead.locator("#home").waitFor();
+  await dead.locator("#landing").waitFor();
   await dead.setInputFiles("#files", list(folder, 8));
   await dead.locator("#problem").waitFor({ timeout: 20_000 });
   await other.close();
