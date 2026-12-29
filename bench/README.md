@@ -32,7 +32,7 @@ Data: COSMO — cosmo-astro.com, CC BY-NC 4.0. The photos are not part of this r
 
 ## Real photos: wide lens on a tripod
 
-Measured by the owner of the project on 2026-12-27 with commit 30b606d, against Sequator 1.6.2. Star S/N is green.
+Measured by the owner of the project on 2026-12-27 with commit 69b528e, against Sequator 1.6.2. Star S/N is green.
 
 | Scene | Photos | Star S/N, astro-pipe | Sequator | Time, astro-pipe | Sequator |
 |---|---|---|---|---|---|

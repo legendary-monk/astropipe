@@ -7,7 +7,7 @@
 **From a night of photos to one finished picture of the sky, in your browser.**
 
 [![Licence: GPL v3 or later](https://img.shields.io/badge/licence-GPL--3.0--or--later-e5484d)](LICENSE)
-[![CI](https://github.com/legendary-monk/astro-pipe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/legendary-monk/astro-pipe/actions/workflows/ci.yml)
+[![CI](https://github.com/legendary-monk/astropipe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/legendary-monk/astropipe/actions/workflows/ci.yml)
 [![Web app](https://img.shields.io/badge/web_app-open-3e63dd)](https://astro-pipe.vercel.app)
 
 [**Open the app**](https://astro-pipe.vercel.app) · [Guide](docs/guide.md) · [How it works](docs/stacking.md) · [Measurements](bench/README.md)
@@ -59,7 +59,7 @@ We measure it against Siril, DeepSkyStacker, ASTAP and Sequator, with the same p
 
 astro-pipe leads here because it leaves out the cloudy photos by itself. When Siril gets the same 37 good photos, both are equal. All tests, also those that we do not win, are in [bench/README.md](bench/README.md).
 
-**Status:** early version. It is tested with synthetic photos and a small number of real sessions. Please [report](https://github.com/legendary-monk/astro-pipe/issues) what goes wrong.
+**Status:** early version. It is tested with synthetic photos and a small number of real sessions. Please [report](https://github.com/legendary-monk/astropipe/issues) what goes wrong.
 
 ## Build
 
