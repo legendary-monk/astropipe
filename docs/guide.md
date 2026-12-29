@@ -53,7 +53,7 @@ A steep stretch makes colours pale. The switch "Keep the colours" holds them, an
 | Faint detail | Curve that lifts nebulae and keeps star colours |
 | Histogram | Black point, midtone and white point per colour, on 32-bit values, with zoom into the shadows |
 | Nebula contrast, bright cores | Work between the stars, so stars get no dark rings |
-| Star size, star brightness | Act on stars only; zero brightness removes them |
+| Star size, star brightness | Act on stars only. Zero brightness removes them, 100 keeps them as recorded, and more lifts the faint ones while the sky stays dark. The automatic look uses 150 |
 | Landscape brightness | Acts on the ground only |
 | Layers | Masks that find stars, nebulae or empty sky by themselves |
 

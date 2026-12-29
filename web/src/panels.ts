@@ -265,7 +265,7 @@ export function basePanel(s: Studio): Panel {
   const { starShape: shape } = s;
   const why = (key: string) => (key !== "deblur" ? undefined : typeof shape === "string" ? shape : `Makes stars smaller and rounder, from ${shape.centre.toFixed(1)} to ${shape.goal.toFixed(1)} pixels at 100. Uses their measured shape and invents nothing. Zoom in to see it.`);
   const groups = GROUPS.filter((g) => g.tools.some((t) => fits(t.key))).map(({ label, tools }) => element("div", { className: "group" }, element("h3", { textContent: label }), ...tools.map((t) => {
-    const own = slider(t.key, { label: t.label, help: why(t.key) ?? t.help, step: 0.02, ...(t.middle ? { from: -0.5, to: 0.5 } : {}) }, (v, done) => {
+    const own = slider(t.key, { label: t.label, help: why(t.key) ?? t.help, step: 0.02, ...(t.middle ? { from: -0.5, to: 0.5 } : { to: t.to ?? 1 }) }, (v, done) => {
       model.try({ [t.key]: v + (t.middle ? 0.5 : 0) });
       if (done) model.commit(t.label);
       s.update();

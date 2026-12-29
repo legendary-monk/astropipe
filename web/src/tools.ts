@@ -25,15 +25,15 @@ export type Look = {
 export type Slider = Exclude<keyof Look, "turn" | "crop" | "linear" | "layers">;
 
 export const AUTO: Look = {
-  stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1, corners: 0, sky: 0.5,
+  stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1.5, corners: 0, sky: 0.5,
   cores: 0, detail: 0, warmth: 0.5, green: 0.8, land: 0.5, deblur: 0, glow: 0, linear: false, layers: [], turn: 0, crop: [0, 0, 1, 1], frame: 0,
 };
 
 /** These tools need the automatic brightness curve. */
 export const NEED_CURVE: Slider[] = ["stretch", "cores", "detail", "sky", "colour", "stars", "starlight", "land"];
 
-/** `middle`: the slider changes nothing at its centre, so its value runs from -50 to 50. */
-export type Tool = { key: Slider; label: string; help: string; middle?: boolean };
+/** `middle`: the slider changes nothing at its centre, so its value runs from -50 to 50. `to`: its end, usually 1. */
+export type Tool = { key: Slider; label: string; help: string; middle?: boolean; to?: number };
 
 export const GROUPS: { label: string; tools: Tool[] }[] = [
   { label: "Sky", tools: [
@@ -55,7 +55,7 @@ export const GROUPS: { label: string; tools: Tool[] }[] = [
   ] },
   { label: "Stars", tools: [
     { key: "stars", label: "Star size", help: "Smaller stars let a nebula stand out." },
-    { key: "starlight", label: "Star brightness", help: "Zero removes the stars." },
+    { key: "starlight", label: "Star brightness", help: "Zero removes the stars, and 100 keeps them as recorded. Above 100, faint stars become brighter and the sky stays dark.", to: 2 },
     { key: "glow", label: "Star glow", help: "Decoration: a soft halo around the brightest stars, like a diffusion filter. It is not in the data." },
   ] },
   { label: "Landscape", tools: [
@@ -67,6 +67,6 @@ export const LOOKS: { label: string; help: string; change: Partial<Look> }[] = [
   { label: "Automatic", help: "A natural result for any picture", change: {} },
   { label: "Nebula", help: "Small stars, strong clouds, protected cores", change: { stretch: 0.7, cores: 0.5, detail: 0.6, colour: 0.65, stars: 0.2, starlight: 0.8, sky: 0.65 } },
   { label: "Milky Way", help: "Soft contrast in star clouds and dust", change: { stretch: 0.65, detail: 0.8, colour: 0.6, warmth: 0.56, stars: 0.35, sky: 0.6 } },
-  { label: "Star field", help: "Dark sky and coloured stars", change: { stretch: 0.35, colour: 0.75, stars: 0.6, sky: 0.7 } },
+  { label: "Star field", help: "Dark sky and coloured stars", change: { stretch: 0.35, colour: 0.75, stars: 0.6, starlight: 1.8, sky: 0.7 } },
   { label: "As recorded", help: "No automatic change. You stretch it by hand", change: { linear: true } },
 ];
