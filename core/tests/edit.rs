@@ -311,6 +311,9 @@ fn faint_stars_become_brighter_and_the_sky_stays_dark() {
     let (before, after) = (peaks(&as_recorded), peaks(&automatic));
     println!("faint stars {before:.3} as recorded, {after:.3} automatic");
     assert!(after > before + 0.05);
+    // The picture for the comparison shows the stars as recorded.
+    let plain = Look { background: 0.0, stars: 1.0, green: 0.0, ..at(1.0, 0.0) };
+    assert_eq!(field(12.0 * NOISE, 0.01).original().rgb, edit.render(&plain).rgb);
     for (x, y) in [(205, 205), (445, 285)] {
         let (a, b) = (grey(patch(&as_recorded, x, y)), grey(patch(&automatic, x, y)));
         println!("between the stars {a:.4} and {b:.4}");

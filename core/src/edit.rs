@@ -630,7 +630,7 @@ impl Edit {
     /// would look black without one.
     pub fn original(self) -> Picture {
         let Some(gain) = self.finished else {
-            let plain = Look { background: 0.0, noise: 0.0, stars: 1.0, green: 0.0, ..Look::default() };
+            let plain = Look { background: 0.0, noise: 0.0, stars: 1.0, starlight: 1.0, green: 0.0, ..Look::default() };
             return self.develop(&plain);
         };
         let mut rgb = self.planes;
