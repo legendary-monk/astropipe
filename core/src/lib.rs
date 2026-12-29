@@ -20,6 +20,7 @@ pub mod layers;
 pub mod linear;
 pub mod moves;
 pub mod noise;
+mod own;
 mod par;
 pub mod raster;
 pub mod register;

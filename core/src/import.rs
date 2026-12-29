@@ -10,8 +10,8 @@ use crate::analyse::{analyse, median};
 use crate::calibrate::Kind;
 use crate::decode::decode;
 use crate::frame::{Frame, Meta, Source};
-use crate::icc;
 use crate::linear::{Linear, Rect};
+use crate::{icc, own};
 
 /// Larger pictures are reduced, because a phone browser cannot hold them.
 const MOST_PIXELS: usize = 26_000_000;
@@ -300,6 +300,10 @@ fn picture(bytes: &[u8], values: Option<Values>, guess: bool) -> Result<Linear, 
         Pixels::Word(v) => table[v[3 * i + c] as usize],
         Pixels::Byte(v) => table[v[3 * i + c] as usize],
     });
+    if let (Pixels::Float(v), Some(text), true) = (&pixels, own::description(bytes), light) {
+        let card = |name: &str| text.split_whitespace().find_map(|p| p.strip_prefix(name)?.strip_prefix('='));
+        own::read(&mut out, card, v.len(), || own::sum(v.len(), |i| v[i]));
+    }
     drop(pixels);
     (out.finished, out.source.meta.unsure) = (!light, unsure);
     if whole {
@@ -449,6 +453,8 @@ impl<'a> Fits<'a> {
         };
         let mut out = collect(w, h, true, get);
         out.frames = self.number("NCOMBINE").or(self.number("STACKCNT")).map_or(1, |n| (n as usize).max(1));
+        let sum = || own::sum(self.planes * w * h, |i| self.value(zero, scale, i));
+        own::read(&mut out, |name| self.cards.get(name).map(String::as_str), self.planes * w * h, sum);
         Ok(out)
     }
 

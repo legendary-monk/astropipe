@@ -307,3 +307,38 @@ fn sixteen_bit_photos_can_hold_light() {
         assert!(!import::photo(bytes).unwrap().source.meta.unsure);
     }
 }
+
+/// A stack file opens with the same colours as the fresh stack. A file from a program that changed the pixels has
+/// other colours, so the camera data in it no longer counts.
+#[test]
+fn an_opened_stack_keeps_the_colours_of_the_fresh_one() {
+    let mut stack = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    // A camera with a strong correction, far from the usual limits.
+    stack.source.wb = [2.7, 1.0, 1.5];
+    for p in stack.rgb.iter_mut() {
+        let sky = p.iter().sum::<f32>() / p.len() as f32;
+        p.iter_mut().for_each(|v| *v -= sky);
+    }
+    let look = Look { green: 0.0, ..Look::default() };
+    let fresh = Edit::new(stack.clone()).render(&look);
+    let differ = |l: Linear| {
+        let p = Edit::new(l).render(&look);
+        let sum: f64 = p.rgb.iter().zip(&fresh.rgb).map(|(a, b)| a.abs_diff(*b) as f64).sum();
+        sum / p.rgb.len() as f64 / 257.0
+    };
+    let mut plain = stack.clone();
+    plain.source.to_srgb = None;
+    let without = differ(import::open(export::fits(&plain)).unwrap());
+    for (name, bytes) in [("FITS", export::fits(&stack)), ("TIFF", export::tiff32(&stack))] {
+        let opened = import::open(bytes.clone()).unwrap();
+        assert_eq!((opened.source.wb, opened.source.to_srgb), (stack.source.wb, stack.source.to_srgb), "{name}");
+        let with = differ(opened);
+        println!("{name}: {with:.2} of 255, without camera data {without:.2}");
+        assert!(with < 0.4 * without, "{name}: {with} {without}");
+        // One changed value near the end of the file.
+        let mut changed = bytes;
+        let at = changed.len() - if name == "FITS" { 2880 + 400 } else { 400 };
+        changed[at] ^= 1;
+        assert_eq!(import::open(changed).unwrap().source.wb, [1.0; 3], "{name}");
+    }
+}
