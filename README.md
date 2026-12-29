@@ -39,7 +39,7 @@ A faint object needs many small stretches. Each pass works on the result of the 
 2. Set the pass. The picture shows the result, and the panel shows how much is lost to black and white.
 3. Press "Apply and next pass". Repeat.
 
-All passes stay in a strip below the picture. Open an old pass to change it; the later passes are calculated again. You can save levels, curves and hyperbolic settings as presets, and a full set of passes and layers as a look for other pictures.
+A steep stretch makes colours pale. The switch "Keep the colours" holds them, and it is on at the start. All passes stay in a strip below the picture. Open an old pass to change it; the later passes are calculated again. You can save levels, curves and hyperbolic settings as presets, and a full set of passes and layers as a look for other pictures.
 
 | Pass | Controls |
 |---|---|
@@ -73,6 +73,8 @@ Each pass is a layer. A layer changes the picture below it and stays open to cha
 | Clean | Gradient removal, noise and colour blotches, banding, blue halos |
 | Nebula | Nebula (lifts, sharpens and colours it without the stars), bright core |
 | Shape | Sharpen or soften, stars (size, light, colour), star spikes |
+
+The colour layer changes all colours or only one, such as the reds of a nebula, and leaves the noise of the empty sky alone.
 
 Actions add ready-made layers, such as "Enhance nebulae, reduce stars" or "Hydrogen (Ha) false colour". The history returns to any step, and a snapshot keeps a state by name.
 

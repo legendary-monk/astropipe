@@ -367,6 +367,7 @@ fn detail_view_equals_the_file() {
     let mut curve = Layer::new(Effect::Levels {
         points: [[0.05, 0.4, 0.9], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0]],
         out: [0.0, 1.0],
+        keep: true,
     });
     curve.mask.strokes = vec![painted];
     let even = Layer::new(Effect::Gradient { fine: 0.0, tint_only: false, keep: false });

@@ -1,5 +1,5 @@
 // The editor for one picture: draws it, holds the tools, and arranges the panels for the screen.
-import { BINS, empty } from "./charts";
+import { BINS, empty, quantile } from "./charts";
 import type { Counts } from "./charts";
 import { $, button, clamp, closeMenu, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import { develop, download } from "./files";
@@ -26,6 +26,7 @@ import { Viewer } from "./viewer";
 export type Tool = "hand" | "crop" | "pick" | "in" | "out" | "lasso" | "sky" | "land";
 export type PanelName = Pass["kind"] | "layers" | "actions" | "base" | "stack" | "history" | "info";
 
+const DARK = "The layer is there, but the picture is still dark. First open Levels and tap Auto and Apply";
 const PASSES = ["levels", "curves", "hyperbolic"] as const;
 const isPassPanel = (p: PanelName | undefined): p is Pass["kind"] => PASSES.includes(p as Pass["kind"]);
 const RAIL: [PanelName, string, string][] = [
@@ -461,9 +462,17 @@ export class Studio {
   private insert(fresh: Layer[], label: string) {
     const { model } = this;
     model.settle();
-    const from = model.selected + 1;
+    // Stripes add to the light, so they can be subtracted only before a stretch.
+    const stretch = model.look.layers.findIndex((l) => isPass(l.effect));
+    const from = stretch >= 0 && fresh.every((l) => l.effect.kind === "banding") ? Math.min(stretch, model.selected + 1) : model.selected + 1;
     model.arrange((ls) => [...ls.slice(0, from), ...fresh, ...ls.slice(from)], label, () => from + fresh.length - 1);
     this.update();
+  }
+
+  /** Nothing has stretched the picture yet, so a tool can hardly show its effect. */
+  private get dark() {
+    const { linear, layers } = this.model.look;
+    return linear && !layers.some((l) => l.on && isPass(l.effect)) && [0, 1, 2].every((c) => quantile(this.result, c, 0.5) < 0.03);
   }
 
   addLayer(kind: Kind) {
@@ -473,6 +482,7 @@ export class Studio {
       return this.update();
     }
     this.insert([layer(KINDS[kind].start())], `Add ${KINDS[kind].label.toLowerCase()}`);
+    if (this.dark) say(DARK);
   }
 
   /** Runs an action: new layers, or the width of a border. */
@@ -481,6 +491,7 @@ export class Studio {
       this.model.change({ frame: made }, name);
       this.update();
     } else this.insert(made, name);
+    if (typeof made !== "number" && this.dark) return say(DARK);
     say(typeof made === "number" ? "Border added. Its width is in the crop tool" : `${name}: ${made.length === 1 ? "one layer" : `${made.length} layers`} added`);
   }
 
@@ -706,7 +717,9 @@ export class Studio {
           const l = model.draft?.layer;
           if (!l || model.draft?.at !== at) return;
           // A layer that changes only the brightness cannot remove a tint.
-          model.set({ effect: pick(l.effect as Pass, colour, tone), blend: l.blend === "light" && l.effect.kind !== "hyperbolic" ? "normal" : l.blend }, true);
+          const tinted = l.blend === "light" && l.effect.kind !== "hyperbolic";
+          const effect = pick(l.effect as Pass, colour, tone);
+          model.set(tinted ? { effect: { ...effect, keep: true }, blend: "normal" } : { effect }, true);
           this.use("hand");
         });
       };

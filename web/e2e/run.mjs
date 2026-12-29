@@ -282,6 +282,55 @@ async function landscape(folder, darks) {
   await page.context().close();
 }
 
+/** The way to stronger colours after a start by hand. */
+async function colours(file) {
+  const page = await window({ viewport: { width: 1280, height: 854 }, hasTouch: true, isMobile: true });
+  await open(page, file);
+  const e = editor(page), sum = async () => (await e.average()).reduce((a, b) => a + b);
+  await page.getByRole("button", { name: "Stretch by hand" }).click();
+  const recorded = await sum();
+  // A tool that can hardly show its effect says what comes first.
+  await e.show("actions");
+  await e.tap("Stronger colours");
+  await visible(page, "the picture is still dark");
+  await e.tap("Undo");
+  // Auto brings the light of a dark picture.
+  await e.show("levels");
+  await e.tap("Auto");
+  assert((await sum()) > 2 * recorded + 20, `${recorded} to ${await sum()}`);
+  assert(await page.locator("#keep-colours").isChecked());
+  await e.tap("Apply");
+  const before = await e.pixels();
+  await e.show("actions");
+  for (const name of ["Stronger colours", "Warmer", "Cooler"]) {
+    await e.tap(name);
+    assert.notEqual(await e.pixels(), before, name);
+    await e.tap("Undo");
+    assert.equal(await e.pixels(), before);
+  }
+  // A pass from an older version keeps its colours with the blend mode. The switch shows and ends that.
+  const blend = page.locator("#layer-blend"), pass = page.getByRole("button", { name: /^Levels .*RGB/ });
+  await e.show("layers");
+  await pass.click();
+  await blend.selectOption("light");
+  await page.getByRole("button", { name: "Open in Levels" }).click();
+  assert(await page.locator("#keep-colours").isChecked());
+  await page.locator("label").filter({ hasText: "Keep the colours" }).click();
+  assert(!(await page.locator("#keep-colours").isChecked()));
+  await e.tap("Apply");
+  await e.show("layers");
+  await pass.click();
+  assert.equal(await blend.inputValue(), "normal");
+  await e.show("actions");
+  await e.tap("Stronger colours");
+  await e.show("layers");
+  const all = await e.pixels();
+  await page.locator("#effect-only").selectOption({ label: "Only blues" });
+  assert.notEqual(await e.pixels(), all);
+  await shot(page, "colours");
+  await page.context().close();
+}
+
 /** A large picture of Orion with the real stars. Close to it, the editor shows the pixels of the full file, and
  *  deblur makes its stars smaller. The star map finds the place. */
 async function orion(file) {
@@ -976,6 +1025,7 @@ try {
   if (process.env.LANDSCAPE && process.env.DARKS) await badFiles(process.env.LANDSCAPE, readdirSync(process.env.DARKS).map((n) => join(process.env.DARKS, n)));
   if (process.env.LANDSCAPE) await landscape(process.env.LANDSCAPE, process.env.DARKS);
   if (process.env.ORION) await orion(process.env.ORION);
+  await colours(reference);
   await tablet(join(outputs, "c.fits"));
   await computer(join(outputs, "b.tif"));
 

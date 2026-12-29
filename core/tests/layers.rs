@@ -65,7 +65,7 @@ fn masked(area: Area, effect: Effect) -> Layer {
 
 fn lines(all: &[[f32; 2]]) -> Effect {
     let none = || vec![[0.0, 0.0], [1.0, 1.0]];
-    Effect::Curves { points: [all.to_vec(), none(), none(), none()] }
+    Effect::Curves { points: [all.to_vec(), none(), none(), none()], keep: false }
 }
 
 fn lift() -> Effect {
@@ -111,8 +111,8 @@ fn area_effects() -> Vec<Effect> {
 fn pixel_effects() -> Vec<Effect> {
     vec![
         lift(),
-        Effect::Levels { points: [[0.02, 0.4, 0.9], NO_LEVELS, NO_LEVELS, NO_LEVELS], out: [0.05, 0.95] },
-        Effect::Colour { saturation: 0.4, vibrance: 0.3, hue: 0.2, warmth: 0.3, tint: -0.2 },
+        Effect::Levels { points: [[0.02, 0.4, 0.9], NO_LEVELS, NO_LEVELS, NO_LEVELS], out: [0.05, 0.95], keep: false },
+        Effect::Colour { saturation: 0.4, vibrance: 0.3, hue: 0.2, warmth: 0.3, tint: -0.2, calm: false, only: 0 },
         Effect::Mixer { rows: [[1.0, 0.0, 0.0], [0.5, 0.0, 0.5], [0.0, 0.0, 1.0]] },
         Effect::Mono { mix: [1.0, 0.0, 0.0], colour: [1.0, 0.2, 0.1], negative: false },
     ]
@@ -147,7 +147,15 @@ fn hidden_and_neutral_layers_change_nothing() {
     assert_eq!(edit.render(&with(vec![hidden, clear])).rgb, before);
     let neutral = vec![
         Layer::new(lines(&[[0.0, 0.0], [1.0, 1.0]])),
-        Layer::new(Effect::Colour { saturation: 0.0, vibrance: 0.0, hue: 0.0, warmth: 0.0, tint: 0.0 }),
+        Layer::new(Effect::Colour {
+            saturation: 0.0,
+            vibrance: 0.0,
+            hue: 0.0,
+            warmth: 0.0,
+            tint: 0.0,
+            calm: false,
+            only: 0,
+        }),
         Layer::new(Effect::Detail { fine: 0.0, medium: 0.0, large: 0.0, fade: 0.0 }),
         Layer::new(Effect::Stars { size: 0.0, light: 1.0, colour: 0.0 }),
         Layer::new(Effect::Nebula { lift: 0.0, contrast: 0.0, colour: 0.0, stars: 1.0 }),
@@ -354,7 +362,8 @@ fn star_removal_takes_a_wide_blue_glow_and_leaves_a_comet() {
 #[test]
 fn tools_work_before_the_stretch_too() {
     let edit = plain(1);
-    let hand = || Layer::new(Effect::Hyperbolic { amount: 6.0, focus: 2.0, centre: 0.004, low: 0.0, high: 1.0 });
+    let hand =
+        || Layer::new(Effect::Hyperbolic { amount: 6.0, focus: 2.0, centre: 0.004, low: 0.0, high: 1.0, keep: false });
     let look = |layers| Look { linear: true, ..with(layers) };
     let tool = |effect| edit.render(&look(vec![Layer::new(effect), hand()]));
     let before = edit.render(&look(vec![hand()]));
@@ -503,7 +512,10 @@ fn preview_memory_does_not_change_the_result() {
     let mut preview = Preview::new(edit.clone());
     let mut look = with(vec![
         Layer::new(lift()),
-        masked(Area::Nebula, Effect::Colour { saturation: 0.5, vibrance: 0.0, hue: 0.0, warmth: 0.0, tint: 0.0 }),
+        masked(
+            Area::Nebula,
+            Effect::Colour { saturation: 0.5, vibrance: 0.0, hue: 0.0, warmth: 0.0, tint: 0.0, calm: false, only: 0 },
+        ),
         Layer::new(Effect::Stars { size: 0.5, light: 0.8, colour: 0.0 }),
     ]);
     let check = |preview: &mut Preview, look: &Look| {
@@ -620,7 +632,11 @@ fn a_stack_is_stretched_by_hand_in_many_passes() {
                 (0..9).map(|i| i as f32 / 8.0).map(|y| [(y * 10f32.asinh()).sinh() / 10.0, y]).collect::<Vec<_>>();
             lines(&points)
         } else {
-            Effect::Levels { points: [[0.8 * at, 0.5, 1.0], NO_LEVELS, NO_LEVELS, NO_LEVELS], out: [0.0, 1.0] }
+            Effect::Levels {
+                points: [[0.8 * at, 0.5, 1.0], NO_LEVELS, NO_LEVELS, NO_LEVELS],
+                out: [0.0, 1.0],
+                keep: false,
+            }
         };
         look.layers.push(Layer::new(effect));
         let shown = preview.render(&look, Some(pass));
@@ -692,4 +708,63 @@ fn a_lasso_fills_its_inside() {
     assert_eq!(patch(&full, SKY, 3), patch(&before, SKY, 3));
     let [a, b, c] = [&before, &half, &full].map(|p| grey(patch(p, NEBULA, 3)));
     assert!((b - (a + c) / 2.0).abs() < 0.01, "{a} {b} {c}");
+}
+
+// --------------------------------------------------------------------------------- colour
+
+/// How far a colour is from grey, compared with its brightness.
+fn strength(p: [f32; 3]) -> f32 {
+    let (top, low) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+    (top - low) / top
+}
+
+fn colour(saturation: f32, calm: bool, only: u8) -> Effect {
+    Effect::Colour { saturation, vibrance: 0.0, hue: 0.0, warmth: 0.0, tint: 0.0, calm, only }
+}
+
+#[test]
+fn a_stretch_keeps_the_colours() {
+    let edit = plain(1);
+    let render = |keep: bool| {
+        let bright = Effect::Hyperbolic { amount: 6.0, focus: 2.0, centre: 0.001, low: 0.0, high: 1.0, keep };
+        edit.render(&Look { linear: true, ..with(vec![Layer::new(bright)]) })
+    };
+    let (pale, kept) = (render(false), render(true));
+    let [a, b] = [&pale, &kept].map(|p| patch(p, NEBULA, 6));
+    println!("nebula {a:?} {b:?}");
+    assert!(strength(b) > 1.25 * strength(a));
+    // The brightness is the same, and the dark sky shows no more coloured noise.
+    let light = |p: [f32; 3]| 0.3 * p[0] + 0.5 * p[1] + 0.2 * p[2];
+    assert!((light(a) - light(b)).abs() < 0.03);
+    assert!(strength(patch(&kept, SKY, 6)) < strength(patch(&pale, SKY, 6)) + 0.02);
+}
+
+#[test]
+fn stronger_colours_leave_the_empty_sky_alone() {
+    let edit = plain(1);
+    let render = |layers| edit.render(&with(layers));
+    let (before, all) = (render(vec![]), render(vec![Layer::new(colour(1.0, false, 0))]));
+    let calm = render(vec![Layer::new(colour(1.0, true, 0))]);
+    let rest = |p: &Picture| {
+        let near = |x: usize, y: usize| strength(patch(p, (x, y), 0));
+        (0..200).map(|i| near(SKY.0 + i % 20, SKY.1 + i / 20)).sum::<f32>() / 200.0
+    };
+    println!("sky {:.3} {:.3} {:.3}", rest(&before), rest(&all), rest(&calm));
+    assert!(rest(&calm) < 1.3 * rest(&before) && rest(&all) > 2.0 * rest(&before));
+    let [a, b] = [&before, &calm].map(|p| patch(p, NEBULA, 6));
+    println!("nebula {a:?} {b:?}");
+    assert!(strength(b) > 1.2 * strength(a));
+    assert!((0.3 * (a[0] - b[0]) + 0.5 * (a[1] - b[1]) + 0.2 * (a[2] - b[2])).abs() < 0.01);
+}
+
+#[test]
+fn one_colour_changes_without_the_others() {
+    let edit = plain(1);
+    let at = |layers| patch(&edit.render(&with(layers)), NEBULA, 6);
+    let before = at(vec![]);
+    // The nebula of the test picture is red.
+    assert!(strength(at(vec![Layer::new(colour(-1.0, true, 1))])) < 0.5 * strength(before));
+    for other in 3..=5 {
+        assert_eq!(at(vec![Layer::new(colour(1.0, true, other))]), before, "colour {other}");
+    }
 }
