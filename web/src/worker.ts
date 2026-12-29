@@ -154,7 +154,7 @@ async function text(dir: string, name: string): Promise<string | undefined> {
 
 /** Star width now and with the full deblur in pixels, or the reason why the picture cannot be deblurred. */
 /** A place in the picture. `colour` goes from 0 to 1, `at` holds brightness, colour strength and hue in OKLCh. */
-export type Found = { colour: [number, number, number]; at: [number, number, number]; noise: number; grey: boolean; uneven: boolean; white: boolean };
+export type Found = { colour: [number, number, number]; at: [number, number, number]; noise: number; light: number; grey: boolean; white: boolean };
 export type StarShape = { centre: number; goal: number; stars: number } | string;
 
 export type Finished = { master: string; preview: string; width: number; height: number };

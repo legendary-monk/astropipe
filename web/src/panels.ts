@@ -11,9 +11,9 @@ import { histogram, lost, quantile, surface } from "./charts";
 import { askName, button, choice as list, draggable, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import { icon } from "./icons";
 import type { Icon } from "./icons";
-import { ACTIONS, AREAS, BLENDS, KINDS, NOISY, PICKED, isPainted, isPass } from "./layers";
-import type { Area, Blend, Effect, Kind, Layer, Mask } from "./layers";
-import { readout, rgbOf } from "./oklch";
+import { ACTIONS, AREAS, BLENDS, KINDS, NOISY, PICKED, circleOf, isGrey, isPainted, isPass } from "./layers";
+import type { Area, Blend, Effect, Kind, Layer, Lch, Mask, Picked, Stroke } from "./layers";
+import { along, changed, nameOf, readout, rgbOf } from "./oklch";
 import { forget, save, saved } from "./presets";
 import type { Settings } from "./store";
 import type { Studio } from "./studio";
@@ -48,11 +48,14 @@ export const thumb = (stage: number) => {
 export function summary({ blend, opacity, mask, effect }: Layer): string {
   const words = [
     isPass(effect) ? describe(effect) : "",
-    effect.kind === "picked" ? (["saturation", "brightness", "hue"] as const).filter((k) => effect[k]).map((k) => `${KINDS.picked.fields!.find((f) => f.key === k)!.label} ${effect[k] > 0 ? "+" : "\u2212"}${Math.abs(Math.round(effect[k] * (k === "hue" ? 1 : 100)))}`).join(", ") || "not changed yet" : "",
+    effect.kind === "picked" || effect.kind === "point" ? KINDS.point.fields!.filter((f) => read(effect, f.key)).map((f) => {
+      const v = Math.round((read(effect, f.key) as number) * (f.unit ?? 100));
+      return `${f.label} ${v > 0 ? "+" : "\u2212"}${Math.abs(v)}`;
+    }).join(", ") || "not changed yet" : "",
     blend === "normal" ? "" : BLENDS.find(([v]) => v === blend)![1],
     opacity === 1 ? "" : `${Math.round(opacity * 100)} %`,
     mask.area === "all" && !mask.invert ? "" : `${mask.invert ? "Not: " : ""}${AREAS.find(([v]) => v === mask.area)![1]}`,
-    isPainted(mask) ? "painted" : mask.strokes.length ? "not painted yet" : "",
+    effect.kind === "point" ? "" : isPainted(mask) ? "painted" : mask.strokes.length ? "not painted yet" : "",
   ].filter(Boolean);
   return words.join(", ") || "Normal, 100 %";
 }
@@ -72,7 +75,7 @@ function write(effect: Effect, key: string, value: unknown): Effect {
 export function layersPanel(s: Studio): Panel {
   const { model } = s;
   const all = () => (model.touched ? model.live() : model.look).layers;
-  const add = button({ icon: "plus", text: "Add layer" }, () => menu(add, row("kinds", menuItem({ icon: "pick", text: KINDS.picked.label }, () => s.use("pick")), ...Object.entries(KINDS).filter(([kind]) => !PICKED.includes(kind as Kind)).map(([kind, { label }]) =>
+  const add = button({ icon: "plus", text: "Add layer" }, () => menu(add, row("kinds", menuItem({ icon: "pick", text: KINDS.picked.label }, () => s.use("pick")), menuItem({ icon: "point", text: KINDS.point.label }, () => s.use("point")), ...Object.entries(KINDS).filter(([kind]) => !PICKED.includes(kind as Kind)).map(([kind, { label }]) =>
     menuItem({ icon: kind as Icon, text: label }, () => s.addLayer(kind as Kind))))));
   const list = element("ol", { className: "ls", ariaLabel: "Layers, top layer first" });
   const editor = row("two");
@@ -141,6 +144,11 @@ export function layersPanel(s: Studio): Panel {
   };
 }
 
+/** Radius of the smallest circle, as a share of the longer side. */
+export const LEAST_CIRCLE = 0.01;
+const isWhite = ([l, c]: Lch) => l > 0.985 && c < 0.01;
+const note = (id: string, textContent: string) => element("p", { id, className: "note", textContent });
+
 function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => void)[]): HTMLElement[] {
   const { model } = s, own = () => get()!, at = model.target;
   const { effect, name } = own(), info = KINDS[effect.kind];
@@ -154,14 +162,22 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
   if (isPass(effect)) {
     if (model.draft?.at !== at) left.append(button({ icon: effect.kind, text: `Open in ${info.label}` }, () => s.openPass(at)));
   } else {
-    if (effect.kind === "picked" || effect.kind === "neutral") {
-      const swatch = element("i"), text = element("span");
+    const colour = effect.kind === "picked" || effect.kind === "point";
+    if (colour || effect.kind === "neutral") {
+      const old = element("i"), now = element("i"), name = element("b"), text = element("span");
       sync.push(() => {
-        const { at: lch } = own().effect as typeof effect;
-        swatch.style.background = `rgb(${rgbOf(lch).join(" ")})`;
-        text.textContent = readout(lch);
+        const e = own().effect as typeof effect;
+        old.style.background = `rgb(${rgbOf(e.at).join(" ")})`;
+        if (e.kind !== "neutral") now.style.background = `rgb(${rgbOf(changed(e)).join(" ")})`;
+        name.textContent = nameOf(e.at, e.kind === "neutral" ? 0 : e.noise);
+        text.textContent = readout(e.at);
       });
-      left.append(row("swatch", swatch, text));
+      left.append(row("swatch", old, ...(colour ? [now] : []), element("div", {}, name, text)));
+      if (colour && isWhite(effect.at)) left.append(note("white", "This spot is burnt out to white, so it holds no colour. Brightness can make it darker."));
+      else if (effect.kind === "picked" && isGrey(effect)) {
+        left.append(note("grey", "This spot is almost grey, so Saturation and Hue change it only a little. The two colour sliders below add colour."),
+          button({ text: "Make this area neutral" }, () => s.neutral()));
+      }
     }
     if (info.help) left.append(element("p", { className: "dim", textContent: info.help }));
     for (const p of info.picks ?? []) {
@@ -169,7 +185,9 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
       sync.push(() => (own1.select.value = String(read(own().effect, p.key) ?? 0)));
       left.append(own1.box);
     }
-    for (const f of info.fields ?? []) {
+    // On an upright screen the two halves stand side by side.
+    const half = (i: number) => (colour && i > 2 ? right : left);
+    for (const [i, f] of (info.fields ?? []).entries()) {
       const own1 = slider(`effect-${f.key.replaceAll(".", "-")}`, f, (v, done) => {
         // The tint of the mask would hide the change.
         s.maskShown = false;
@@ -177,17 +195,35 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
         if (!["range", "edge", "light"].includes(f.key)) s.selection = false;
         set({ effect: write(own().effect, f.key, v) }, f.label.toLowerCase(), done);
       });
-      sync.push(() => own1.show(read(own().effect, f.key) as number));
-      left.append(own1.box);
+      const strip = element("i", { className: "strip" });
+      sync.push(() => {
+        own1.show((read(own().effect, f.key) as number | undefined) ?? 0);
+        if (colour) strip.style.background = along(f.key, own().effect as typeof effect) ?? "";
+      });
+      if (colour && along(f.key, effect)) own1.box.append(strip);
+      half(i).append(own1.box);
       // Below the two sliders that need it, so it does not move them under the finger.
       if (effect.kind === "picked" && f.key === "brightness") {
-        const warning = element("p", { id: "noisy", textContent: "This picture is noisy, so the sky can get grainy. Reduce the noise first, then pick the colour again." });
+        const warning = note("noisy", "This picture is noisy, so the sky can get grainy. Reduce the noise first, then pick the colour again.");
         sync.push(() => {
-          const { noise, saturation, brightness } = own().effect as typeof effect;
+          const { noise, saturation, brightness } = own().effect as Picked;
           warning.hidden = noise < NOISY || Math.max(saturation, brightness) <= 0;
         });
         left.append(warning);
       }
+    }
+    if (effect.kind === "point") {
+      const circle = (change: Partial<Stroke>, label: string, done: boolean) => {
+        const { mask } = own(), [first, ...rest] = mask.strokes;
+        if (first) set({ mask: { ...mask, strokes: [{ ...first, ...change }, ...rest] } }, label, done);
+      };
+      const size = slider("circle-size", { label: "Circle size", from: LEAST_CIRCLE, to: 0.7, step: 0.005, unit: 200 }, (v, done) => circle({ r: v }, "size", done));
+      const soft = slider("circle-soft", { label: "Soft edge" }, (v, done) => circle({ soft: v }, "soft edge", done));
+      sync.push(() => {
+        size.show(circleOf(own())?.r ?? 0);
+        soft.show(circleOf(own())?.soft ?? 0);
+      });
+      right.append(size.box, soft.box);
     }
     if (effect.kind === "picked") {
       const seen = toggle("effect-show", "Show selection", (on) => {
@@ -195,7 +231,7 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
         s.update();
       });
       sync.push(() => seen.show(s.selection));
-      left.append(seen.box);
+      right.append(seen.box);
     }
     if (effect.kind === "mono") {
       const input = element("input", { type: "color", id: "effect-colour" });
@@ -205,22 +241,22 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
     }
     for (const w of info.switches ?? []) {
       const own1 = toggle(`effect-${w.key}`, w.label, (on) => set({ effect: write(own().effect, w.key, on) }, w.label.toLowerCase()));
-      sync.push(() => own1.show(read(own().effect, w.key) as boolean));
-      left.append(own1.box);
+      sync.push(() => own1.show(!!read(own().effect, w.key)));
+      half(9).append(own1.box);
     }
   }
 
   const opacity = slider("layer-opacity", { label: "Strength" }, (v, done) => set({ opacity: v }, "strength", done));
   const blend = list("Blend", "layer-blend", BLENDS, (v) => set({ blend: v as Blend }, "blend"));
   const area = list("Acts on", "layer-area", AREAS, (v) => mask({ area: v as Area }, "area"));
-  const invert = toggle("layer-invert", "Everywhere else instead", (on) => mask({ invert: on }, "invert mask"));
+  const invert = toggle("layer-invert", effect.kind === "point" ? "Outside the circle instead" : "Everywhere else instead", (on) => mask({ invert: on }, "invert mask"));
   sync.push(() => {
     const l = own();
     opacity.show(l.opacity);
     [blend.select.value, area.select.value] = [l.blend, l.mask.area];
     invert.show(l.mask.invert);
   });
-  left.append(opacity.box, row("g2", blend.box, area.box));
+  (PICKED.includes(effect.kind) ? right : left).append(opacity.box, row("g2", blend.box, area.box));
 
   const tools = ([["in", "paintIn", "Paint in"], ["out", "paintOut", "Paint out"], ["lasso", "lasso", "Lasso"]] as const).map(([tool, sign, text]) => {
     const b = button({ icon: sign, text }, () => s.use(s.tool === tool ? "hand" : tool));
@@ -286,7 +322,7 @@ export function basePanel(s: Studio): Panel {
       model.settle();
       const { corners: _c, turn: _t, tilt: _a, crop: _r, frame: _f, ...rest } = model.look;
       // Looks serve every picture, so painted masks stay out.
-      save("my looks", label, { ...rest, layers: rest.layers.map((l) => ({ ...l, mask: { ...l.mask, strokes: [] } })) });
+      save("my looks", label, { ...rest, layers: rest.layers.filter((l) => l.effect.kind !== "point").map((l) => ({ ...l, mask: { ...l.mask, strokes: [] } })) });
       s.update();
       say(`Look ${label} saved`);
     }));

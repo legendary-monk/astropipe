@@ -99,7 +99,8 @@ pub(crate) fn lab_of(p: [f32; 3]) -> [f32; 3] {
     lab(p.map(light))
 }
 
-pub(crate) fn lch_of(p: [f32; 3]) -> Lch {
+#[cfg(test)]
+fn lch_of(p: [f32; 3]) -> Lch {
     let [l, a, b] = lab_of(p);
     [l, a.hypot(b), b.atan2(a).to_degrees().rem_euclid(360.0)]
 }
@@ -132,39 +133,74 @@ pub struct Picked {
     pub noise: f32,
     pub saturation: f32,
     pub brightness: f32,
+    /// Pulls brightnesses away from the picked one, or towards it.
+    #[serde(default)]
+    pub contrast: f32,
     /// Degrees.
     pub hue: f32,
+    /// Adds blue or orange. Also grey places take it.
+    #[serde(default)]
+    pub warmth: f32,
+    /// Adds green or magenta.
+    #[serde(default)]
+    pub tint: f32,
     /// Hues up to this many degrees away change fully, and then the change fades over `edge` degrees.
     pub range: f32,
     pub edge: f32,
     /// How much brighter or darker a colour may be.
     pub light: f32,
+    /// For an edit point: changes only colours like the one in its centre, and not all in its circle.
+    #[serde(default)]
+    pub similar: bool,
     /// Shows everything else in grey. Only for the preview.
     #[serde(default)]
     pub show: bool,
 }
 
+/// A colour strength from which the hue decides which colours are alike. The hue of a paler colour is chance, so
+/// there the distance between the colours decides.
+fn hue_counts(strength: f32, noise: f32) -> f32 {
+    smooth((2.0 * noise).max(0.012), (4.0 * noise).max(0.03), strength)
+}
+
+/// Moves a brightness away from `middle`, or towards it. Black stays black and white stays white.
+fn contrast(l: f32, middle: f32, amount: f32) -> f32 {
+    let middle = middle.clamp(0.05, 0.95);
+    let power = amount.exp2();
+    if l < middle {
+        middle * (l.max(0.0) / middle).powf(power)
+    } else {
+        1.0 - (1.0 - middle) * ((1.0 - l).max(0.0) / (1.0 - middle)).powf(power)
+    }
+}
+
 impl Picked {
     /// Without a slider away from its centre nothing changes.
     fn idle(&self) -> bool {
-        [self.saturation, self.brightness, self.hue] == [0.0; 3] && !self.show
+        [self.saturation, self.brightness, self.contrast, self.hue, self.warmth, self.tint] == [0.0; 6] && !self.show
     }
 
     /// The change of one pixel. It also gets the OKLab values of the pixel, and the colour around it without the
     /// noise. The noise turns the hue of single pixels, so the colour around the pixel decides if it belongs to
-    /// the picked one.
-    pub(crate) fn change(&self) -> impl Fn([f32; 3], [f32; 3], [f32; 2]) -> [f32; 3] {
+    /// the picked one. With `all`, every colour belongs to it.
+    pub(crate) fn change(&self, all: bool) -> impl Fn([f32; 3], [f32; 3], [f32; 2]) -> [f32; 3] + use<> {
         let (own, idle) = (*self, self.idle());
         let [at_l, at_c, at_h] = own.at;
         let (at_sin, at_cos) = at_h.to_radians().sin_cos();
         let (sin, cos) = own.hue.to_radians().sin_cos();
         let end = own.range + own.edge.max(0.5);
-        let least = if end < 180.0 { end.to_radians().cos() } else { -2.0 };
         let near = own.light.max(0.01);
-        let (s, up) = (own.saturation.clamp(-1.0, 1.0), own.brightness.clamp(-1.0, 1.0));
+        let one = |v: f32| v.clamp(-1.0, 1.0);
+        let (s, up) = (one(own.saturation), one(own.brightness));
+        let s = if s > 0.0 { 2.0 * s } else { s };
+        // Orange lies at 60 degrees, magenta at 330.
+        let add = [0.045 * one(own.warmth) + 0.078 * one(own.tint), 0.078 * one(own.warmth) - 0.045 * one(own.tint)];
+        let adds = add != [0.0; 2];
         // The picked colour itself always gets the full change.
         let full = (5.0 * own.noise).max(0.036).min(0.9 * at_c);
         let from = (3.5 * own.noise).max(0.02).min(0.55 * at_c);
+        let hues = hue_counts(at_c, own.noise);
+        let alike = 0.006 + 0.0004 * own.range.max(0.0) + own.noise;
         let lights: &[f32] = &LIGHT;
         move |p, [l, a, b], [near_a, near_b]| {
             if idle {
@@ -172,20 +208,43 @@ impl Picked {
             }
             let calm = (near_a * near_a + near_b * near_b).sqrt();
             let grey = || [screen(bright(p.map(light))); 3];
-            let (along, across) = (near_a * at_cos + near_b * at_sin, near_b * at_cos - near_a * at_sin);
-            let far = (l - at_l).abs();
-            if along < calm * least || far >= 1.5 * near {
-                return if own.show { grey() } else { p };
-            }
+            // The share of the change, then the parts of it for more light and for stronger colours.
+            let (w, k, more) = if all {
+                // Only the noise of the sky does not get stronger.
+                (1.0, 1.0, if own.noise > 0.0 { smooth(1.5 * own.noise, 4.0 * own.noise, calm) } else { 1.0 })
+            } else {
+                let far = (l - at_l).abs();
+                if far >= 1.5 * near {
+                    return if own.show { grey() } else { p };
+                }
+                let (along, across) = (near_a * at_cos + near_b * at_sin, near_b * at_cos - near_a * at_sin);
+                let away = (along - at_c).hypot(across);
+                let same = 1.0 - smooth(alike, 2.0 * alike, away);
+                let turned = if hues > 0.0 && same < 1.0 { across.atan2(along).to_degrees().abs() } else { 180.0 };
+                let hue = hues * (1.0 - smooth(own.range, end, turned));
+                let part = hue.max(same);
+                if part <= 0.0 {
+                    return if own.show { grey() } else { p };
+                }
+                // The hue of a grey pixel is chance. Its light must not follow it, or the sky gets grainy.
+                let share = |v: f32| (hue * v).max(same) / part;
+                let level = 1.0 - smooth(near, 1.5 * near, far);
+                (part * level, share(smooth(0.55 * full, full, calm)), share(smooth(from, full, calm)))
+            };
             let old = p.map(|v| look_up(lights, v));
-            let away = across.atan2(along).to_degrees().abs();
-            let w = (1.0 - smooth(own.range, end, away)) * (1.0 - smooth(near, 1.5 * near, far));
-            let s = if s > 0.0 { s * smooth(from, full, calm) } else { s };
-            // The hue of a grey pixel is chance. Its brightness must not follow it, or the sky gets grainy.
-            let k = if up == 0.0 { 0.0 } else { up * smooth(0.55 * full, full, calm) };
-            let new = (l * (1.0 + 0.5 * k)).clamp(0.0, 1.0);
-            let goal = if k == 0.0 { bright(old) } else { bright(from_lab([new, a, b])) };
-            let (a, b) = ((a * cos - b * sin) * (1.0 + s), (a * sin + b * cos) * (1.0 + s));
+            let s = if s > 0.0 { s * more } else { s };
+            let mut new = l;
+            if up != 0.0 || own.contrast != 0.0 {
+                let to = if own.contrast == 0.0 { l } else { contrast(l, at_l, one(own.contrast)) };
+                new = (l + (to * (1.0 + 0.5 * up) - l) * k).clamp(0.0, 1.0);
+            }
+            let goal = if new == l { bright(old) } else { bright(from_lab([new, a, b])) };
+            let (mut a, mut b) = ((a * cos - b * sin) * (1.0 + s), (a * sin + b * cos) * (1.0 + s));
+            if adds {
+                // Dark places take less colour, or they would shine.
+                let k = k * (new * 3.0).min(1.0);
+                (a, b) = (a + add[0] * k, b + add[1] * k);
+            }
             let q = with_brightness(from_lab([new, a, b]), goal);
             let out: [f32; 3] = std::array::from_fn(|i| screen((old[i] + (q[i] - old[i]) * w).clamp(0.0, 1.0)));
             if own.show { std::array::from_fn(|i| out[i] * w + grey()[i] * (1.0 - w)) } else { out }
@@ -214,16 +273,18 @@ impl Neutral {
 /// What the picture shows at a place.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pick {
-    /// Median colour, from 0 to 1.
+    /// The pixel itself, from 0 to 1.
     pub colour: [f32; 3],
+    /// The same pixel without the noise.
     pub at: Lch,
     /// Colour noise of the empty sky.
     pub noise: f32,
-    /// The place has too little colour to tell it from the noise.
+    /// How much brighter or darker a colour may be to change with this one. A grey place must not take the
+    /// whole picture with it.
+    pub light: f32,
+    /// The place has almost no colour.
     pub grey: bool,
-    /// The brightness varies much, so the colour is not sure.
-    pub uneven: bool,
-    /// Burnt out, also around the place.
+    /// Burnt out.
     pub white: bool,
 }
 
@@ -245,35 +306,13 @@ pub(crate) fn sky_noise(level: &[f32], calm: [&[f32]; 2]) -> f32 {
     a.hypot(b)
 }
 
-/// Reads the box of `r` pixels around a place. `get` gives a pixel by its distance from the place, or nothing
-/// outside the picture.
-pub(crate) fn read(r: isize, noise: f32, get: impl Fn(isize, isize) -> Option<[f32; 3]>) -> Pick {
-    let middle = |v: &[[f32; 3]]| [0, 1, 2].map(|c| median(&mut v.iter().map(|p| p[c]).collect::<Vec<_>>()));
-    let top = |p: [f32; 3]| p[0].max(p[1]).max(p[2]);
-    let burnt = |v: &[[f32; 3]]| {
-        v.is_empty() || top(middle(v)) >= 0.99 || v.iter().filter(|p| top(**p) >= 0.99).count() * 10 >= v.len()
-    };
-    let around = |r: isize, from: isize| -> Vec<[f32; 3]> {
-        let places = (-r..=r).flat_map(|y| (-r..=r).map(move |x| (x, y)));
-        places.filter(|(x, y)| x * x + y * y >= from * from).filter_map(|(x, y)| get(x, y)).collect()
-    };
-    let mut all = around(r, 0);
-    let mut white = burnt(&all);
-    if white {
-        // The rim of a star still has its colour.
-        let rim = around(r * 8 / 5, (r * 3 / 5).max(1));
-        white = burnt(&rim);
-        if !white {
-            all = rim;
-        }
-    }
-    let colour = if all.is_empty() { [0.0; 3] } else { middle(&all) };
-    let mut level: Vec<f32> = all.iter().map(|p| bright(*p)).collect();
-    level.sort_by(f32::total_cmp);
-    let share = |q: f32| level.get((level.len().saturating_sub(1) as f32 * q) as usize).copied().unwrap_or(0.0);
-    let at = lch_of(colour);
-    let grey = at[1] < (3.0 * noise).max(0.02);
-    Pick { colour, at, noise, grey, uneven: share(0.9) - share(0.1) > 0.08, white }
+/// Reads one pixel. `near` is its colour without the noise.
+pub(crate) fn read(colour: [f32; 3], near: [f32; 2], noise: f32) -> Pick {
+    let [a, b] = near;
+    let at = [lab_of(colour)[0], a.hypot(b), b.atan2(a).to_degrees().rem_euclid(360.0)];
+    let hues = hue_counts(at[1], noise);
+    let white = colour.iter().all(|v| *v >= 0.985);
+    Pick { colour, at, noise, light: 0.12 + 0.38 * hues, grey: hues < 0.5 && !white, white }
 }
 
 #[cfg(test)]
@@ -288,10 +327,14 @@ mod tests {
             noise: 0.004,
             saturation: 0.0,
             brightness: 0.0,
+            contrast: 0.0,
             hue: 0.0,
+            warmth: 0.0,
+            tint: 0.0,
             range: 12.0,
             edge: 18.0,
             light: 0.35 * at[0] + 0.03,
+            similar: false,
             show: false,
         }
     }
@@ -320,15 +363,15 @@ mod tests {
         let own = picked(lch_of(RED));
         let calm = own.at[1];
         // Without an amount nothing changes.
-        assert_eq!(own.change()(RED, lab_of(RED), near(RED)), RED);
-        let grey = Picked { saturation: -1.0, ..own }.change()(RED, lab_of(RED), near(RED));
+        assert_eq!(own.change(false)(RED, lab_of(RED), near(RED)), RED);
+        let grey = Picked { saturation: -1.0, ..own }.change(false)(RED, lab_of(RED), near(RED));
         assert!(lch_of(grey)[1] < 0.02 * calm && (glow(grey) / glow(RED) - 1.0).abs() < 0.01, "{grey:?}");
         // Other hues, 60 degrees away and more.
         for other in [[0.30, 0.42, 0.25], [0.25, 0.33, 0.50], [0.45, 0.28, 0.48]] {
             let away = (lch_of(other)[2] - own.at[2] + 180.0).rem_euclid(360.0) - 180.0;
             assert!(away.abs() > 45.0, "{away}");
             let strong = Picked { saturation: -1.0, brightness: 1.0, hue: 30.0, ..own };
-            assert_eq!(strong.change()(other, lab_of(other), near(other)), other);
+            assert_eq!(strong.change(false)(other, lab_of(other), near(other)), other);
         }
     }
 
@@ -336,7 +379,7 @@ mod tests {
     fn only_the_brightness_slider_changes_the_brightness() {
         let own = picked(lch_of(RED));
         for (saturation, hue) in [(1.0, 0.0), (-0.5, 0.0), (0.0, 30.0), (0.7, -30.0)] {
-            let q = Picked { saturation, hue, ..own }.change()(RED, lab_of(RED), near(RED));
+            let q = Picked { saturation, hue, ..own }.change(false)(RED, lab_of(RED), near(RED));
             assert!((glow(q) / glow(RED) - 1.0).abs() < 0.01, "{q:?}");
             let [_, c, h] = lch_of(q);
             println!(
@@ -351,39 +394,65 @@ mod tests {
         // A selection without soft edges still gives a colour, inside and outside.
         for (edge, light) in [(0.0, 0.0), (0.0, 0.5), (180.0, 0.0)] {
             let sharp = Picked { saturation: -1.0, edge, light, ..own };
-            let sharp = sharp.change();
+            let sharp = sharp.change(false);
             for p in [RED, [0.30, 0.42, 0.25], [0.0; 3], [1.0; 3]] {
                 assert!(sharp(p, lab_of(p), near(p)).iter().all(|v| (0.0..=1.0).contains(v)), "{edge} {light} {p:?}");
             }
             assert!(lch_of(sharp(RED, lab_of(RED), near(RED)))[1] < 0.02 * own.at[1]);
         }
-        let up = Picked { brightness: 1.0, ..own }.change()(RED, lab_of(RED), near(RED));
-        let down = Picked { brightness: -1.0, ..own }.change()(RED, lab_of(RED), near(RED));
+        let up = Picked { brightness: 1.0, ..own }.change(false)(RED, lab_of(RED), near(RED));
+        let down = Picked { brightness: -1.0, ..own }.change(false)(RED, lab_of(RED), near(RED));
         assert!(glow(up) > 2.0 * glow(RED) && glow(down) < 0.4 * glow(RED));
         // A grey pixel of the sky with the same hue by chance keeps its light.
         let sky = [0.19, 0.17, 0.168];
-        let same = Picked { brightness: 1.0, light: 0.5, ..own }.change()(sky, lab_of(sky), near(sky).map(|v| 0.3 * v));
+        let same =
+            Picked { brightness: 1.0, light: 0.5, ..own }.change(false)(sky, lab_of(sky), near(sky).map(|v| 0.3 * v));
         assert!(sky.iter().zip(same).all(|(a, b)| (a - b).abs() < 1e-3), "{same:?}");
     }
 
     #[test]
-    fn a_tap_says_what_it_found() {
-        let flat = |p: [f32; 3]| read(5, 0.004, move |_, _| Some(p));
-        // The dim sky of a real picture: too little colour, but no dead end.
-        let sky = flat([49.0 / 255.0, 40.0 / 255.0, 45.0 / 255.0]);
-        assert!(sky.grey && !sky.white, "{sky:?}");
-        assert!(!flat(RED).grey);
-        // A white star with a blue rim gives the colour of the rim.
-        let star = read(5, 0.004, |x, y| Some(if x * x + y * y < 9 { [1.0; 3] } else { [0.3, 0.4, 0.7] }));
-        assert!(!star.white && !star.grey, "{star:?}");
-        assert!(read(5, 0.004, |_, _| Some([1.0; 3])).white);
-        // Beside the edge of the picture.
-        assert!(!read(5, 0.004, |x, y| (x >= 0 && y >= 0).then_some(RED)).grey);
-        assert!(read(5, 0.004, |_, _| None).white);
-        let neutral = Neutral { at: sky.at, amount: 0.8, light: 0.08 };
-        let p = neutral.change(sky.colour, lab_of(sky.colour), near(sky.colour));
-        assert!(lch_of(p)[1] < 0.3 * sky.at[1] && (glow(p) / glow(sky.colour) - 1.0).abs() < 0.01);
-        let q = neutral.change(RED, lab_of(RED), near(RED));
-        assert_eq!(q, RED);
+    fn every_place_gives_something_to_edit() {
+        // The dim sky of a real picture, a pure grey, a burnt star, and black.
+        let sky = [49.0, 40.0, 45.0].map(|v| v / 255.0);
+        for p in [sky, [0.3; 3], [1.0; 3], [0.02; 3], RED] {
+            let found = read(p, near(p), 0.004);
+            assert_eq!(found.white, p == [1.0; 3]);
+            assert_eq!(found.grey, p != RED && !found.white, "{found:?}");
+            let own = Picked { light: found.light, noise: 0.004, ..picked(found.at) };
+            let apart = |q: [f32; 3]| p.iter().zip(q).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            let dark = Picked { brightness: -1.0, ..own }.change(false)(p, lab_of(p), near(p));
+            assert!(apart(dark) > 0.3 * p[0], "{p:?} {dark:?}");
+            if p[0] < 1.0 && p[0] > 0.1 {
+                for (warmth, tint) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    let q = Picked { warmth, tint, ..own }.change(false)(p, lab_of(p), near(p));
+                    assert!(apart(q) > 0.03, "{warmth} {tint}: {p:?} {q:?}");
+                    assert!((glow(q) / glow(p) - 1.0).abs() < 0.02, "{q:?}");
+                }
+            }
+        }
+        // A grey pick leaves the nebula alone, although its hue by chance is the same.
+        let own = Picked { warmth: 1.0, light: 0.5, ..picked([0.3, 0.004, lch_of(RED)[2]]) };
+        assert_eq!(own.change(false)(RED, lab_of(RED), near(RED)), RED);
+        // An edit point changes every colour.
+        assert_ne!(own.change(true)(RED, lab_of(RED), near(RED)), RED);
+    }
+
+    #[test]
+    fn contrast_turns_around_the_picked_brightness() {
+        for amount in [-1.0, 0.5, 1.0] {
+            assert!((contrast(0.4, 0.4, amount) - 0.4).abs() < 1e-5);
+            assert!(contrast(0.0, 0.4, amount).abs() < 1e-5 && (contrast(1.0, 0.4, amount) - 1.0).abs() < 1e-5);
+            assert_eq!(contrast(0.6, 0.4, amount) > 0.6, amount > 0.0);
+            assert_eq!(contrast(0.2, 0.4, amount) < 0.2, amount > 0.0);
+        }
+    }
+
+    #[test]
+    fn neutral_takes_only_the_colour_of_the_sky() {
+        let sky = [49.0, 40.0, 45.0].map(|v| v / 255.0);
+        let neutral = Neutral { at: lch_of(sky), amount: 0.8, light: 0.08 };
+        let p = neutral.change(sky, lab_of(sky), near(sky));
+        assert!(lch_of(p)[1] < 0.3 * neutral.at[1] && (glow(p) / glow(sky) - 1.0).abs() < 0.01);
+        assert_eq!(neutral.change(RED, lab_of(RED), near(RED)), RED);
     }
 }

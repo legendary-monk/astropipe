@@ -5,12 +5,18 @@ export type Point = [number, number];
 /** Brightness, colour strength, and hue in degrees, as in OKLCh. */
 export type Lch = [number, number, number];
 export type Curves = [Point[], Point[], Point[], Point[]];
+/** `at` is the colour, `spot` its place in the picture before turns and crop. */
+export type Picked = {
+  at: Lch; spot?: Point; noise: number; saturation: number; brightness: number; contrast: number; hue: number; warmth: number; tint: number;
+  range: number; edge: number; light: number; similar?: boolean; show?: boolean;
+};
 export type Effect =
   | { kind: "curves"; points: Curves; keep?: boolean }
   | { kind: "levels"; points: Levels[]; out: [number, number]; keep?: boolean }
   | { kind: "hyperbolic"; amount: number; focus: number; centre: number; low: number; high: number; keep?: boolean }
   | { kind: "colour"; saturation: number; vibrance: number; hue: number; warmth: number; tint: number; calm?: boolean; only?: number }
-  | { kind: "picked"; at: Lch; noise: number; saturation: number; brightness: number; hue: number; range: number; edge: number; light: number; show?: boolean }
+  | ({ kind: "picked" } & Picked)
+  | ({ kind: "point" } & Picked)
   | { kind: "neutral"; at: Lch; amount: number; light: number }
   | { kind: "mixer"; rows: [number, number, number][] }
   | { kind: "mono"; mix: [number, number, number]; colour: [number, number, number]; negative: boolean }
@@ -24,10 +30,13 @@ export type Effect =
   | { kind: "core"; amount: number; contrast: number }
   | { kind: "spikes"; length: number; width: number; rays: number; angle: number; count: number };
 /** Layers that start with a tap on the picture. */
-export const PICKED: Effect["kind"][] = ["picked", "neutral"];
+export const PICKED: Effect["kind"][] = ["picked", "neutral", "point"];
 /** Colour noise of the sky from which a stronger or brighter colour makes it grainy. Clean stacks have less than 0.002. */
 export const NOISY = 0.007;
-export const pickedColour = (at: Lch, noise: number): Effect => ({ kind: "picked", at, noise, saturation: 0, brightness: 0, hue: 0, range: 12, edge: 18, light: Math.round(35 * at[0] + 3) / 100 });
+/** From a tap: the colour, its place, the noise of the sky, and how much brighter or darker a colour may be. */
+export const pickedColour = (at: Lch, noise: number, light: number, spot?: Point): Picked => ({ at, noise, light, ...(spot ? { spot } : {}), saturation: 0, brightness: 0, contrast: 0, hue: 0, warmth: 0, tint: 0, range: 25, edge: 20 });
+/** Below this strength a colour looks grey, and its hue is chance. */
+export const isGrey = ({ at, noise }: { at: Lch; noise: number }) => at[1] < Math.max(0.021, 3 * noise);
 export const neutralArea = (at: Lch): Effect => ({ kind: "neutral", at, amount: 0.8, light: 0.08 });
 export type Kind = Effect["kind"];
 export type Blend = "normal" | "lighten" | "darken" | "screen" | "multiply" | "overlay" | "light" | "colour";
@@ -36,6 +45,8 @@ export type Area = "all" | "stars" | "giants" | "nebula" | "sky" | "bright";
 export type Stroke = { r: number; erase: boolean; fill: boolean; strength: number; soft?: number; points: Point[] };
 /** A mask without strokes acts everywhere. This stroke has no points, so a mask with it acts nowhere until the user paints. */
 export const NOTHING: Stroke = { r: 0.01, erase: false, fill: false, strength: 1, points: [] };
+/** The circle of an edit point is a dab of the brush. */
+export const circleOf = (l: Layer | undefined) => (l?.effect.kind === "point" ? l.mask.strokes[0] : undefined);
 export const isPainted = (m: Mask) => m.strokes.some((s) => s.points.length);
 export type Mask = { area: Area; invert: boolean; strokes: Stroke[] };
 export type Layer = { name: string; on: boolean; opacity: number; blend: Blend; mask: Mask; effect: Effect };
@@ -66,6 +77,14 @@ export const isPass = (e: Effect): e is Pass => ["levels", "curves", "hyperbolic
 const both = { from: -1 };
 const colour = (change: Partial<Extract<Effect, { kind: "colour" }>>): Effect => ({ kind: "colour", saturation: 0, vibrance: 0, hue: 0, warmth: 0, tint: 0, calm: true, only: 0, ...change });
 
+/** The sliders of a picked colour and of an edit point, in this order. */
+const TONES: Field[] = [
+  { key: "saturation", label: "Saturation", ...both }, { key: "hue", label: "Hue", from: -180, to: 180, step: 1, unit: 1 },
+  { key: "brightness", label: "Brightness", ...both }, { key: "contrast", label: "Contrast", ...both },
+  { key: "warmth", label: "Blue to orange", ...both }, { key: "tint", label: "Green to magenta", ...both },
+];
+const tones = (...order: string[]) => order.map((label) => TONES.find((f) => f.label === label)!);
+
 export const KINDS: Record<Kind, Info> = {
   curves: { label: "Curves", help: "", start: () => ({ kind: "curves", points: straight(), keep: true }) },
   levels: { label: "Levels", help: "", start: () => ({ kind: "levels", points: neutral(), out: [0, 1], keep: true }) },
@@ -92,14 +111,19 @@ export const KINDS: Record<Kind, Info> = {
   },
   picked: {
     label: "Picked colour", help: "",
-    start: () => pickedColour([0.5, 0.1, 30], 0),
+    start: () => ({ kind: "picked", ...pickedColour([0.5, 0.1, 30], 0, 0.5) }),
     fields: [
-      { key: "saturation", label: "Saturation", ...both }, { key: "brightness", label: "Brightness", ...both },
-      { key: "hue", label: "Hue", from: -30, to: 30, step: 1, unit: 1 },
+      ...tones("Saturation", "Hue", "Brightness", "Contrast", "Blue to orange", "Green to magenta"),
       { key: "range", label: "Range", from: 4, to: 90, step: 1, unit: 1, help: "How many similar hues change too." },
       { key: "edge", label: "Soft edge", from: 0, to: 90, step: 1, unit: 1 },
       { key: "light", label: "Lightness width", from: 0, to: 0.5, help: "How much brighter and darker places change too." },
     ],
+  },
+  point: {
+    label: "Edit point", help: "",
+    start: () => ({ kind: "point", ...pickedColour([0.5, 0, 0], 0, 0.5) }),
+    fields: tones("Brightness", "Contrast", "Saturation", "Hue", "Blue to orange", "Green to magenta"),
+    switches: [{ key: "similar", label: "Only colours like the centre" }],
   },
   neutral: {
     label: "Neutral area", help: "This spot is almost grey. Only dim sky near this brightness is neutralised; nebula colour stays protected.",

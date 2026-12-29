@@ -1792,6 +1792,7 @@ impl Preview {
                     | Effect::Mixer { .. }
                     | Effect::Mono { .. }
                     | Effect::Picked(_)
+                    | Effect::Point(_)
                     | Effect::Neutral(_)
             );
             if single && layer.mask.area == Area::All {
@@ -1867,13 +1868,10 @@ impl Preview {
             return None;
         }
         let rgb = self.below(look, look.layers.len());
-        let noise = layers::colour_noise(rgb, w, h, scale);
         let at = |v: f32, n: usize| ((v.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
-        let (x, y) = (at(x, w), at(y, h));
-        Some(pick::read((w.max(h) / 280).max(1) as isize, noise, |dx, dy| {
-            let (x, y) = (x.checked_add_signed(dx).filter(|x| *x < w)?, y.checked_add_signed(dy).filter(|y| *y < h)?);
-            Some([0, 1, 2].map(|c| rgb[c][y * w + x]))
-        }))
+        let i = at(y, h) * w + at(x, w);
+        let (near, noise) = layers::calm_at(rgb, w, h, scale, i);
+        Some(pick::read([0, 1, 2].map(|c| rgb[c][i]), near, noise))
     }
 
     /// Average colour that a layer receives around a position. The position goes from 0 to 1 over

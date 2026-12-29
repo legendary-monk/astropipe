@@ -38,6 +38,9 @@ export class Viewer {
   ratio: number | undefined;
   /** Takes over touches with one finger. Positions go from 0 to 1 over the shown picture. */
   touch: ((phase: Phase, x: number, y: number) => void) | undefined;
+  /** Can take over two fingers. At the start it says so, then it gets the change of their distance. */
+  pinch: ((phase: "start" | "move" | "end", x: number, y: number, factor: number) => boolean) | undefined;
+  private squeezing = false;
 
   constructor(private stage: HTMLElement, private sheet: HTMLElement, private frame: HTMLElement, private hooks: Hooks) {
     new ResizeObserver(() => this.layout()).observe(stage);
@@ -100,9 +103,20 @@ export class Viewer {
     return [l, t, r, b];
   }
 
-  /** Room below the crop frame, so its lower handles stand clear of the zoom buttons. */
+  /** Room below the picture while a tool uses it, so that nothing lies under the zoom buttons. */
   private get foot() {
-    return this.crop ? 44 : 0;
+    if (this.crop) return 44;
+    const { clientWidth: w, clientHeight: h } = this.stage, { w: pw, h: ph } = this.size;
+    const free = (h - Math.min((w - 28) * (ph / pw), h - 28)) / 2;
+    return this.works ? clamp(2 * (48 - free), 0, 48) : 0;
+  }
+
+  private works = false;
+  /** A tool needs every part of the picture. */
+  clear(on: boolean) {
+    if (on === this.works) return;
+    this.works = on;
+    this.layout();
   }
 
   /** Screen pixels for one pixel of the file. */
@@ -133,7 +147,7 @@ export class Viewer {
       left: `${(w - this.fit.w) / 2}px`, top: `${(h - this.foot - this.fit.h) / 2}px`,
       transform: `translate(${this.at.x}px, ${this.at.y}px) scale(${this.zoom})`,
     });
-    this.frame.style.setProperty("--k", String(1 / this.zoom));
+    this.sheet.style.setProperty("--k", String(1 / this.zoom));
     this.sheet.classList.toggle("near", this.scale > 2);
     this.hooks.zoomed(this.scale);
   }
@@ -150,8 +164,12 @@ export class Viewer {
   }
 
   private place(e: PointerEvent): [number, number] {
+    return this.share(e.clientX, e.clientY);
+  }
+
+  private share(x: number, y: number): [number, number] {
     const box = this.sheet.getBoundingClientRect();
-    return [(e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height];
+    return [(x - box.left) / box.width, (y - box.top) / box.height];
   }
 
   private down(e: PointerEvent) {
@@ -171,6 +189,10 @@ export class Viewer {
       // A second finger means zoom, not paint.
       if (this.touching) this.touch?.("cancel", 0, 0);
       this.touching = false;
+      if (this.fingers.size === 2) {
+        const [a, b] = [...this.fingers.values()];
+        this.squeezing = !!this.pinch?.("start", ...this.share((a!.x + b!.x) / 2, (a!.y + b!.y) / 2), 1);
+      }
       return void (this.tapped = 0);
     }
     if (this.touch) {
@@ -212,6 +234,10 @@ export class Viewer {
       this.touch?.(done ? "end" : "cancel", ...this.place(e));
     }
     this.fingers.delete(e.pointerId);
+    if (this.squeezing) {
+      this.squeezing = false;
+      this.pinch?.("end", 0, 0, 1);
+    }
     if (this.fingers.size === 0 && this.two.still && done) {
       if (e.timeStamp - this.two.since < 300) this.hooks.twoTap();
       this.two.still = false;
@@ -233,12 +259,12 @@ export class Viewer {
     if (this.two.still && this.fingers.size > 1) return;
     const other = [...this.fingers].find(([id]) => id !== e.pointerId)?.[1];
     this.fingers.set(e.pointerId, now);
+    const far = (p: { x: number; y: number }) => Math.max(20, Math.hypot(p.x - other!.x, p.y - other!.y));
+    if (other && this.squeezing) return void this.pinch?.("move", 0, 0, far(now) / far(old));
     const share = other ? 0.5 : 1;
     this.at = { x: this.at.x + (now.x - old.x) * share, y: this.at.y + (now.y - old.y) * share };
-    if (other) {
-      const far = (p: { x: number; y: number }) => Math.max(20, Math.hypot(p.x - other.x, p.y - other.y));
-      this.zoomAt(far(now) / far(old), (now.x + other.x) / 2, (now.y + other.y) / 2);
-    } else this.layout();
+    if (other) this.zoomAt(far(now) / far(old), (now.x + other.x) / 2, (now.y + other.y) / 2);
+    else this.layout();
   }
 
   private drawCrop() {

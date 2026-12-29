@@ -791,10 +791,14 @@ fn a_picked_colour_changes_only_its_own_places() {
         noise: found.noise,
         saturation: 0.0,
         brightness: 0.0,
+        contrast: 0.0,
         hue: 0.0,
-        range: 12.0,
-        edge: 18.0,
-        light: 0.35 * found.at[0] + 0.03,
+        warmth: 0.0,
+        tint: 0.0,
+        range: 25.0,
+        edge: 20.0,
+        light: found.light,
+        similar: false,
         show: false,
     };
     let before = preview.render(&base, None).picture;
@@ -839,4 +843,52 @@ fn a_picked_colour_changes_only_its_own_places() {
     let look = with(vec![Layer::new(Effect::Neutral(neutral))]);
     let after = preview.render(&look, None).picture;
     assert!(force(&after, SKY) < 0.004 && (force(&after, tap) - force(&before, tap)).abs() < 0.01);
+}
+
+#[test]
+fn an_edit_point_changes_only_its_circle() {
+    let edit = plain(2);
+    let base = Look::default();
+    let mut preview = Preview::new(edit.reduced(2));
+    let place = |(x, y): (usize, usize)| [x as f32 / W as f32, y as f32 / H as f32];
+    let circle = |at, invert| Mask {
+        area: Area::All,
+        invert,
+        strokes: vec![Stroke { r: 0.1, erase: false, fill: false, strength: 1.0, soft: 0.5, points: vec![place(at)] }],
+    };
+    let before = preview.render(&base, None).picture;
+    let grey_change = |p: &Picture, at| (grey(patch(p, at, 3)) - grey(patch(&before, at, 3))).abs();
+    for at in [NEBULA, SKY] {
+        let [x, y] = place(at);
+        let found = preview.pick(&base, x, y).unwrap();
+        let own = Picked {
+            at: found.at,
+            noise: found.noise,
+            saturation: 0.0,
+            brightness: 0.8,
+            contrast: 0.0,
+            hue: 0.0,
+            warmth: 0.0,
+            tint: 0.0,
+            range: 25.0,
+            edge: 20.0,
+            light: found.light,
+            similar: false,
+            show: false,
+        };
+        let mut layer = Layer { mask: circle(at, false), ..Layer::new(Effect::Point(own)) };
+        // 0.1 of the longer side is 96 pixels.
+        let (inside, outside) = ((at.0 + 30, at.1 - 20), (at.0 + 110, at.1 - 20));
+        let after = preview.render(&with(vec![layer.clone()]), Some(0)).picture;
+        assert!(grey_change(&after, at) > 0.02 && grey_change(&after, inside) > 0.02, "{}", grey_change(&after, at));
+        assert_eq!(patch(&after, outside, 3), patch(&before, outside, 3));
+        // The saved file shows the same.
+        let full = edit.render(&with(vec![layer.clone()]));
+        assert!((grey(patch(&full, (at.0 * 2, at.1 * 2), 6)) - grey(patch(&after, at, 3))).abs() < 0.01);
+        // Everywhere except in the circle.
+        layer.mask = circle(at, true);
+        let after = preview.render(&with(vec![layer]), Some(0)).picture;
+        assert_eq!(patch(&after, at, 3), patch(&before, at, 3));
+        assert!(grey_change(&after, outside) > 0.01);
+    }
 }

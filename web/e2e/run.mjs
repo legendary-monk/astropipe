@@ -361,7 +361,7 @@ async function leftBar(file) {
   await e.tap("Pick colour");
   await touch(x, y);
   await page.locator("#effect-saturation").waitFor();
-  assert.match(await page.locator(".swatch").textContent(), /^R \d+ G \d+ B \d+ . Hue \d+. . Colour 0\.\d{3}$/);
+  assert.match(await page.locator(".swatch").textContent(), /^[A-Z][a-z ]+, hue \d+\u00b0R \d+ G \d+ B \d+$/);
   assert.equal(await e.pixels(), start, "the layer waits for a slider");
   const before = await red(x, y);
   await page.locator("#effect-saturation").fill("-1");
@@ -369,12 +369,24 @@ async function leftBar(file) {
   await e.fits();
   await shot(page, "tablet-picked");
   const reduced = await e.pixels();
+  // Hue gives the place another colour, with the same strength.
+  await page.locator("#effect-saturation").fill("0");
+  await page.locator("#effect-hue").fill("120");
+  const greener = (x, y) => e.read((d, w, h, x, y) => {
+    const at = (Math.round(y * h) * w + Math.round(x * w)) * 4;
+    return d[at + 1] - d[at];
+  }, x, y);
+  assert(await greener(x, y) > 5, `green after the turn: ${await greener(x, y)}`);
+  await shot(page, "tablet-hue");
+  await page.locator("#effect-hue").fill("0");
+  await page.locator("#effect-saturation").fill("-1");
+  assert.equal(await e.pixels(), reduced);
   await page.locator("#effect-show").check();
   assert.notEqual(await e.pixels(), reduced);
   await e.tap("Done");
   assert.equal(await e.pixels(), reduced, "the selection is only a view");
   // A tap that nobody uses leaves no layer.
-  await e.go("Undo");
+  while (await page.getByRole("button", { name: /^Undo ./ }).isEnabled().catch(() => false)) await e.go("Undo");
   assert.equal(await e.pixels(), start);
   await e.tap("Pick colour");
   await touch(x, y);
@@ -398,10 +410,65 @@ async function leftBar(file) {
   await e.tap("Pick colour");
   await touch(dull[1], dull[2]);
   await visible(page, "This spot is almost grey");
+  await page.locator("#effect-warmth").fill("1");
+  assert((await red(dull[1], dull[2])) > 5, `colour on grey: ${await red(dull[1], dull[2])}`);
   await e.fits();
   await e.tap("Make this area neutral");
   await e.idle();
   assert.deepEqual(await e.passes(), ["Automatic base", "1. Neutral area"]);
+  await e.tap("Done");
+  while (await page.getByRole("button", { name: /^Undo ./ }).isEnabled().catch(() => false)) await e.go("Undo");
+  assert.equal(await e.pixels(), start);
+
+  // An edit point changes only its circle. It can move and change its size, also with two fingers.
+  const light = (x, y) => e.read((d, w, h, x, y) => {
+    let sum = 0;
+    for (let j = -4; j <= 4; j++) for (let i = -4; i <= 4; i++) sum += d[((Math.round(y * h) + j) * w + Math.round(x * w) + i) * 4 + 1];
+    return sum / 81;
+  }, x, y);
+  const [mid, side, new_] = [await light(0.5, 0.5), await light(0.8, 0.5), await light(0.7, 0.6)];
+  await e.tap("Edit point");
+  await touch(0.5, 0.5);
+  await page.locator("#circle-size").waitFor();
+  await page.locator("#effect-brightness").fill("1");
+  assert(await light(0.5, 0.5) > mid + 3, `${mid} to ${await light(0.5, 0.5)}`);
+  assert.equal(await light(0.8, 0.5), side);
+  await e.fits();
+  await shot(page, "tablet-edit-point");
+  const cdp = await page.context().newCDPSession(page);
+  const fingers = (type, points) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+  const centre = async (what) => {
+    const b = await page.locator(`#points ${what}`).boundingBox();
+    return [b.x + b.width / 2, b.y + b.height / 2];
+  };
+  const wide = async () => (await page.locator("#points .circle").boundingBox()).width;
+  const view = await page.locator("#view").boundingBox();
+  const [px, py] = await centre(".pin.on");
+  await fingers("touchStart", [[px, py]]);
+  for (let i = 1; i <= 8; i++) await fingers("touchMove", [[px + (0.2 * view.width * i) / 8, py + (0.1 * view.height * i) / 8]]);
+  await fingers("touchEnd", []);
+  await page.waitForTimeout(300);
+  await e.idle();
+  assert.equal(await light(0.5, 0.5), mid);
+  assert(await light(0.7, 0.6) > new_ + 3);
+  const [size, zoomed] = [await wide(), await page.locator("#zoom").textContent()], [qx, qy] = await centre(".pin.on");
+  const pair = (far) => [[qx - far, qy], [qx + far, qy]];
+  await fingers("touchStart", [pair(30)[0]]);
+  await fingers("touchStart", pair(30));
+  for (let i = 1; i <= 8; i++) await fingers("touchMove", pair(30 + 4 * i));
+  await fingers("touchEnd", []);
+  await e.idle();
+  assert(await wide() > 1.6 * size, `circle ${size} to ${await wide()}`);
+  assert.equal(await page.locator("#zoom").textContent(), zoomed);
+  const large = await wide(), [gx, gy] = await centre(".grip");
+  await fingers("touchStart", [[gx, gy]]);
+  for (let i = 1; i <= 5; i++) await fingers("touchMove", [[gx - 6 * i, gy - 6 * i]]);
+  await fingers("touchEnd", []);
+  await e.idle();
+  assert(Math.abs(large - (await wide()) - 2 * 30 * Math.SQRT2) < 8, `circle ${large} to ${await wide()}`);
+  await e.tap("Delete point");
+  await e.idle();
+  assert.equal(await e.pixels(), start);
   await e.tap("Done");
   // Fit and 100 %.
   await e.tap("Fit / 100 %");
