@@ -1,113 +1,69 @@
+<div align="center">
+
+<img src="docs/images/orion.jpg" alt="The Orion Nebula in red and blue, with a bright white core, stacked and edited with astro-pipe" width="100%">
+
 # astro-pipe
 
-Stacking and editing for astrophotography in one app: from the photos of a night to the finished picture. It runs in the browser of a phone or computer; photos are never uploaded.
+**From a night of photos to one finished picture of the sky, in your browser.**
 
-Web app: https://astro-pipe.vercel.app. Install it from the browser menu to use it without a network.
+[![Licence: GPL v3 or later](https://img.shields.io/badge/licence-GPL--3.0--or--later-e5484d)](LICENSE)
+[![CI](https://github.com/legendary-monk/astro-pipe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/legendary-monk/astro-pipe/actions/workflows/ci.yml)
+[![Web app](https://img.shields.io/badge/web_app-open-3e63dd)](https://astro-pipe.vercel.app)
 
-Status: early version. Tests use synthetic photos and four real sessions, none of them from a phone.
+[**Open the app**](https://astro-pipe.vercel.app) · [Guide](docs/guide.md) · [How it works](docs/stacking.md) · [Measurements](bench/README.md)
 
-## Use
+</div>
 
-1. The start page has two ways. "Stack photos" opens the stacker: select all photos of one session (RAW, FITS, TIFF or JPEG). "Edit a picture" opens one picture in the editor: JPEG, PNG, TIFF, FITS or RAW (DNG). A stack in TIFF or FITS keeps the most detail.
-2. After a stack, compare the picture with one of its photos. Then continue in the editor, or download a TIFF: 16-bit and ready to view, or 32-bit linear for other programs. The editor gets the full 32-bit stack without a file.
-3. Choose "Stretch by hand" for a dark stack, or start from an automatic look.
-4. Make passes until the picture is right. Then use layers, actions and crop.
-5. Save as JPEG, 16-bit TIFF, or as unedited 32-bit TIFF or FITS for other programs.
+*Orion Nebula, 130 photos of 30 seconds, stacked and edited with astro-pipe. Raw photos: [Tom Davenport](https://doi.org/10.5281/zenodo.25019600), CC BY 4.0.*
 
-The editor is designed for a tablet and a desktop browser. It also works on a phone.
+One photo of the night sky is mostly noise. astro-pipe finds the stars in all your photos, lines them up, leaves out the bad data, and adds up the light. Then it helps you bring out what is hidden in the result.
 
-### Stacking
+- **Private.** Your photos stay on your device. There is no upload and no account.
+- **Nothing to install.** It runs on a computer, a tablet or a phone. Install it from the browser menu to use it without a network.
+- **Honest.** No generative AI. The app draws no stars and no nebulae that your camera did not record. The few decorative effects say that they are decoration.
+- **Free and open.** GPL-3.0-or-later.
 
-| Result | Use |
+## Start
+
+1. Open [astro-pipe.vercel.app](https://astro-pipe.vercel.app).
+2. Press "Stack photos" and choose all photos of one session: RAW, FITS, TIFF or JPEG. Dark, flat and bias photos are optional.
+3. Watch the picture grow while the app stacks.
+4. Edit the result, then save it as JPEG, TIFF or FITS.
+
+You already have a stack from another program? Press "Edit a picture" and go directly to the editor.
+
+## What it does
+
+| | |
 |---|---|
-| Automatic | Finds out if the photos show a landscape |
-| Sky | Milky Way, nebulae, galaxies, star clusters |
-| Sky and landscape | Both sharp, without a hand-made mask. Paint a line to correct the border |
-| Star trails | Lines without gaps above a sharp landscape, with an optional comet effect |
+| **Sky** | Milky Way, nebulae, galaxies and star clusters. Satellites, clouds and bad photos are found and left out |
+| **Sky and landscape** | Both are sharp, without a mask made by hand |
+| **Star trails** | Lines without gaps above a sharp landscape |
+| **Comets** | Mark the comet in two photos. The comet and the stars are both sharp |
+| **Star map** | Finds the place of your picture in the sky without a network, and draws constellations and names |
+| **Editing** | Stretch in small passes with a live histogram, layers that you can change at any time, and tools made for the night sky |
 
-No settings are necessary. While the app works, the picture grows on the screen with the measured values of each photo, the fall of the noise and the path of the stars. After it, a table shows star width, roundness, sky, noise, stars and weight of each photo. There you leave photos out, choose the base photo, and stack again without a new measurement. Exact settings: outlier limits, size (half, full, or double with drizzle), star width and weights.
+The [guide](docs/guide.md) describes every step.
 
-**Dark, flat and bias photos** have their own buttons below "Choose photos". Add them first, because the stack starts when you choose the photos. You can also add or change them later under "Stack again". FITS files of astronomy cameras name their kind, so you can choose or drop the whole folder and the app sorts it. A dark with another ISO is not used, and the flats still count. With bias photos, a dark with another exposure time is adapted. A note tells what was not used, and why.
+## How good is it?
 
-Method and measurements: [docs/stacking.md](docs/stacking.md). Comparison with Siril, DeepSkyStacker, ASTAP and Sequator: [bench/README.md](bench/README.md).
+We measure it against Siril, DeepSkyStacker, ASTAP and Sequator, with the same photos and the best settings that we found. One example, a real night with clouds (star cluster M13, 55 photos):
 
-### Stretch in passes
+| Program | Star signal against noise, higher is better | Time |
+|---|---|---|
+| **astro-pipe** | **166** | **29 s** |
+| Siril 1.4.6 | 141 | 79 s |
+| ASTAP | 124 | 79 s |
+| Sequator 1.6.2 | 117 | 42 s |
+| DeepSkyStacker 6.3.0 | 78 | 96 s |
 
-A faint object needs many small stretches. Each pass works on the result of the pass before it.
+astro-pipe leads here because it leaves out the cloudy photos by itself. When Siril gets the same 37 good photos, both are equal. All tests, also those that we do not win, are in [bench/README.md](bench/README.md).
 
-1. Open Levels, Curves or Hyperbolic. The histogram shows the input of this pass, with zoom into the shadows.
-2. Set the pass. The picture shows the result, and the panel shows how much is lost to black and white.
-3. Press "Apply and next pass". Repeat.
-
-A steep stretch makes colours pale. The switch "Keep the colours" holds them, and it is on at the start. All passes stay in a strip below the picture. Open an old pass to change it; the later passes are calculated again. You can save levels, curves and hyperbolic settings as presets, and a full set of passes and layers as a look for other pictures.
-
-| Pass | Controls |
-|---|---|
-| Levels | Black, midtone, white and output, for all colours or one; sky, grey and white picker; automatic |
-| Curves | Points with typed values, arcsinh presets, one curve per colour |
-| Hyperbolic | Generalised hyperbolic stretch: strength, centre, and protection for shadows and highlights |
-
-### Tools for astrophotography
-
-| Tool | Why a general photo editor does not have it |
-|---|---|
-| Light pollution removal | Fits the sky glow and ignores nebulae |
-| Dark corner repair | Learns the lens loss from the sky, without flat frames |
-| Colour | Balanced on the average star, not on grey objects |
-| Faint detail | Curve that lifts nebulae and keeps star colours |
-| Histogram | Black point, midtone and white point per colour, on 32-bit values, with zoom into the shadows |
-| Nebula contrast, bright cores | Work between the stars, so stars get no dark rings |
-| Star size, star brightness | Act on stars only; zero brightness removes them |
-| Landscape brightness | Acts on the ground only |
-| Layers | Masks that find stars, nebulae or empty sky by themselves |
-
-Nothing is invented: there is no generative AI. Two tools are decoration and say so: the star spikes layer draws rays, and star glow adds halos.
-
-### Layers
-
-Each pass is a layer. A layer changes the picture below it and stays open to change. It has a strength, a blend mode and a mask. The mask acts on everything, stars, bright stars, nebulae, empty sky or bright areas. You can also paint it with a brush or draw it with the lasso.
-
-| Group | Layers |
-|---|---|
-| Light and colour | Levels, curves, hyperbolic, colour, channel mixer, single colour |
-| Clean | Gradient removal, noise and colour blotches, banding, blue halos |
-| Nebula | Nebula (lifts, sharpens and colours it without the stars), bright core |
-| Shape | Sharpen or soften, stars (size, light, colour), star spikes |
-
-The colour layer changes all colours or only one, such as the reds of a nebula, and leaves the noise of the empty sky alone.
-
-Actions add ready-made layers, such as "Enhance nebulae, reduce stars" or "Hydrogen (Ha) false colour". The history returns to any step, and a snapshot keeps a state by name.
-
-Limits of this version: one picture at a time, so no exposure blending and no colour picture from separate filter files. The editor works on a small copy and shows the real pixels of the picture when you zoom in. Pictures above 26 megapixels are reduced.
-
-More tools after the first stack:
-
-| Tool | What it does |
-|---|---|
-| Follow a comet | You mark the comet in two photos. The comet and the stars are both sharp |
-| Aligned photos | Saves each photo with the same position and brightness, for a time-lapse |
-| Star map | Finds the place of the picture in the sky without a network, and draws constellations, names, nebulae and a grid |
-| Deblur | Makes stars smaller and rounder, from their measured shape. No neural network |
-| Star glow | Decoration: a soft halo around bright stars |
-
-Stacking needs up to 2 GB of free storage for 12 MP photos.
-
-## Layout
-
-| Path | Content |
-|---|---|
-| `core/` | Opening, stacking and editing (Rust, no I/O) |
-| `cli/` | Command-line tool |
-| `synth/` | Synthetic star frames with known truth, for tests |
-| `wasm/` | Browser bindings |
-| `web/` | Web app |
-| `lab/` | Scores of the stacker against the exact scene |
-| `bench/` | Comparison with other programs |
-| `docs/` | Method and literature study |
+**Status:** early version. It is tested with synthetic photos and a small number of real sessions. Please [report](https://github.com/legendary-monk/astro-pipe/issues) what goes wrong.
 
 ## Build
 
-Requires Rust and Node 22.
+You need Rust and Node 22.
 
 ```sh
 cargo test --workspace      # tests
@@ -123,3 +79,31 @@ cargo run --release -p astro-pipe -- FOLDER_OR_FILES... -o result
 ```
 
 Writes `result.jpg`, `result.tif` (16-bit), `result.fits` and `result-linear.tif` (linear stack, 32-bit). `--help` lists the options. `--follow PHOTO:X,Y PHOTO:X,Y` follows a comet that you mark in two photos. `--aligned FOLDER` writes each photo with the same position and look, for a time-lapse. `--map` finds the place on the sky and writes `result-map.json` with constellations, stars and nebulae ([docs/starmap.md](docs/starmap.md)).
+
+## Layout
+
+| Path | Content |
+|---|---|
+| `core/` | Opening, stacking and editing (Rust, no I/O) |
+| `cli/` | Command-line tool |
+| `synth/` | Synthetic star frames with known truth, for tests |
+| `wasm/` | Browser bindings |
+| `web/` | Web app |
+| `lab/` | Scores of the stacker against the exact scene |
+| `bench/` | Comparison with other programs |
+| `docs/` | Guide, method and literature study |
+
+## Licence and credits
+
+astro-pipe is free software: you can use, study, change and share it under the [GNU General Public License](LICENSE), version 3 or any later version. If you share a changed version, share its source under the same licence. There is no warranty.
+
+Some parts have their own licence:
+
+| Part | Source | Licence |
+|---|---|---|
+| Star map data | d3-celestial by Olaf Frohn, OpenNGC by Mattia Verga | BSD 3-Clause and CC BY-SA 4.0, see [NOTICE.md](core/src/starmap/data/NOTICE.md) |
+| RAW decoder | [rawler](https://crates.io/crates/rawler) | LGPL-2.1 |
+| Font of the web app | [National Park](https://github.com/benhoepner/National-Park) | [SIL Open Font License 1.1](web/public/font-licence.txt) |
+| Picture of the Orion Nebula | Raw photos by Tom Davenport, ["OriginStack sample session"](https://doi.org/10.5281/zenodo.25019600). Changes: stacked, edited, cut and made smaller | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+
+`Cargo.lock` and `web/package-lock.json` list all other libraries.
