@@ -11,8 +11,9 @@ import { histogram, lost, quantile, surface } from "./charts";
 import { askName, button, choice as list, draggable, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import { icon } from "./icons";
 import type { Icon } from "./icons";
-import { ACTIONS, AREAS, BLENDS, KINDS, isPass } from "./layers";
+import { ACTIONS, AREAS, BLENDS, KINDS, PICKED, isPainted, isPass } from "./layers";
 import type { Area, Blend, Effect, Kind, Layer, Mask } from "./layers";
+import { readout, rgbOf } from "./oklch";
 import { forget, save, saved } from "./presets";
 import type { Settings } from "./store";
 import type { Studio } from "./studio";
@@ -47,10 +48,11 @@ export const thumb = (stage: number) => {
 export function summary({ blend, opacity, mask, effect }: Layer): string {
   const words = [
     isPass(effect) ? describe(effect) : "",
+    effect.kind === "picked" ? (["saturation", "brightness", "hue"] as const).filter((k) => effect[k]).map((k) => `${KINDS.picked.fields!.find((f) => f.key === k)!.label} ${effect[k] > 0 ? "+" : "\u2212"}${Math.abs(Math.round(effect[k] * (k === "hue" ? 1 : 100)))}`).join(", ") || "not changed yet" : "",
     blend === "normal" ? "" : BLENDS.find(([v]) => v === blend)![1],
     opacity === 1 ? "" : `${Math.round(opacity * 100)} %`,
     mask.area === "all" && !mask.invert ? "" : `${mask.invert ? "Not: " : ""}${AREAS.find(([v]) => v === mask.area)![1]}`,
-    mask.strokes.length ? "painted" : "",
+    isPainted(mask) ? "painted" : mask.strokes.length ? "not painted yet" : "",
   ].filter(Boolean);
   return words.join(", ") || "Normal, 100 %";
 }
@@ -70,7 +72,7 @@ function write(effect: Effect, key: string, value: unknown): Effect {
 export function layersPanel(s: Studio): Panel {
   const { model } = s;
   const all = () => (model.touched ? model.live() : model.look).layers;
-  const add = button({ icon: "plus", text: "Add layer" }, () => menu(add, row("kinds", ...Object.entries(KINDS).map(([kind, { label }]) =>
+  const add = button({ icon: "plus", text: "Add layer" }, () => menu(add, row("kinds", menuItem({ icon: "pick", text: KINDS.picked.label }, () => s.use("pick")), ...Object.entries(KINDS).filter(([kind]) => !PICKED.includes(kind as Kind)).map(([kind, { label }]) =>
     menuItem({ icon: kind as Icon, text: label }, () => s.addLayer(kind as Kind))))));
   const list = element("ol", { className: "ls", ariaLabel: "Layers, top layer first" });
   const editor = row("two");
@@ -124,9 +126,14 @@ export function layersPanel(s: Studio): Panel {
     sync = [];
     editor.replaceChildren(...(all()[model.target] ? layerControls(s, () => all()[model.target], sync) : []));
   });
+  const box = element("section", { className: "pn lay", ariaLabel: "Layers" }, head(s, "Layers", add), row("bd", list, editor));
   return {
-    box: element("section", { className: "pn lay", ariaLabel: "Layers" }, head(s, "Layers", add), row("bd", list, editor)),
+    box,
     draw() {
+      // While a tool on the picture works for one layer, its sliders take the whole panel.
+      const only = s.closeUp ? all()[model.target]?.name : undefined;
+      if (box.classList.toggle("only", !!only)) editor.parentElement!.scrollTop = 0;
+      box.querySelector("h2")!.textContent = only ?? "Layers";
       drawList();
       drawEditor();
       if (all()[model.target]) sync.forEach((f) => f());
@@ -147,6 +154,15 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
   if (isPass(effect)) {
     if (model.draft?.at !== at) left.append(button({ icon: effect.kind, text: `Open in ${info.label}` }, () => s.openPass(at)));
   } else {
+    if (effect.kind === "picked" || effect.kind === "neutral") {
+      const swatch = element("i"), text = element("span");
+      sync.push(() => {
+        const { at: lch } = own().effect as typeof effect;
+        swatch.style.background = `rgb(${rgbOf(lch).join(" ")})`;
+        text.textContent = readout(lch);
+      });
+      left.append(row("swatch", swatch, text));
+    }
     if (info.help) left.append(element("p", { className: "dim", textContent: info.help }));
     for (const p of info.picks ?? []) {
       const own1 = list(p.label, `effect-${p.key}`, p.items.map((text, i) => [String(i), text]), (v) => set({ effect: write(own().effect, p.key, Number(v)) }, p.label.toLowerCase()));
@@ -154,9 +170,23 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
       left.append(own1.box);
     }
     for (const f of info.fields ?? []) {
-      const own1 = slider(`effect-${f.key.replaceAll(".", "-")}`, f, (v, done) => set({ effect: write(own().effect, f.key, v) }, f.label.toLowerCase(), done));
+      const own1 = slider(`effect-${f.key.replaceAll(".", "-")}`, f, (v, done) => {
+        // The tint of the mask would hide the change.
+        s.maskShown = false;
+        // These sliders say what changes, not how. The selection stays visible while the user sets them.
+        if (!["range", "edge", "light"].includes(f.key)) s.selection = false;
+        set({ effect: write(own().effect, f.key, v) }, f.label.toLowerCase(), done);
+      });
       sync.push(() => own1.show(read(own().effect, f.key) as number));
       left.append(own1.box);
+    }
+    if (effect.kind === "picked") {
+      const seen = toggle("effect-show", "Show selection", (on) => {
+        s.selection = on;
+        s.update();
+      });
+      sync.push(() => seen.show(s.selection));
+      left.append(seen.box);
     }
     if (effect.kind === "mono") {
       const input = element("input", { type: "color", id: "effect-colour" });
@@ -229,8 +259,8 @@ export function basePanel(s: Studio): Panel {
   const { model } = s;
   const wear = (look: Partial<Look>, label: string) => {
     // A look keeps what belongs to the photo: the crop, the border and the corner repair.
-    const { corners, turn, crop, frame, layers } = model.look;
-    model.change({ ...model.auto, ...look, corners, turn, crop, frame }, `Look: ${label}`);
+    const { corners, turn, tilt, crop, frame, layers } = model.look;
+    model.change({ ...model.auto, ...look, corners, turn, tilt, crop, frame }, `Look: ${label}`);
     model.selected = model.look.layers.length - 1;
     s.update();
     say(layers.length && !look.layers?.length ? `${label}. Undo brings your layers back.` : label);
@@ -245,7 +275,7 @@ export function basePanel(s: Studio): Panel {
   const drawMine = keyed(() => saved("my looks"), () => {
     const keep = button({ icon: "plus", text: "Save this look" }, () => askName(keep, "Save tools and layers", `My look ${saved("my looks").length + 1}`, (label) => {
       model.settle();
-      const { corners: _c, turn: _t, crop: _r, frame: _f, ...rest } = model.look;
+      const { corners: _c, turn: _t, tilt: _a, crop: _r, frame: _f, ...rest } = model.look;
       // Looks serve every picture, so painted masks stay out.
       save("my looks", label, { ...rest, layers: rest.layers.map((l) => ({ ...l, mask: { ...l.mask, strokes: [] } })) });
       s.update();
@@ -281,8 +311,8 @@ export function basePanel(s: Studio): Panel {
     box: element("section", { className: "pn", ariaLabel: "Base settings" }, head(s, "Base, below all layers"),
       row("bd", element("h3", { textContent: "Starting look" }), looks, mine, instead, row("two", ...groups), button({ icon: "turn", text: "Reset to automatic" }, () => {
         // The crop, the turn and the border belong to the photo, not to its tones.
-        const { turn, crop, frame } = model.look;
-        model.change({ ...model.auto, turn, crop, frame }, "Reset");
+        const { turn, tilt, crop, frame } = model.look;
+        model.change({ ...model.auto, turn, tilt, crop, frame }, "Reset");
         s.update();
       }))),
     draw() {

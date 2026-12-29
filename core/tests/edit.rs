@@ -350,3 +350,43 @@ fn a_horizon_gets_no_bright_rim() {
     println!("{changed} values changed");
     assert!(changed < 100);
 }
+
+/// A small turn moves a star to the right place, keeps its light, and changes nothing without an angle.
+#[test]
+fn a_tilt_turns_around_the_centre() {
+    let (w, h, star) = (301usize, 201usize, (250f32, 60f32));
+    let plane = |level: f32| -> Vec<f32> {
+        let light = |i: usize| (-((i % w) as f32 - star.0).powi(2) - ((i / w) as f32 - star.1).powi(2)) / 8.0;
+        (0..w * h).map(|i| level + 0.5 * light(i).exp()).collect()
+    };
+    let l = Linear {
+        width: w,
+        height: h,
+        origin: [0, 0],
+        rgb: [0; 3].map(|_| plane(0.1)),
+        variance: [0; 3].map(|_| vec![1e-8; w * h]),
+        frames: 1,
+        ..Default::default()
+    };
+    let edit = Edit::new(l);
+    let look = |tilt: f32, turn: u8| Look { linear: true, background: 0.0, noise: 0.0, tilt, turn, ..Look::default() };
+    let find = |p: &Picture| {
+        let i = (0..p.width * p.height).max_by_key(|i| p.rgb[i * 3 + 1]).unwrap();
+        ((i % p.width) as f32, (i / p.width) as f32, p.rgb[i * 3 + 1] as f32)
+    };
+    for turn in 0..4 {
+        let level = edit.render(&look(0.0, turn));
+        let (x, y, light) = find(&level);
+        let (cx, cy) = ((level.width as f32 - 1.0) / 2.0, (level.height as f32 - 1.0) / 2.0);
+        for tilt in [-15.0f32, 0.5, 8.0] {
+            let p = edit.render(&look(tilt, turn));
+            let (sin, cos) = tilt.to_radians().sin_cos();
+            let to = (cx + cos * (x - cx) - sin * (y - cy), cy + sin * (x - cx) + cos * (y - cy));
+            let (a, b, bright) = find(&p);
+            println!("turn {turn}, {tilt} degrees: {a} {b}, expected {to:?}, light {:.3}", bright / light);
+            assert!((a - to.0).abs() < 1.1 && (b - to.1).abs() < 1.1 && bright > 0.93 * light);
+        }
+        // The corners have no picture.
+        assert_eq!(edit.render(&look(15.0, turn)).rgb[..3], [0; 3]);
+    }
+}

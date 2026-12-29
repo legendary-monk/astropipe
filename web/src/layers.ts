@@ -2,12 +2,16 @@
 import type { Levels } from "./tools";
 
 export type Point = [number, number];
+/** Brightness, colour strength, and hue in degrees, as in OKLCh. */
+export type Lch = [number, number, number];
 export type Curves = [Point[], Point[], Point[], Point[]];
 export type Effect =
   | { kind: "curves"; points: Curves; keep?: boolean }
   | { kind: "levels"; points: Levels[]; out: [number, number]; keep?: boolean }
   | { kind: "hyperbolic"; amount: number; focus: number; centre: number; low: number; high: number; keep?: boolean }
   | { kind: "colour"; saturation: number; vibrance: number; hue: number; warmth: number; tint: number; calm?: boolean; only?: number }
+  | { kind: "picked"; at: Lch; noise: number; saturation: number; brightness: number; hue: number; range: number; edge: number; light: number; show?: boolean }
+  | { kind: "neutral"; at: Lch; amount: number; light: number }
   | { kind: "mixer"; rows: [number, number, number][] }
   | { kind: "mono"; mix: [number, number, number]; colour: [number, number, number]; negative: boolean }
   | { kind: "gradient"; fine: number; tint_only: boolean; keep: boolean }
@@ -19,11 +23,18 @@ export type Effect =
   | { kind: "nebula"; lift: number; contrast: number; colour: number; stars: number }
   | { kind: "core"; amount: number; contrast: number }
   | { kind: "spikes"; length: number; width: number; rays: number; angle: number; count: number };
+/** Layers that start with a tap on the picture. */
+export const PICKED: Effect["kind"][] = ["picked", "neutral"];
+export const pickedColour = (at: Lch, noise: number): Effect => ({ kind: "picked", at, noise, saturation: 0, brightness: 0, hue: 0, range: 12, edge: 18, light: Math.round(35 * at[0] + 3) / 100 });
+export const neutralArea = (at: Lch): Effect => ({ kind: "neutral", at, amount: 0.8, light: 0.08 });
 export type Kind = Effect["kind"];
 export type Blend = "normal" | "lighten" | "darken" | "screen" | "multiply" | "overlay" | "light" | "colour";
 export type Area = "all" | "stars" | "giants" | "nebula" | "sky" | "bright";
 /** `fill` covers the area inside the line. */
-export type Stroke = { r: number; erase: boolean; fill: boolean; strength: number; points: Point[] };
+export type Stroke = { r: number; erase: boolean; fill: boolean; strength: number; soft?: number; points: Point[] };
+/** A mask without strokes acts everywhere. This stroke has no points, so a mask with it acts nowhere until the user paints. */
+export const NOTHING: Stroke = { r: 0.01, erase: false, fill: false, strength: 1, points: [] };
+export const isPainted = (m: Mask) => m.strokes.some((s) => s.points.length);
 export type Mask = { area: Area; invert: boolean; strokes: Stroke[] };
 export type Layer = { name: string; on: boolean; opacity: number; blend: Blend; mask: Mask; effect: Effect };
 
@@ -76,6 +87,22 @@ export const KINDS: Record<Kind, Info> = {
       { key: "saturation", label: "Saturation", ...both }, { key: "vibrance", label: "Pale colours", ...both },
       { key: "hue", label: "Hue shift", ...both, unit: 180 }, { key: "warmth", label: "Blue to orange", ...both }, { key: "tint", label: "Green to magenta", ...both },
     ],
+  },
+  picked: {
+    label: "Picked colour", help: "",
+    start: () => pickedColour([0.5, 0.1, 30], 0),
+    fields: [
+      { key: "saturation", label: "Saturation", ...both }, { key: "brightness", label: "Brightness", ...both },
+      { key: "hue", label: "Hue", from: -30, to: 30, step: 1, unit: 1 },
+      { key: "range", label: "Range", from: 4, to: 90, step: 1, unit: 1, help: "How many similar hues change too." },
+      { key: "edge", label: "Soft edge", from: 0, to: 90, step: 1, unit: 1 },
+      { key: "light", label: "Lightness width", from: 0, to: 0.5, help: "How much brighter and darker places change too." },
+    ],
+  },
+  neutral: {
+    label: "Neutral area", help: "This spot is almost grey. Only dim sky near this brightness is neutralised; nebula colour stays protected.",
+    start: () => neutralArea([0.3, 0.01, 0]),
+    fields: [{ key: "amount", label: "Colour to grey" }, { key: "light", label: "Lightness width", from: 0.02, to: 0.3 }],
   },
   mixer: {
     label: "Channel mixer", help: "Each new colour is a sum of the old red, green and blue.",

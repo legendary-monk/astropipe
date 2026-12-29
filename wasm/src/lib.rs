@@ -707,6 +707,11 @@ impl Easel {
         Ok(out)
     }
 
+    /// The colour of the finished picture at a position in the uncut picture, as JSON.
+    pub fn pick(&mut self, look: &str, x: f32, y: f32) -> Outcome<String> {
+        json(&self.0.pick(&parse::<Look>(look)?, x, y))
+    }
+
     /// Average colour that a layer receives around a position in the uncut picture.
     pub fn sample(&mut self, look: &str, layer: usize, x: f32, y: f32) -> Outcome<Vec<f32>> {
         Ok(self.0.sample(&parse::<Look>(look)?, layer, x, y).to_vec())

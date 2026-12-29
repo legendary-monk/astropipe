@@ -1,5 +1,6 @@
 // The picture area: fits the picture, zooms, pans, and shows the crop frame.
 import { clamp, draggable } from "./dom";
+import { LEAST } from "./frame";
 
 type Crop = [number, number, number, number];
 type Phase = "start" | "move" | "end" | "cancel";
@@ -11,6 +12,10 @@ type Hooks = {
   /** Position of a mouse or pen over the picture, from 0 to 1. Nothing when it leaves. */
   hover(x?: number, y?: number): void;
   twoTap(): void;
+  /** Says if the picture fills this frame. */
+  allowed(c: Crop): boolean;
+  /** A finger rests on the picture, then leaves it. */
+  hold(on: boolean): void;
 };
 
 export class Viewer {
@@ -25,6 +30,10 @@ export class Viewer {
   private two = { since: 0, still: false };
   private crop: Crop | undefined;
   private touching = false;
+  /** Part of the crop frame under a finger. An empty name is its inside. */
+  private held: { part: string; x: number; y: number } | undefined;
+  private resting = 0;
+  private holding = false;
   /** Width to height of the crop, both as shares of the picture. Nothing means free. */
   ratio: number | undefined;
   /** Takes over touches with one finger. Positions go from 0 to 1 over the shown picture. */
@@ -77,12 +86,23 @@ export class Viewer {
     this.by(1 / this.scale);
   }
 
+  /** Fits the picture. When it already fits, shows it at 100 %. */
+  toggle() {
+    if (this.zoom > 1 || Math.abs(this.scale - 1) < 0.01) this.reset();
+    else this.actual();
+  }
+
   /** The part of the picture inside the window: left, top, right, bottom from 0 to 1. */
   get visible(): Crop {
     const { clientWidth: w, clientHeight: h } = this.stage, [fw, fh] = [this.fit.w * this.zoom, this.fit.h * this.zoom];
     const part = (view: number, own: number, at: number) => [(own - view) / 2 - at, (own + view) / 2 - at].map((v) => clamp(v / own)) as [number, number];
-    const [[l, r], [t, b]] = [part(w, fw, this.at.x), part(h, fh, this.at.y)];
+    const [[l, r], [t, b]] = [part(w, fw, this.at.x), part(h, fh, this.at.y - this.foot / 2)];
     return [l, t, r, b];
+  }
+
+  /** Room below the crop frame, so its lower handles stand clear of the zoom buttons. */
+  private get foot() {
+    return this.crop ? 44 : 0;
   }
 
   /** Screen pixels for one pixel of the file. */
@@ -103,24 +123,24 @@ export class Viewer {
     if (!w || !h) return;
     // Room for the handles.
     const edge = this.crop ? 52 : Math.min(28, w * 0.02);
-    const k = Math.min((w - edge) / this.size.w, (h - edge) / this.size.h);
+    const k = Math.min((w - edge) / this.size.w, (h - edge - this.foot) / this.size.h);
     this.fit = { w: this.size.w * k, h: this.size.h * k };
     const limit = (view: number, own: number) => Math.max(0, (own * this.zoom - view) / 2 + (this.zoom > 1 ? 40 : 0));
     const [mx, my] = [limit(w, this.fit.w), limit(h, this.fit.h)];
     this.at = { x: clamp(this.at.x, -mx, mx), y: clamp(this.at.y, -my, my) };
     Object.assign(this.sheet.style, {
       width: `${this.fit.w}px`, height: `${this.fit.h}px`,
-      left: `${(w - this.fit.w) / 2}px`, top: `${(h - this.fit.h) / 2}px`,
+      left: `${(w - this.fit.w) / 2}px`, top: `${(h - this.foot - this.fit.h) / 2}px`,
       transform: `translate(${this.at.x}px, ${this.at.y}px) scale(${this.zoom})`,
     });
+    this.frame.style.setProperty("--k", String(1 / this.zoom));
     this.sheet.classList.toggle("near", this.scale > 2);
     this.hooks.zoomed(this.scale);
   }
 
   private zoomAt(factor: number, clientX: number, clientY: number) {
-    if (this.crop) return;
     const box = this.stage.getBoundingClientRect();
-    const [x, y] = [clientX - box.left - box.width / 2, clientY - box.top - box.height / 2];
+    const [x, y] = [clientX - box.left - box.width / 2, clientY - box.top - (box.height - this.foot) / 2];
     // Up to four screen pixels for each pixel of the file.
     const next = clamp(this.zoom * factor, 1, Math.max(8, (4 * this.zoom) / this.scale));
     const k = next / this.zoom;
@@ -139,7 +159,13 @@ export class Viewer {
     if (e.isPrimary) this.fingers.clear();
     this.fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (this.fingers.size === 2) this.two = { since: e.timeStamp, still: true };
-    if (this.crop) return;
+    this.rest(false);
+    if (this.crop) {
+      // Two fingers move and zoom the picture together with its frame. A corner in use wins.
+      if (this.fingers.size > 1 && !this.held?.part) this.release();
+      this.tap(e);
+      return;
+    }
     this.stage.setPointerCapture(e.pointerId);
     if (this.fingers.size > 1) {
       // A second finger means zoom, not paint.
@@ -151,14 +177,35 @@ export class Viewer {
       this.touching = true;
       return this.touch("start", ...this.place(e));
     }
-    if (e.timeStamp - this.tapped < 300) {
-      this.tapped = 0;
-      if (this.zoom > 1) this.reset();
-      else this.zoomAt(3, e.clientX, e.clientY);
-    } else this.tapped = e.timeStamp;
+    this.tap(e);
+    if (this.tapped) this.resting = window.setTimeout(() => this.rest(true), 450);
+  }
+
+  /** The second of two quick taps fits the picture, or shows it at 100 %. */
+  private tap(e: PointerEvent) {
+    if (this.fingers.size > 1) return void (this.tapped = 0);
+    if (e.timeStamp - this.tapped > 300) return void (this.tapped = e.timeStamp);
+    this.tapped = 0;
+    if (this.zoom > 1 || this.crop) this.reset();
+    else this.zoomAt(this.scale < 0.9 ? 1 / this.scale : 3, e.clientX, e.clientY);
+  }
+
+  private rest(on: boolean) {
+    clearTimeout(this.resting);
+    if (on === this.holding) return;
+    this.holding = on;
+    if (on) this.tapped = 0;
+    this.hooks.hold(on);
+  }
+
+  /** The crop frame lets go of the finger. */
+  private release() {
+    if (this.held && this.crop) this.hooks.cropped(this.crop, true);
+    this.held = undefined;
   }
 
   private up(e: PointerEvent, done: boolean) {
+    this.rest(false);
     if (!this.fingers.has(e.pointerId)) return;
     if (this.touching) {
       this.touching = false;
@@ -174,10 +221,13 @@ export class Viewer {
   private move(e: PointerEvent) {
     const old = this.fingers.get(e.pointerId);
     if (e.pointerType !== "touch" || this.touching) this.hooks.hover(...this.place(e));
-    if (!old || this.crop) return;
+    if (!old || (this.crop && (this.held || this.fingers.size < 2))) return;
     if (this.touching) return this.touch?.("move", ...this.place(e));
     const now = { x: e.clientX, y: e.clientY };
     if (Math.hypot(now.x - old.x, now.y - old.y) > 6) this.tapped = 0;
+    // A finger that rests on the picture compares. It must not move the picture then.
+    if (this.fingers.size === 1 && (this.holding || this.tapped)) return;
+    clearTimeout(this.resting);
     if (Math.hypot(now.x - old.x, now.y - old.y) > 3) this.two.still = false;
     // Small movements add up, so a still finger keeps its first position.
     if (this.two.still && this.fingers.size > 1) return;
@@ -198,47 +248,61 @@ export class Viewer {
   }
 
   private cropHandles() {
-    const LEAST = 0.05;
-    const shift = (corner: string, dx: number, dy: number) => {
-      let [l, t, r, b] = this.crop!;
-      if (!corner) {
+    const shift = (part: string, dx: number, dy: number) => {
+      const from = this.crop!;
+      let [l, t, r, b] = from;
+      if (!part) {
         dx = clamp(dx, -l, 1 - r);
         dy = clamp(dy, -t, 1 - b);
         [l, r, t, b] = [l + dx, r + dx, t + dy, b + dy];
       } else {
-        const left = corner[0] === "l", top = corner[1] === "t";
-        // Room from the opposite corner, which stays.
-        const [mw, mh] = [left ? r : 1 - l, top ? b : 1 - t];
-        let w = clamp(r - l + (left ? -dx : dx), LEAST, mw), h = clamp(b - t + (top ? -dy : dy), LEAST, mh);
+        const [left, right, top, foot] = ["l", "r", "t", "b"].map((side) => part.includes(side));
+        let w = r - l + (left ? -dx : right ? dx : 0), h = b - t + (top ? -dy : foot ? dy : 0);
+        const [x, y] = [(l + r) / 2, (t + b) / 2];
+        // Room from the side that stays. A frame with a fixed shape grows to both sides of a pulled edge.
+        const mw = left ? r : right ? 1 - l : 2 * Math.min(x, 1 - x), mh = top ? b : foot ? 1 - t : 2 * Math.min(y, 1 - y);
+        w = clamp(w, LEAST, mw);
+        h = clamp(h, LEAST, mh);
         if (this.ratio) {
-          w = Math.min(Math.abs(dx) > Math.abs(dy) ? w : h * this.ratio, mw, mh * this.ratio);
+          const across = !top && !foot ? true : !left && !right ? false : Math.abs(dx) > Math.abs(dy);
+          w = clamp(across ? w : h * this.ratio, LEAST * Math.max(1, this.ratio), Math.min(mw, mh * this.ratio));
           h = w / this.ratio;
         }
         if (left) l = r - w;
-        else r = l + w;
+        else if (right) r = l + w;
+        else [l, r] = [x - w / 2, x + w / 2];
         if (top) t = b - h;
-        else b = t + h;
+        else if (foot) b = t + h;
+        else [t, b] = [y - h / 2, y + h / 2];
       }
-      this.crop = [l, t, r, b];
+      // On a tilted picture the frame stops where the picture ends.
+      const to: Crop = [l, t, r, b], between = (k: number) => from.map((v, i) => v + (to[i]! - v) * k) as Crop;
+      let [low, high] = this.hooks.allowed(to) ? [1, 1] : [0, 1];
+      for (let i = 0; low < high && i < 8; i++) {
+        const k = (low + high) / 2;
+        if (this.hooks.allowed(between(k))) low = k;
+        else high = k;
+      }
+      this.crop = between(low);
       this.drawCrop();
+      return [this.crop[0] - from[0], this.crop[1] - from[1]] as const;
     };
-    let held: { corner: string; x: number; y: number } | undefined;
     this.frame.addEventListener("pointerdown", (e) => {
+      if (this.fingers.size && !e.isPrimary) return;
       this.frame.setPointerCapture(e.pointerId);
-      held = { corner: (e.target as HTMLElement).dataset.corner ?? "", x: e.clientX, y: e.clientY };
+      this.held = { part: (e.target as HTMLElement).dataset.corner ?? "", x: e.clientX, y: e.clientY };
     });
     this.frame.addEventListener("pointermove", (e) => {
+      const { held } = this;
       if (!held || !this.crop) return;
-      shift(held.corner, (e.clientX - held.x) / this.fit.w, (e.clientY - held.y) / this.fit.h);
-      [held.x, held.y] = [e.clientX, e.clientY];
+      const [x, y] = [e.clientX - held.x, e.clientY - held.y], [w, h] = [this.fit.w * this.zoom, this.fit.h * this.zoom];
+      const [dx, dy] = shift(held.part, x / w, y / h);
+      // The frame can stop at an edge. The finger then finds it again at the same place.
+      if (held.part) [held.x, held.y] = [e.clientX, e.clientY];
+      else [held.x, held.y] = [held.x + dx * w, held.y + dy * h];
       this.hooks.cropped(this.crop, false);
     });
-    for (const name of ["pointerup", "pointercancel"] as const) {
-      this.frame.addEventListener(name, () => {
-        if (held && this.crop) this.hooks.cropped(this.crop, true);
-        held = undefined;
-      });
-    }
+    for (const name of ["pointerup", "pointercancel"] as const) this.frame.addEventListener(name, () => this.release());
     this.frame.addEventListener("keydown", (e) => {
       const step = { ArrowLeft: [-0.01, 0], ArrowRight: [0.01, 0], ArrowUp: [0, -0.01], ArrowDown: [0, 0.01] }[e.key];
       if (!step || !this.crop) return;

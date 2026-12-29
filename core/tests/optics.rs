@@ -363,7 +363,8 @@ fn preview_shows_the_same_effect() {
 #[test]
 fn detail_view_equals_the_file() {
     let sky = Sky::new(3.2, 0.2, 9);
-    let painted = Stroke { r: 0.1, erase: false, fill: false, strength: 1.0, points: vec![[0.4, 0.5], [0.5, 0.6]] };
+    let painted =
+        Stroke { r: 0.1, erase: false, fill: false, strength: 1.0, soft: 0.6, points: vec![[0.4, 0.5], [0.5, 0.6]] };
     let mut curve = Layer::new(Effect::Levels {
         points: [[0.05, 0.4, 0.9], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0]],
         out: [0.0, 1.0],

@@ -17,16 +17,18 @@ export type Look = {
   /** From bottom to top. */
   layers: Layer[];
   turn: number;
+  /** Small turn to the right in degrees, after the quarter turns. */
+  tilt: number;
   /** Left, top, right, bottom from 0 to 1. */
   crop: [number, number, number, number];
   /** Width of the black border. */
   frame: number;
 };
-export type Slider = Exclude<keyof Look, "turn" | "crop" | "linear" | "layers">;
+export type Slider = Exclude<keyof Look, "turn" | "tilt" | "crop" | "linear" | "layers">;
 
 export const AUTO: Look = {
   stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1.5, corners: 0, sky: 0.5,
-  cores: 0, detail: 0, warmth: 0.5, green: 0.8, land: 0.5, deblur: 0, glow: 0, linear: false, layers: [], turn: 0, crop: [0, 0, 1, 1], frame: 0,
+  cores: 0, detail: 0, warmth: 0.5, green: 0.8, land: 0.5, deblur: 0, glow: 0, linear: false, layers: [], turn: 0, tilt: 0, crop: [0, 0, 1, 1], frame: 0,
 };
 
 /** These tools need the automatic brightness curve. */

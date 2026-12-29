@@ -1,5 +1,6 @@
 // The star map over a picture: thin lines, few names, and more of both when the user zooms in.
 // The worker finds the place on the sky. This file only draws.
+import { spin } from "./frame";
 import { Remote } from "./rpc";
 
 /** Where a picture points. The app saves it as `sky.json` next to the picture. */
@@ -36,7 +37,7 @@ export type SkyChart = {
 
 export type Parts = { figures: boolean; names: boolean; objects: boolean; grid: boolean };
 /** Part of the turned picture, from 0 to 1, and its quarter turns to the right. */
-export type Pose = { crop: [number, number, number, number]; turn: number };
+export type Pose = { crop: [number, number, number, number]; turn: number; tilt: number };
 
 /** Size of the marks in an exported picture: a picture this wide looks like the screen. */
 const NORMAL = 1300;
@@ -123,7 +124,8 @@ export function drawChart(canvas: HTMLCanvasElement, chart: SkyChart, width: num
   const [l, t, r, b] = pose.crop, turn = ((pose.turn % 4) + 4) % 4;
   const at = ([px, py]: Point): Point => {
     const [x, y] = [(px + 0.5) / chart.width, (py + 0.5) / chart.height];
-    const [a, d] = ([[x, y], [1 - y, x], [1 - x, 1 - y], [y, 1 - x]] as Point[])[turn]!;
+    const turned = ([[x, y], [1 - y, x], [1 - x, 1 - y], [y, 1 - x]] as Point[])[turn]!;
+    const [a, d] = pose.tilt ? spin(turned, pose.tilt, turn % 2 ? [chart.height, chart.width] : [chart.width, chart.height]) : turned;
     return [((a - l) / (r - l)) * w, ((d - t) / (b - t)) * h];
   };
   const inside = ([x, y]: Point) => x >= 0 && y >= 0 && x <= w && y <= h;

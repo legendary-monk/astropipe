@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyse::median;
 use crate::edit::{Planes, blur, each_pixel, highest, level, local_level, lowest, luminance};
+use crate::pick::{Neutral, Picked, lab_of, sky_noise};
 use crate::surface::Surface;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,6 +91,10 @@ pub enum Area {
     Bright,
 }
 
+fn usual_edge() -> f32 {
+    0.6
+}
+
 /// One line of a soft brush, or an outline that is filled. Positions go from 0 to 1 over the
 /// picture before turn and crop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +109,9 @@ pub struct Stroke {
     pub fill: bool,
     #[serde(default = "full")]
     pub strength: f32,
+    /// Softness of the brush. 0 has a hard edge, and at 1 the edge starts in the centre.
+    #[serde(default = "usual_edge")]
+    pub soft: f32,
     pub points: Vec<[f32; 2]>,
 }
 
@@ -154,6 +162,10 @@ pub enum Effect {
         #[serde(default)]
         only: u8,
     },
+    /// Changes the colour that the user has picked, and colours like it.
+    Picked(Picked),
+    /// Takes the false colour out of the sky.
+    Neutral(Neutral),
     /// Share of the old red, green and blue in each new colour.
     Mixer { rows: [[f32; 3]; 3] },
     /// One colour from the brightness. Highlights go to white.
@@ -199,16 +211,33 @@ const LEAST: usize = 48;
 /// Applies the layers from bottom to top. `scale` is the number of pixels of the full picture per
 /// pixel of this copy.
 pub(crate) fn apply(layers: &[Layer], rgb: &mut Planes, w: usize, h: usize, scale: usize) {
-    apply_with(layers, rgb, w, h, scale, None);
+    apply_with(layers, rgb, w, h, scale, None, None);
 }
 
-/// `sky` is the sky level of the whole picture, for a part of it.
-pub(crate) fn apply_with(layers: &[Layer], rgb: &mut Planes, w: usize, h: usize, scale: usize, sky: Option<Dark>) {
+/// For a part of a picture: the longer side of the whole one, and its sky level.
+#[derive(Clone, Copy)]
+pub(crate) struct Whole {
+    pub side: usize,
+    pub sky: Option<Dark>,
+}
+
+/// `ready` belongs to the picture that the first layer gets.
+pub(crate) fn apply_with(
+    layers: &[Layer],
+    rgb: &mut Planes,
+    w: usize,
+    h: usize,
+    scale: usize,
+    whole: Option<Whole>,
+    ready: Option<&Ready>,
+) {
     if w == 0 || h == 0 {
         return;
     }
-    let grid = Grid::new(w, h, scale);
-    for layer in layers.iter().filter(|l| l.on && l.opacity > 0.0) {
+    let grid = whole.map_or_else(|| Grid::new(w, h, scale), |all| Grid::of(w, h, scale, all.side));
+    let sky = whole.and_then(|all| all.sky);
+    for (i, layer) in layers.iter().enumerate().filter(|(_, l)| l.on && l.opacity > 0.0) {
+        let ready = ready.filter(|_| i == 0);
         let opacity = layer.opacity.clamp(0.0, 1.0);
         let nebula = layer.marked(&grid);
         let mask = if nebula.is_some() { None } else { mask(&layer.mask, rgb, &grid) };
@@ -222,11 +251,11 @@ pub(crate) fn apply_with(layers: &[Layer], rgb: &mut Planes, w: usize, h: usize,
                 if k > 0.0 { join(layer.blend, p, f(p), k) } else { p }
             });
         } else if opacity == 1.0 && mask.is_none() && layer.blend == Blend::Normal {
-            layer.effect.area(rgb, &grid, nebula.as_deref());
+            layer.effect.area(rgb, &grid, nebula.as_deref(), ready);
             each_pixel(rgb, |p| p.map(|v| v.clamp(0.0, 1.0)));
         } else {
             let old = rgb.clone();
-            layer.effect.area(rgb, &grid, nebula.as_deref());
+            layer.effect.area(rgb, &grid, nebula.as_deref(), ready);
             let mut i = 0;
             each_pixel(rgb, |q| {
                 let p = [old[0][i], old[1][i], old[2][i]];
@@ -324,7 +353,12 @@ struct Grid {
 
 impl Grid {
     fn new(w: usize, h: usize, scale: usize) -> Self {
-        let cell = ((w.max(h) * scale) as f32 / GRID).round().max(1.0);
+        Self::of(w, h, scale, w.max(h) * scale)
+    }
+
+    /// `side` is the longer side of the full picture.
+    fn of(w: usize, h: usize, scale: usize, side: usize) -> Self {
+        let cell = (side as f32 / GRID).round().max(1.0);
         let k = ((cell / scale as f32).round() as usize).clamp(1, w.min(h));
         Grid { w, h, k, sw: w / k, sh: h / k }
     }
@@ -736,6 +770,7 @@ fn paint(mask: &mut [f32], s: &Stroke, g: &Grid) {
     let side = g.sw.max(g.sh) as f32;
     let r = (s.r.clamp(0.0, 1.0) * side).max(0.75);
     let points: Vec<[f32; 2]> = s.points.iter().map(|p| [p[0] * g.sw as f32 - 0.5, p[1] * g.sh as f32 - 0.5]).collect();
+    let hard = r * (1.0 - s.soft.clamp(0.0, 1.0)).min(0.99);
     let mut cover = if s.fill { inside(&points, r, g) } else { vec![0f32; mask.len()] };
     let pairs = points.windows(2).map(|p| (p[0], p[1])).chain(points.last().map(|p| (*p, *p)));
     for (a, b) in pairs.filter(|_| !s.fill) {
@@ -751,7 +786,7 @@ fn paint(mask: &mut [f32], s: &Stroke, g: &Grid) {
                 let t = ((px * dx + py * dy) / long).clamp(0.0, 1.0);
                 let far = (px - t * dx).hypot(py - t * dy);
                 let c = &mut cover[y * g.sw + x];
-                *c = c.max(1.0 - smooth(0.4 * r, r, far));
+                *c = c.max(1.0 - smooth(hard, r, far));
             }
         }
     }
@@ -857,7 +892,12 @@ impl Effect {
     }
 
     /// Effects that look at the surroundings.
-    fn area(&self, rgb: &mut Planes, g: &Grid, marked: Option<&[f32]>) {
+    fn area(&self, rgb: &mut Planes, g: &Grid, marked: Option<&[f32]>, ready: Option<&Ready>) {
+        match *self {
+            Effect::Picked(own) => return with_lab(rgb, g, ready, own.change()),
+            Effect::Neutral(own) => return with_lab(rgb, g, ready, |p, lab, near| own.change(p, lab, near)),
+            _ => {}
+        }
         if g.too_small() {
             return;
         }
@@ -897,6 +937,57 @@ impl Effect {
             _ => {}
         }
     }
+}
+
+/// Smooth OKLab planes of the grid: brightness without the smoothing, then a and b.
+fn calm_lab(rgb: &Planes, g: &Grid) -> [Vec<f32>; 3] {
+    let [r, green, b]: [Vec<f32>; 3] = std::array::from_fn(|c| g.reduce(&rgb[c]));
+    let mut out = [0; 3].map(|_| Vec::with_capacity(r.len()));
+    for ((r, green), b) in r.iter().zip(&green).zip(&b) {
+        let v = lab_of([*r, *green, *b]);
+        out.iter_mut().zip(v).for_each(|(o, v)| o.push(v));
+    }
+    let [level, mut a, mut b] = out;
+    g.blur(&mut a, &[1, 1]);
+    g.blur(&mut b, &[1, 1]);
+    [level, a, b]
+}
+
+/// OKLab values of a picture, and a and b around each pixel without the noise. A slider needs them again and again.
+pub(crate) struct Ready {
+    lab: Planes,
+    near: [Vec<f32>; 2],
+}
+
+impl Ready {
+    /// Nothing for a layer that does not use it.
+    pub fn of(layer: &Layer, rgb: &Planes, w: usize, h: usize, scale: usize) -> Option<Self> {
+        if !matches!(layer.effect, Effect::Picked(_) | Effect::Neutral(_)) {
+            return None;
+        }
+        let g = Grid::new(w, h, scale);
+        let [_, a, b] = calm_lab(rgb, &g);
+        let mut lab = rgb.clone();
+        each_pixel(&mut lab, lab_of);
+        Some(Ready { lab, near: [g.grow(&a), g.grow(&b)] })
+    }
+}
+
+/// Changes each pixel with its OKLab values and the colour around it.
+fn with_lab(rgb: &mut Planes, g: &Grid, ready: Option<&Ready>, f: impl Fn([f32; 3], [f32; 3], [f32; 2]) -> [f32; 3]) {
+    if let Some(Ready { lab: [l, a, b], near: [near_a, near_b] }) = ready {
+        let mut all = l.iter().zip(a).zip(b).zip(near_a.iter().zip(near_b));
+        each_pixel(rgb, |p| all.next().map_or(p, |(((l, a), b), (na, nb))| f(p, [*l, *a, *b], [*na, *nb])));
+    } else {
+        let [_, a, b] = calm_lab(rgb, g);
+        g.each(rgb, [&a, &b], |p, near| f(p, lab_of(p), near));
+    }
+}
+
+/// Colour noise of the empty sky, for [`crate::pick`].
+pub(crate) fn colour_noise(rgb: &Planes, w: usize, h: usize, scale: usize) -> f32 {
+    let [level, a, b] = calm_lab(rgb, &Grid::new(w, h, scale));
+    sky_noise(&level, [&a, &b])
 }
 
 /// A stretch: `own` balances the single colours, then `all` changes the brightness. A steep curve
