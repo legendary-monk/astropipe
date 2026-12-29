@@ -97,7 +97,9 @@ pub fn placed(camera: &Camera, origin: [usize; 2], zoom: f64) -> Camera {
 }
 
 /// Compares the stars of a picture with the sky. `spots` holds position and brightness, brightest first.
-/// `camera` is the exact one of a session. `deep` holds the bytes of [`catalogue::DEEP`].
+/// `camera` is the exact one of a session. `deep` holds the bytes of [`catalogue::DEEP`]. Damaged or empty
+/// bytes mean that the caller could not get the file: the search then uses the bright stars only, and does
+/// not ask for the file again.
 pub fn find(
     spots: &[Spot],
     [width, height]: [usize; 2],
@@ -116,8 +118,10 @@ pub fn find(
     } else if small && known.near.is_none() {
         Err(Problem::TooSmall)
     } else {
-        let stars = catalogue::load(deep).map_err(|_| Problem::NoMatch)?;
-        match (Solver { stars: &stars, deep: deep.is_some(), size, spots }).run(&known) {
+        let full = catalogue::load(deep).ok();
+        let complete = deep.is_some() && full.is_some();
+        let stars = full.or_else(|| catalogue::load(None).ok()).ok_or(Problem::NoMatch)?;
+        match (Solver { stars: &stars, deep: complete, size, spots }).run(&known) {
             Outcome::Found(fit) => {
                 let mut out = Solution::new([width, height], fit.camera, fit.rotation, fit.mirrored);
                 (out.matched, out.tested, out.rms, out.chance) = (fit.pairs.len(), fit.tested, fit.rms, fit.chance);
@@ -134,7 +138,7 @@ pub fn find(
     };
     // The position that another program has found is better than no map.
     match (&hints.solved, result) {
-        (Some(s), Err(p)) if p != Problem::NeedsDeep => {
+        (Some(s), Err(p)) if p != Problem::NeedsDeep || deep.is_some() => {
             let mut out = s.solution([width, height]);
             out.ground = ground;
             Ok(out)

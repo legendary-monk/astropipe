@@ -315,15 +315,21 @@ export const starmap = {
   english: false,
 
   /** `header` is the header of the full picture (`master`), and `measured` the folder of the measurement of a
-   *  session. Uses the saved answer when there is one. Throws an error with a text for the user. */
-  async solve(dir: string, header: string, measured?: string): Promise<void> {
+   *  session. Uses the saved answer when there is one. Throws an error with a text for the user. `signal` ends the
+   *  search when the user leaves the picture, so its map cannot come to the next picture. */
+  async solve(dir: string, header: string, measured: string | undefined, signal: AbortSignal): Promise<void> {
     this.solution = this.chart = undefined;
     // The memory of a worker never shrinks, so the full picture gets its own one.
     const worker = new Remote();
+    const stop = () => worker.close();
+    signal.addEventListener("abort", stop);
     try {
-      this.solution = await worker.call("findSky", dir, header, measured);
-      this.chart = await worker.call("skyChart", this.solution);
+      const solution = await worker.call("findSky", dir, header, measured);
+      const chart = await worker.call("skyChart", solution);
+      signal.throwIfAborted();
+      [this.solution, this.chart] = [solution, chart];
     } finally {
+      signal.removeEventListener("abort", stop);
       worker.close();
     }
   },

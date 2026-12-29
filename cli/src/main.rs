@@ -239,7 +239,7 @@ fn start() -> Result<(), String> {
         // The first photo that opens tells what the calibration photos must fit.
         let photo = files.iter().find_map(|f| photo_as(read(f).ok()?, options.values).ok());
         let photo = photo.ok_or("None of the photos can be opened")?;
-        options.calibration = calibration(&photo, &calibrators, read)?;
+        options.calibration = calibration(&photo, &calibrators, options.values, read)?;
         let count = |kind| calibrators.iter().filter(|c| c.0 == kind).count();
         let [darks, flats, bias] = [Kind::Dark, Kind::Flat, Kind::Bias].map(count);
         eprintln!("Calibration photos: {darks} dark, {flats} flat, {bias} bias");

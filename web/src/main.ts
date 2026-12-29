@@ -2,7 +2,7 @@ import { Remote, WorkerError } from "./rpc";
 import { PREVIEW, Runner, matchFiles, settings } from "./session";
 import type { Progress, Step } from "./session";
 import { loadState, readFile, saveState, tidy } from "./store";
-import type { Result, Settings, State } from "./store";
+import type { Result, Settings, State, Values } from "./store";
 import { Slots, inWords, count, sortOut } from "./calibration";
 import type { Calibrator } from "./calibration";
 import { Options } from "./stacking";
@@ -104,8 +104,19 @@ async function take(all: File[]) {
   if (!photos.length) return goHome("The app cannot read these files. Set the camera to RAW or JPEG. HEIC does not work.");
   if (photos.length === 1) return void openFile(photos[0]!);
   if (photos.length < 3) return goHome("Two photos are too few for a stack. Select at least 3 photos of one night, or one picture to edit it.");
+  let values: Values | undefined;
+  // These files can hold a finished picture or the light itself. The stack needs to know it from the start.
+  const picture = photos.find((f) => /\.(png|tiff?)$/i.test(f.name));
+  if (picture) {
+    setOpening(true);
+    const worker = new Remote();
+    const unsure = await worker.call("unsure", picture).catch(() => false);
+    worker.close();
+    if (unsure) values = (await isLinear(picture.name, " Your answer counts for all these photos.")) ? "light" : "display";
+    setOpening(false);
+  }
   void work(async (r) => {
-    await r.start(photos, options.value, slots.files);
+    await r.start(photos, options.value, slots.files, values);
     remember(photos, slots.files);
   });
 }
@@ -152,7 +163,7 @@ function setOpening(on: boolean) {
 }
 
 /** The numbers of some 16-bit files do not tell what they mean, so the user decides. */
-function isLinear(name: string): Promise<boolean> {
+function isLinear(name: string, more = ""): Promise<boolean> {
   return new Promise((done) => {
     const box = element("dialog", { className: "ask", ariaLabel: "Kind of picture" });
     let linear = false;
@@ -162,7 +173,7 @@ function isLinear(name: string): Promise<boolean> {
     };
     box.append(
       element("h2", { textContent: "Is this picture stretched?" }),
-      element("p", { textContent: `${name} does not say it. A stretched picture already looks bright on any screen. A linear stack looks almost black until you stretch it.` }),
+      element("p", { textContent: `${name} does not say it. A stretched picture already looks bright on any screen. A linear stack looks almost black until you stretch it.${more}` }),
       element("div", { className: "row" }, button({ text: "Stretched picture", className: "b go" }, answer(false)), button({ text: "Linear stack", className: "b" }, answer(true))),
     );
     box.onclose = () => {

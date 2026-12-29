@@ -111,13 +111,15 @@ impl Cues {
         Some(Cues { cell, cols, rows, sum, frames: [head[3], head[4], head[5]] })
     }
 
-    /// Median of the three parts, without hot pixels. A plain 3x3 median would remove branches.
+    /// Median of the three parts, without hot pixels. A plain 3x3 median would remove branches. One or two
+    /// photos do not fill all parts, and give the mean.
     pub fn picture(&self) -> [Vec<f32>; 3] {
+        let filled = self.frames.iter().filter(|n| **n > 0.0).count().max(1) as f32;
         [0, 1, 2].map(|c| {
             let v: Vec<f32> = (0..self.cols * self.rows)
                 .map(|i| {
                     let parts = [0, 1, 2].map(|k| self.sum[k][c][i] / self.frames[k].max(1.0));
-                    if self.frames.contains(&0.0) { parts.iter().sum::<f32>() } else { middle(parts) }
+                    if self.frames.contains(&0.0) { parts.iter().sum::<f32>() / filled } else { middle(parts) }
                 })
                 .collect();
             without_specks(&v, self.cols, self.rows)
@@ -865,6 +867,22 @@ pub fn components(v: &[bool], of: bool, cols: usize, rows: usize) -> Vec<Vec<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::Source;
+
+    /// The brightness of the picture does not depend on the number of photos.
+    #[test]
+    fn few_photos_give_the_same_picture() {
+        for count in 1..6 {
+            let mut cues = Cues::new(320, 240);
+            for i in 0..count {
+                let source = Source { pattern: [0, 1, 1, 2], ..Source::default() };
+                cues.add(&Frame { width: 320, height: 240, data: vec![0.2; 320 * 240], source }, i, count);
+            }
+            for v in cues.picture().iter().flatten() {
+                assert!((v - 0.2).abs() < 1e-4, "{v} with {count} photos");
+            }
+        }
+    }
 
     /// A dark tree with stars around it, a bright glow and a smooth gap at the horizon.
     #[test]
