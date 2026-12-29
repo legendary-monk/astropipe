@@ -304,14 +304,15 @@ fn plan_in_order(frames: &[Analysis], base: Option<usize>) -> Result<Plan, Strin
         source: frames[reference].source.clone(),
     };
     let maps: Vec<Option<&SkyMap>> = frames.iter().map(|f| Some(&f.map)).collect();
-    plan.level(&maps, &|_| true);
+    plan.level(&maps, &|_| true, true);
     Ok(plan)
 }
 
 impl Plan {
     /// Finds the sky brightness of all frames. `maps` holds the measured brightness of each frame.
-    /// `shows` tells if a place in a frame shows sky.
-    pub(crate) fn level(&mut self, maps: &[Option<&SkyMap>], shows: &dyn Fn([f64; 2]) -> bool) {
+    /// `shows` tells if a place in a frame shows sky. `glow` takes light at the edge of the picture as a part of the
+    /// background, when it does not move with the stars. A landscape keeps its light above the horizon.
+    pub(crate) fn level(&mut self, maps: &[Option<&SkyMap>], shows: &dyn Fn([f64; 2]) -> bool, glow: bool) {
         /// Weaker differences than this part of the level are more likely a part of the sky.
         const STRONG: f32 = 0.2;
         /// The same for a wide lens, when the movement shows that it is the lens. Phones correct most of the shading
@@ -334,26 +335,29 @@ impl Plan {
         };
         let strength = (0..3).map(strength).fold(0.0, f32::max);
         let wide = !self.rounded() && self.camera.f < vignette::WIDE * w as f64;
+        /// More frames make the result no better, only slower.
+        const ENOUGH: usize = 40;
+        let mut frames: Vec<(&Placement, &SkyMap)> =
+            self.frames.iter().zip(maps).filter_map(|(p, m)| Some((p.as_ref().ok()?, (*m)?))).collect();
+        frames = frames.iter().copied().step_by(frames.len().div_ceil(ENOUGH).max(1)).collect();
+        let session = vignette::Session {
+            width: w,
+            height: h,
+            camera: &self.camera,
+            drift: self.drift,
+            rounded: self.rounded(),
+            frames,
+            noise,
+            strong: strength >= STRONG,
+        };
         if strength >= if wide { WEAK } else { STRONG } {
-            /// More frames make the result no better, only slower.
-            const ENOUGH: usize = 40;
-            let mut frames: Vec<(&Placement, &SkyMap)> =
-                self.frames.iter().zip(maps).filter_map(|(p, m)| Some((p.as_ref().ok()?, (*m)?))).collect();
-            frames = frames.iter().copied().step_by(frames.len().div_ceil(ENOUGH).max(1)).collect();
-            let session = vignette::Session {
-                width: w,
-                height: h,
-                camera: &self.camera,
-                drift: self.drift,
-                rounded: self.rounded(),
-                frames,
-                noise,
-                strong: strength >= STRONG,
-            };
             camera_sky = session.shading(&camera_sky).unwrap_or_else(|| nothing(camera_sky));
         } else if !self.rounded() {
             // Rounding makes weak rings, and those do belong to the camera.
             camera_sky = nothing(camera_sky);
+        }
+        if glow && wide {
+            camera_sky = session.glow(&camera_sky).unwrap_or(camera_sky);
         }
         for (p, map) in self.frames.iter_mut().zip(maps) {
             if let (Ok(p), Some(map)) = (p, map) {

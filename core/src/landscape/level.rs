@@ -57,5 +57,5 @@ pub fn relevel(plan: &mut Plan, analyses: &[Analysis], mask: &SkyMask) {
         })
         .collect();
     let maps: Vec<Option<&SkyMap>> = filled.iter().map(Option::as_ref).collect();
-    plan.level(&maps, &|p| mask.distance(p[0], p[1]) > 0.0);
+    plan.level(&maps, &|p| mask.distance(p[0], p[1]) > 0.0, false);
 }

@@ -6,7 +6,7 @@
 use crate::geometry::{Camera, solve};
 use crate::moves::{Seen, on_sensor};
 use crate::register::Placement;
-use crate::skymap::SkyMap;
+use crate::skymap::{SkyMap, window_mean, window_median};
 use crate::surface::Surface;
 
 /// Focal length in picture widths. No nebula fills the picture of a lens that is shorter.
@@ -15,6 +15,7 @@ pub const WIDE: f64 = 1.5;
 /// Even powers of the distance from the picture centre.
 const POWERS: usize = 4;
 
+#[derive(Clone)]
 pub struct Session<'a> {
     pub width: usize,
     pub height: usize,
@@ -44,7 +45,7 @@ impl Session<'_> {
         /// Drift in picture widths that shows the focal length.
         const ENOUGH: f64 = 0.01;
         let (seen, part) = self.seen(0..3, |c, x, y| [round.at(c, x, y)]);
-        let found = on_sensor(&seen, 3 * self.frames.len(), &part, 0.0).map(|([share], [error])| (share, error));
+        let found = on_sensor(&seen, 3 * self.frames.len(), &part, 0.0, true).map(|([share], [error])| (share, error));
         let w = self.width as f64;
         let wide = self.camera.f < WIDE * w;
         let least = if wide && !self.rounded { WIDE_LENS } else { LENS };
@@ -56,6 +57,65 @@ impl Session<'_> {
             Some(_) if self.rounded || wide => Some(round.clone()),
             Some(_) => Some(self.shape(round)),
         }
+    }
+
+    /// Adds light that stays with the sensor to the background of the `camera`: that of a lamp or a town at the edge,
+    /// which is steeper than a sky gradient. Each part of the picture counts on its own, so the Milky Way stays in the
+    /// other parts.
+    pub fn glow(&self, camera: &SkyMap) -> Option<SkyMap> {
+        /// Such light alone gives 1.0 to 2.5 on real photos: the typical map is smoother than the frames, so its
+        /// changes are too small. The Milky Way alone gives -0.1 to 0.5, and below 0 is common near the Moon.
+        const STAYS: [f64; 2] = [0.55, 0.85];
+        /// Typical difference between the shares of the parts.
+        const SPREAD: f64 = 0.4;
+        let (w, h) = (self.width, self.height);
+        // One gradient for all frames: each fit follows a wide nebula a little, and its error would stay with the sensor.
+        let fits: Vec<_> = self.frames.iter().map(|(p, map)| map.gradient(camera, w, h, p.noise)).collect();
+        let gradient = [0, 1, 2].map(|c| Surface::mean_of(fits.iter().map(|f| &f[c])));
+        let rest = |map: &SkyMap| {
+            let mut rest = map.clone();
+            for (c, layer) in rest.layers.iter_mut().enumerate() {
+                for (i, v) in layer.iter_mut().enumerate() {
+                    let (x, y) = map.centre(i, w, h);
+                    *v -= camera.layers[c][i] + gradient[c].at(x, y) as f32;
+                }
+            }
+            rest
+        };
+        let rest: Vec<SkyMap> = self.frames.iter().map(|f| rest(f.1)).collect();
+        let session = Session { frames: self.frames.iter().map(|f| f.0).zip(&rest).collect(), ..*self };
+        let mut out = camera.clone();
+        for (c, layer) in out.layers.iter_mut().enumerate() {
+            let typical: Vec<f32> = (0..layer.len()).map(|i| session.typical(c, i)).collect();
+            // Without stars and other small things.
+            *layer = window_median(&typical, camera.cols, camera.rows, 2);
+            (0..2).for_each(|_| *layer = window_mean(layer, camera.cols, camera.rows));
+        }
+        // Nine parts that overlap: the corners, the middles of the edges, and the centre.
+        let parts = |x: f64, y: f64| -> [f64; 9] {
+            let near = |p: f64, i: usize| (1.0 - (p + 1.0 - i as f64).abs()).max(0.0);
+            std::array::from_fn(|i| near(x, i % 3) * near(y, i / 3))
+        };
+        let (seen, part) = session.seen(0..3, |c, x, y| {
+            let light = out.at(c, x, y);
+            parts(2.0 * x / w as f64 - 1.0, 2.0 * y / h as f64 - 1.0).map(|k| k * light)
+        });
+        let (share, error) = on_sensor(&seen, 3 * session.frames.len(), &part, 1.0, false)?;
+        // Parts without a clear sign follow the others.
+        let sure = error.map(|e| 1.0 / (e * e + SPREAD * SPREAD));
+        let mean = share.iter().zip(&sure).map(|(s, k)| s * k).sum::<f64>() / sure.iter().sum::<f64>();
+        let [low, high] = STAYS;
+        let take: [f64; 9] = std::array::from_fn(|i| {
+            let own = SPREAD * SPREAD * sure[i];
+            ((own * share[i] + (1.0 - own) * mean - low) / (high - low)).clamp(0.0, 1.0)
+        });
+        for (layer, camera_layer) in out.layers.iter_mut().zip(&camera.layers) {
+            for (i, (v, fixed)) in layer.iter_mut().zip(camera_layer).enumerate() {
+                let (x, y) = camera.centre(i, w, h);
+                *v = *fixed + *v * parts(x, y).iter().zip(&take).map(|(a, b)| a * b).sum::<f64>() as f32;
+            }
+        }
+        Some(out)
     }
 
     /// Sky places on the grid of the sky map, in all frames that see them, and the part of the picture of each.
@@ -128,7 +188,7 @@ impl Session<'_> {
                 powers(x, y).map(|r| r * level.at(x, y))
             });
             seen.iter_mut().for_each(|s| s.value -= sum(&s.shapes, &start));
-            let mut more = on_sensor(&seen, self.frames.len(), &part, HOLD).map_or([0.0; POWERS], |x| x.0);
+            let mut more = on_sensor(&seen, self.frames.len(), &part, HOLD, true).map_or([0.0; POWERS], |x| x.0);
             // The movement cannot show the square of the radius: it looks like a changing sky. Keep that of the start.
             let n = places.len() as f64;
             let points: Vec<_> = places.iter().map(|p| powers(p.0, p.1)).map(|r| (r[0], sum(&r, &more))).collect();

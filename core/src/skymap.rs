@@ -235,6 +235,16 @@ pub fn window_median(v: &[f32], cols: usize, rows: usize, r: usize) -> Vec<f32> 
         .collect()
 }
 
+/// Mean with the direct neighbours.
+pub fn window_mean(v: &[f32], cols: usize, rows: usize) -> Vec<f32> {
+    let near = |x: usize, y: usize| {
+        let (xs, ys) = (x.saturating_sub(1)..(x + 2).min(cols), y.saturating_sub(1)..(y + 2).min(rows));
+        let n = xs.len() * ys.len();
+        ys.flat_map(|y| xs.clone().map(move |x| v[y * cols + x])).sum::<f32>() / n as f32
+    };
+    (0..cols * rows).map(|i| near(i % cols, i / cols)).collect()
+}
+
 // Three characters per value, because a session of 1000 frames holds millions of values.
 // Covers -0.5 to 1.5 in steps of 1/131072, which is far below one sensor step.
 const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
