@@ -8,7 +8,7 @@ use astro_core::frame::Source;
 use astro_core::linear::{Linear, Rect};
 use astro_core::starmap::catalogue::{self, Light};
 use astro_core::starmap::detect::Plate;
-use astro_core::starmap::hints::Hints;
+use astro_core::starmap::hints::{Hints, Solved};
 use astro_core::starmap::solve::{Known, Outcome, Solver, Spot};
 use astro_core::starmap::{self, Problem, Solution, planets};
 use astro_synth::rng::Rng;
@@ -364,6 +364,24 @@ fn says_what_is_wrong() {
     assert_eq!(solve(&spots[..5], None), Problem::FewStars);
     assert_eq!(solve(&spots, Some(50.0)), Problem::TooSmall);
     assert_eq!(solve(&spots, Some(0.8)), Problem::NeedsDeep);
+}
+
+/// The position in a FITS file gives a map also when the file with the faint stars does not load.
+#[test]
+fn uses_the_position_in_the_file_without_the_faint_stars() {
+    let solved =
+        Solved { at: [0.5, 0.375], ra: 83.8, dec: -5.4, right: [-0.6, 0.0], down: [0.0, -0.6], checked: [0; 2] };
+    let known = Hints { focal: Some(0.8), solved: Some(solved), ..Hints::default() };
+    let nameless = Hints { solved: None, ..known.clone() };
+    let spots = nonsense(0, PHONE.size, &mut Rng::new(1));
+    let solve = |hints: &Hints, deep: Option<&[u8]>| starmap::find(&spots, [4000, 3000], None, hints, None, deep);
+    // The first search asks for the file.
+    assert_eq!(solve(&known, None).err(), Some(Problem::NeedsDeep));
+    for lost in [&[][..], b"<html>not found</html>"] {
+        let map = solve(&known, Some(lost)).ok().unwrap();
+        assert!(map.from_file && (map.centre[0] - 83.8).abs() < 0.01 && (map.centre[1] + 5.4).abs() < 0.01, "{map:?}");
+        assert!(solve(&nameless, Some(lost)).is_err());
+    }
 }
 
 #[test]

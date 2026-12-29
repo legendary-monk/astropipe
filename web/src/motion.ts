@@ -14,14 +14,14 @@ export class Previewer {
   private worker = new Remote();
   private tone: Promise<string>;
 
-  constructor(measured: Measured, private side = 1400) {
+  constructor(private measured: Measured, private side = 1400) {
     this.tone = readFile(measured.dir, "analyses.json").then((f) => f.text()).then((list) => this.worker.call("photoTone", list, side));
     // The first photo reports the error.
     this.tone.catch(() => undefined);
   }
 
   photo = async (file: File): Promise<Preview> => {
-    const bytes = await this.worker.call("photoPreview", file, await this.tone, this.side);
+    const bytes = await this.worker.call("photoPreview", file, await this.tone, this.side, this.measured.values);
     const [width, height, step] = new Uint32Array(bytes, 0, 3) as unknown as [number, number, number];
     const image = await createImageBitmap(new ImageData(new Uint8ClampedArray(bytes, 12), width, height));
     // The core counts from the centre of the first pixel, a tap from its edge.
@@ -100,7 +100,7 @@ export async function saveAligned({ measured, settings, files, choice, progress,
     await Promise.all(crew.map(async (w) => {
       while (next < used.length) {
         const i = used[next++]!, { name } = measured.files[i]!;
-        const bytes = await w.call("aligned", i, files.get(i)!, JSON.stringify(choice));
+        const bytes = await w.call("aligned", i, files.get(i)!, JSON.stringify(choice), measured.values);
         // The number keeps the order of time when a camera starts to count again.
         const label = `${String(rank[i]! + 1).padStart(4, "0")}-${name.replace(/\.[^.]*$/, "")}.${end}`;
         writing = writing.then(() => target.add(label, bytes));

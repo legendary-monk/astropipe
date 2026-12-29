@@ -421,7 +421,7 @@ impl Job {
         let light = compose::removed_light(plan, &mean, offset);
         let shown = &plan.out;
         rgb.iter_mut().for_each(|p| *p = demosaic::moved(p, w, h, offset, shown));
-        let variance = demosaic::moved_variance(variance, w, shown);
+        let variance = demosaic::moved_variance(variance, w, h, offset, shown);
         compose::to_sky_zero(&mut rgb, shown.width, &light);
         let alpha: Vec<f32> =
             demosaic::moved(&alpha, w, h, offset, shown).into_iter().map(|a| a.clamp(0.0, 1.0)).collect();
@@ -466,7 +466,7 @@ impl Job {
             plane.iter_mut().zip(stars).zip(&alpha).for_each(|((v, s), a)| *v += a * s);
         }
         let light = compose::removed_light(plan, &mean, [0.0; 2]);
-        out.variance = demosaic::moved_variance(variance, plan.width, &plan.out);
+        out.variance = demosaic::moved_variance(variance, plan.width, plan.height, [0.0; 2], &plan.out);
         if plan.out.zoom < 1.0 {
             out.rgb.iter_mut().chain([&mut alpha]).for_each(|p| *p = demosaic::halved(p, plan.width, &plan.out));
         }

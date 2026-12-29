@@ -23,7 +23,8 @@ export class Remote {
       if ("error" in data) call?.reject(new WorkerError(data.error, data.crash));
       else call?.resolve(data.value as never);
     };
-    this.worker.onerror = (e) => this.fail(new WorkerError(e.message || "A worker could not start.", true));
+    // A worker that did not start, or that ended by itself, never answers again.
+    this.worker.onerror = (e) => this.end(new WorkerError(e.message || "A worker could not start.", true));
   }
 
   call<K extends keyof Api>(name: K, ...args: Parameters<Api[K]>): Promise<Awaited<ReturnType<Api[K]>>> {
@@ -36,12 +37,13 @@ export class Remote {
   }
 
   close(reason = "Stopped") {
-    this.worker.terminate();
-    this.closed = new WorkerError(reason, false);
-    this.fail(this.closed);
+    this.end(new WorkerError(reason, false));
   }
 
-  private fail(e: Error) {
+  /** All calls fail from now on, also those that come later. The first reason stays. */
+  private end(e: WorkerError) {
+    this.worker.terminate();
+    this.closed ??= e;
     this.waiting.forEach((w) => w.reject(e));
     this.waiting.clear();
   }

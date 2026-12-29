@@ -781,23 +781,31 @@ export class Studio {
 
   // ------------------------------------------------------------------------------ star map
 
-  private map: { on: boolean; solved: boolean; parts: MapParts } = { on: false, solved: false, parts: { figures: true, names: true, objects: true, grid: false } };
+  /** `wanted` is the switch. The map follows when the search ends. */
+  private map: { on: boolean; wanted: boolean; searching: boolean; solved: boolean; parts: MapParts } = { on: false, wanted: false, searching: false, solved: false, parts: { figures: true, names: true, objects: true, grid: false } };
 
   /** Shows or hides the star map. The first time it finds the place of the picture in the sky. */
   private async showMap(on: boolean) {
-    const { map, file } = this;
+    const { map, file, end: { signal } } = this;
+    map.wanted = on;
     if (on && !map.solved) {
       say("Finding the place in the sky");
+      // The search that runs already shows the map when it ends.
+      if (map.searching) return;
+      map.searching = true;
       try {
-        await starmap.solve(file.dir, file.master, file.measured?.dir);
+        await starmap.solve(file.dir, file.master, file.measured?.dir, signal);
       } catch (e) {
+        if (signal.aborted) return;
+        map.wanted = false;
         return say(`No star map: ${e instanceof Error ? e.message : e}`);
+      } finally {
+        map.searching = false;
       }
-      if (this.end.signal.aborted) return;
       map.solved = true;
-      say("The star map lies over the picture");
+      if (map.wanted) say("The star map lies over the picture");
     }
-    map.on = on;
+    map.on = map.wanted;
     this.drawMap();
     this.sync.forEach((f) => f());
   }
@@ -827,7 +835,7 @@ export class Studio {
     });
     english.show(starmap.english);
     const on = toggle("map-on", "Show star map", (to) => void this.showMap(to));
-    on.show(map.on);
+    on.show(map.wanted);
     menu(from, element("div", { className: "group" }, on.box, element("hr"), part("figures", "Constellation lines"), part("names", "Names"), part("objects", "Nebulae, clusters, galaxies"), part("grid", "Grid"), english.box, ...(map.solved && starmap.solution && starmap.chart ? [element("p", { className: "dim", textContent: describe(starmap.solution, starmap.chart) })] : [])));
   }
 
@@ -968,11 +976,14 @@ export class Studio {
   }
 
   private async saveMap() {
+    // The saved picture has its crop and border also while the crop tool shows the complete picture.
+    const { crop, turn, frame } = this.model.live();
     const file = await this.develop("jpeg");
     if (!file) return;
     const picture = await createImageBitmap(file), out = element("canvas", { width: picture.width, height: picture.height }), over = element("canvas");
-    const { crop, turn } = this.shown(), c = out.getContext("2d")!;
-    const edge = Math.round((this.edge / $<HTMLCanvasElement>("view").width) * out.width);
+    const c = out.getContext("2d")!;
+    // The core makes the border this wide, as a part of the short side of the picture inside it.
+    const border = 0.12 * frame, edge = Math.round((Math.min(out.width, out.height) * border) / (1 + 2 * border));
     starmap.draw(over, out.width - 2 * edge, out.height - 2 * edge, { crop, turn }, this.map.parts);
     c.drawImage(picture, 0, 0);
     c.drawImage(over, edge, edge);
