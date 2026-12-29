@@ -76,9 +76,16 @@ pub struct Raw(Frame);
 
 #[wasm_bindgen]
 impl Raw {
+    /// `values` is "light" or "display" when the user has said what the numbers in TIFF and PNG files mean.
     #[wasm_bindgen(constructor)]
-    pub fn new(file: Inbox) -> Outcome<Raw> {
-        import::photo(file.0).map(Raw).map_err(fail)
+    pub fn new(file: Inbox, values: Option<String>) -> Outcome<Raw> {
+        let values = values.map(|v| v.parse()).transpose().map_err(fail)?;
+        import::photo_as(file.0, values).map(Raw).map_err(fail)
+    }
+
+    /// True when the file does not say what its numbers mean.
+    pub fn unsure(&self) -> bool {
+        self.0.source.meta.unsure
     }
 
     /// Small picture for the screen. As 32-bit numbers: width, height, and the pixels of the photo along
@@ -149,13 +156,15 @@ impl Calibrator {
     }
 
     /// `kind` is "dark", "bias" or "flat". All bias photos and darks must come before the first flat.
-    pub fn add(&mut self, kind: &str, file: Inbox) -> Outcome<()> {
+    /// `values` is the choice for the photos, as in [`Raw::new`].
+    pub fn add(&mut self, kind: &str, file: Inbox, values: Option<String>) -> Outcome<()> {
+        let values = values.map(|v| v.parse()).transpose().map_err(fail)?;
         let kind = match kind {
             "dark" => Kind::Dark,
             "bias" => Kind::Bias,
             _ => Kind::Flat,
         };
-        import::calibrator(file.0, &self.photo).and_then(|frame| self.masters.add(&frame, kind)).map_err(fail)
+        import::calibrator(file.0, &self.photo, values).and_then(|frame| self.masters.add(&frame, kind)).map_err(fail)
     }
 
     pub fn finish(self) -> Vec<u8> {
@@ -790,7 +799,8 @@ impl SkyFinder {
         }
         let size = [self.header.width, self.header.height];
         if let Some(solved) = hints.solved.take() {
-            let stars = catalogue::load(deep.as_deref()).map_err(fail)?;
+            // The bright stars are enough for this check when the file with the others is damaged.
+            let stars = catalogue::load(deep.as_deref()).or_else(|_| catalogue::load(None)).map_err(fail)?;
             hints.solved = Some(solved.check(size, &self.bright, &stars));
         }
         match starmap::find(&self.stars, size, camera, &hints, self.ground.clone(), deep.as_deref()) {

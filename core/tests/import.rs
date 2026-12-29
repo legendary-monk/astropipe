@@ -169,7 +169,7 @@ fn photos_of_other_formats_become_frames() {
     // Some cameras leave the pattern of a flat empty.
     let at = bytes.windows(4).position(|w| w == b"BGGR").unwrap();
     bytes[at..at + 4].fill(b' ');
-    let flat = import::calibrator(bytes, &f).unwrap();
+    let flat = import::calibrator(bytes, &f, None).unwrap();
     assert_eq!((flat.source.pattern, &flat.data), (f.source.pattern, &f.data));
     // Decimal numbers. The brightest pixel must not change the scale of a photo.
     for top in [15000.0, 17000.0] {
@@ -250,4 +250,34 @@ fn light_values_with_16_bits_are_recognised() {
     assert!(own.finished && !own.source.meta.unsure);
     // Photos for a stack are never guessed, or one session could be read in two ways.
     assert!(import::photo(file(0.008, false)).unwrap().data[5000] < 0.002);
+}
+
+/// A 16-bit file without a colour profile can hold light or a finished picture. The stacker asks, and the answer
+/// counts for the photos and for their darks.
+#[test]
+fn sixteen_bit_photos_can_hold_light() {
+    let level = |v: u16| ImageBuffer::<Rgb<u16>, _>::from_pixel(64, 48, Rgb([v; 3]));
+    for format in [ImageFormat::Tiff, ImageFormat::Png] {
+        let file = |v: u16| {
+            let mut out = Cursor::new(Vec::new());
+            level(v).write_to(&mut out, format).unwrap();
+            out.into_inner()
+        };
+        let share = |f: &astro_core::frame::Frame| f.data[100] * 65535.0;
+        let plain = import::photo(file(6554)).unwrap();
+        assert!(plain.source.meta.unsure);
+        let light = import::photo_as(file(6554), Some(Values::Light)).unwrap();
+        assert!(!light.source.meta.unsure && (share(&light) - 6554.0).abs() < 1.0, "{}", share(&light));
+        let screen = import::photo_as(file(6554), Some(Values::Display)).unwrap();
+        assert!(!screen.source.meta.unsure && share(&screen) < 0.2 * share(&light));
+        let dark = import::calibrator(file(655), &light, Some(Values::Light)).unwrap();
+        assert!((share(&dark) - 655.0).abs() < 1.0, "{}", share(&dark));
+    }
+    // Files that say what they mean need no question.
+    let mut jpeg = Cursor::new(Vec::new());
+    ImageBuffer::<Rgb<u8>, _>::from_pixel(64, 48, Rgb([25; 3])).write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
+    let raw = import::open(frame_dng(&Scene::phone(640, 480, 800, 3), 0)).unwrap();
+    for bytes in [jpeg.into_inner(), export::tiff(&Edit::new(raw).original())] {
+        assert!(!import::photo(bytes).unwrap().source.meta.unsure);
+    }
 }

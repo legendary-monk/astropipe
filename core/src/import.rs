@@ -72,7 +72,8 @@ pub fn photo(bytes: Vec<u8>) -> Result<Frame, String> {
     photo_as(bytes, None)
 }
 
-/// The same with the choice of the user for TIFF and PNG files.
+/// The same with the choice of the user for TIFF and PNG files. Without a choice, [`Meta::unsure`] tells if the
+/// file does not say what its numbers mean.
 pub fn photo_as(bytes: Vec<u8>, values: Option<Values>) -> Result<Frame, String> {
     // Without a guess from the brightness, because it could change in the middle of a session.
     let picture = |b: &[u8]| picture(b, values, false);
@@ -96,14 +97,15 @@ pub fn photo_as(bytes: Vec<u8>, values: Option<Values>) -> Result<Frame, String>
 }
 
 /// Opens a dark, bias or flat for the correction of `photo`. Some cameras name no colour pattern in these files.
-pub fn calibrator(bytes: Vec<u8>, photo: &Frame) -> Result<Frame, String> {
+/// `values` is the choice for the photos, because the files of one night mean the same.
+pub fn calibrator(bytes: Vec<u8>, photo: &Frame, values: Option<Values>) -> Result<Frame, String> {
     if bytes.starts_with(b"SIMPLE") && !photo.source.meta.developed {
         let fits = Fits::read(&bytes)?;
         if fits.planes == 1 && fits.pattern()?.is_none() {
             return Ok(fits.sensor(photo.source.pattern));
         }
     }
-    self::photo(bytes)
+    photo_as(bytes, values)
 }
 
 /// What a FITS file says about its purpose. Nothing for photos of the sky, and for other files. The start of
@@ -287,7 +289,8 @@ fn picture(bytes: &[u8], values: Option<Values>, guess: bool) -> Result<Linear, 
             meaning(whole, profile, &mut green.filter(|v| v.is_finite()).collect::<Vec<_>>())
         }
         None if !whole || profile == Some(true) => (Values::Light, false),
-        None => (Values::Display, false),
+        // Programs that make a finished picture add its profile to 16-bit files.
+        None => (Values::Display, deep && !guess && profile.is_none() && !own),
     };
     let light = found == Values::Light;
     let change = if light { |v| v } else { icc::linear };
