@@ -278,3 +278,72 @@ fn a_burnt_out_core_stays_white_when_it_is_held_back() {
     }
     assert!(grey(at(0.8, 110)) < 0.85 * grey(at(0.0, 110)));
 }
+
+/// The automatic look makes faint stars brighter. The sky and the nebula stay the same, and grain does not
+/// become stars.
+#[test]
+fn faint_stars_become_brighter_and_the_sky_stays_dark() {
+    let field = |star: f32, nebula: f32| {
+        let mut l = stack(0.0, nebula);
+        let mut rng = Rng::new(3);
+        for i in 0..W * H {
+            let (dx, dy) = (((i % W) % 40) as f32 - 20.0, ((i / W) % 40) as f32 - 20.0);
+            let d2 = (i % W) as f32 - NEBULA.0;
+            let d2 = d2 * d2 + ((i / W) as f32 - NEBULA.1).powi(2);
+            let light = star * (-(dx * dx + dy * dy) / 2.5).exp();
+            let glow = nebula * (-d2 / (2.0 * 30f32.powi(2))).exp();
+            for (c, p) in l.rgb.iter_mut().enumerate() {
+                let sky = glow * [1.0, 0.4, 0.4][c] + light / [2.0, 1.0, 1.5][c];
+                p[i] = sky + NOISE * rng.normal() as f32;
+            }
+        }
+        Edit::new(l)
+    };
+    let at = |starlight: f32, noise: f32| Look { starlight, noise, ..Look::default() };
+    let edit = field(12.0 * NOISE, 0.01);
+    let (as_recorded, automatic) = (edit.render(&at(1.0, 0.5)), edit.render(&Look::default()));
+    let peaks = |p: &Picture| {
+        let all: Vec<f32> = (0..W / 40 * (H / 40))
+            .map(|k| p.rgb[((k / (W / 40) * 40 + 20) * W + k % (W / 40) * 40 + 20) * 3 + 1] as f32 / 65535.0)
+            .collect();
+        all.iter().sum::<f32>() / all.len() as f32
+    };
+    let (before, after) = (peaks(&as_recorded), peaks(&automatic));
+    println!("faint stars {before:.3} as recorded, {after:.3} automatic");
+    assert!(after > before + 0.05);
+    for (x, y) in [(205, 205), (445, 285)] {
+        let (a, b) = (grey(patch(&as_recorded, x, y)), grey(patch(&automatic, x, y)));
+        println!("between the stars {a:.4} and {b:.4}");
+        assert!((a - b).abs() < 0.002);
+    }
+
+    // Only noise, also without the noise reduction.
+    let empty = field(0.0, 0.0);
+    for noise in [0.0, 0.5] {
+        let [a, b] = [1.0, 1.5].map(|v| empty.render(&at(v, noise)));
+        let changed = a.rgb.iter().zip(&b.rgb).filter(|(a, b)| a.abs_diff(**b) > 655).count() as f32 / 3.0;
+        let share = changed / (W * H) as f32;
+        println!("noise {noise}: {:.5} % of the empty sky changed", share * 100.0);
+        assert!(share < 1e-4);
+    }
+}
+
+/// An opened landscape picture has no separate ground. The sky between treetops is not a star.
+#[test]
+fn a_horizon_gets_no_bright_rim() {
+    let mut l = stack(0.0, 0.0);
+    let mut rng = Rng::new(4);
+    for i in 0..W * H {
+        let (x, y) = (i % W, i / W);
+        // Trees 14 pixels apart and 20 pixels high.
+        let ground = y as f32 > 300.0 + 20.0 * ((x % 14) as f32 / 7.0 - 1.0).abs();
+        for p in l.rgb.iter_mut() {
+            p[i] = if ground { 0.0 } else { 20.0 * NOISE } + NOISE * rng.normal() as f32;
+        }
+    }
+    let edit = Edit::new(l);
+    let [a, b] = [1.0, 1.5].map(|starlight| edit.render(&Look { starlight, background: 0.0, ..Look::default() }));
+    let changed = a.rgb.iter().zip(&b.rgb).filter(|(a, b)| a.abs_diff(**b) > 655).count();
+    println!("{changed} values changed");
+    assert!(changed < 100);
+}

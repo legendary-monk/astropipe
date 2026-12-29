@@ -30,7 +30,7 @@ pub struct Look {
     pub noise: f32,
     /// 0 shrinks stars most, 1 keeps them as recorded.
     pub stars: f32,
-    /// Brightness of the stars. 0 removes them, 1 keeps them.
+    /// Brightness of the stars. 0 removes them, 1 keeps them as recorded, 2 lifts faint stars most.
     pub starlight: f32,
     /// How much of the dark corners is corrected.
     pub corners: f32,
@@ -73,7 +73,7 @@ impl Default for Look {
             colour: 0.5,
             noise: 0.5,
             stars: 0.5,
-            starlight: 1.0,
+            starlight: 1.5,
             corners: 0.0,
             sky: 0.5,
             cores: 0.0,
@@ -469,11 +469,7 @@ impl Edit {
             return rgb;
         }
         stretch(&mut rgb, &curve);
-        let pixels = |full: usize| (full as f32 / self.scale as f32).round().max(1.0) as usize;
-        if !self.trails {
-            dim_stars(&mut rgb, w, h, look.starlight, pixels(7));
-            shape_stars(&mut rgb, w, h, 1.6 * (1.0 - look.stars.clamp(0.0, 1.0)));
-        }
+        self.stars(&mut rgb, look, &curve);
         structure(&mut rgb, w, h, look, self.scale);
         self.glow_after(&mut rgb, look, &halo, &curve);
         darken_sky(&mut rgb, look);
@@ -511,7 +507,6 @@ impl Edit {
     /// [`Edit::base`] for a landscape. `rgb` holds the true light of sky and ground.
     fn scene(mut self, mut rgb: Planes, mut noise: Vec<f32>, look: &Look, common: &mut Common) -> Planes {
         let place = self.place();
-        let pixels = |full: usize| (full as f32 / self.scale as f32).round().max(1.0) as usize;
         let (w, h, land) = (self.width, self.height, take(&mut self.land));
         let gains = common.gains.get_or_insert_with(|| {
             Glow::find(&rgb, &land, w, h, GLOW_REACH, 3.0).gains(GLOW_PART * look.background.clamp(0.0, 1.0))
@@ -569,10 +564,7 @@ impl Edit {
                 });
             }
         }
-        if !self.trails {
-            dim_stars(&mut rgb, w, h, look.starlight, pixels(7));
-            shape_stars(&mut rgb, w, h, 1.6 * (1.0 - look.stars.clamp(0.0, 1.0)));
-        }
+        self.stars(&mut rgb, look, &curve);
         structure(&mut rgb, w, h, look, self.scale);
         // The colours of the picture are already stronger.
         halo.strong = colour_strength(look.colour);
@@ -583,6 +575,22 @@ impl Edit {
             par::each(p, |i, s| *s += (land[i] / TRACE).min(1.0) * (g[i] - *s));
         }
         rgb
+    }
+
+    /// Size and brightness of the stars, after the brightness curve.
+    fn stars(&self, rgb: &mut Planes, look: &Look, curve: &Curve) {
+        if self.trails {
+            return;
+        }
+        let (w, h) = (self.width, self.height);
+        let pixels = |full: usize| (full as f32 / self.scale as f32).round().max(1.0) as usize;
+        dim_stars(rgb, w, h, look.starlight, pixels(7));
+        shape_stars(rgb, w, h, 1.6 * (1.0 - look.stars.clamp(0.0, 1.0)));
+        // Two separate stacks of the same phone photos show the same points from here on, and weaker points
+        // are mostly noise. With less noise reduction, more grain is left.
+        let sure = 1.0 + 3.5 * (1.0 - 2.0 * look.noise).max(0.0);
+        let least = curve.above_sky(sure * self.tone.noise / self.scale as f32);
+        lift_stars(rgb, w, h, look.starlight - 1.0, pixels(6), least);
     }
 
     /// Strength and colours of the halos. `usual` is the curve of the automatic look, and `warm` what the
@@ -1339,6 +1347,12 @@ impl Curve {
         Curve { sky, black, white, k: low.exp(), target }
     }
 
+    /// Brightness of a point with this much more light than the sky, compared with the sky.
+    fn above_sky(&self, light: f32) -> f32 {
+        let show = |v: f32| ((v - self.black) / (self.white - self.black) * self.k).asinh() / self.k.asinh();
+        show(self.sky + light) - show(self.sky)
+    }
+
     /// The light that gets this brightness.
     fn light(&self, v: f32) -> f32 {
         self.black + (self.white - self.black) * (v * self.k.asinh()).sinh() / self.k
@@ -1806,6 +1820,39 @@ fn shape_stars(rgb: &mut Planes, w: usize, h: usize, power: f32) {
         let shaped = base[i] + star * (star / top).powf(power * sure);
         let k = shaped / light[i];
         p.map(|v| v * k)
+    });
+}
+
+/// Makes the stars brighter, faint ones most. The smooth light around them stays the same, so a dark sky
+/// stays dark. `amount` 0 changes nothing, 1 is strong. Light wider than `r` on each side is not a star, and
+/// neither is a point that is less than `least` brighter than its surroundings.
+fn lift_stars(rgb: &mut Planes, w: usize, h: usize, amount: f32, r: usize, least: f32) {
+    if amount <= 0.0 || w < 32 || h < 32 {
+        return;
+    }
+    let light = light_of(rgb);
+    let mut base = local_level(&light, w, h);
+    // The top of a small bright nebula is above the level around it, but it is wide.
+    let wide = highest(&lowest(&light, w, h, r), w, h, r);
+    par::each(&mut base, |i, b| *b = b.max(wide[i]));
+    drop(wide);
+    // Sky between two treetops is brighter than the trees, but not brighter than the sky beside it.
+    let base = highest(&base, w, h, 2 * r);
+    let peak = highest(&light, w, h, 2);
+    let least = least.max(0.025);
+    // The faintest stars become about `k / k.asinh()` times as bright, and white stays white.
+    let k = 16.0 * amount.min(1.0);
+    let full = k.asinh();
+    par::pixels(rgb, |i, p| {
+        let (star, top) = (light[i] - base[i], peak[i] - base[i]);
+        let sure = ((top - least) / (0.7 * least)).clamp(0.0, 1.0);
+        if star <= 0.0 || sure == 0.0 || top >= 1.0 {
+            return p;
+        }
+        // The whole star gets the same factor, so its shape and its colour stay.
+        let factor = 1.0 + sure * ((top * k).asinh() / full / top - 1.0);
+        let gain = (base[i] + star * factor) / light[i];
+        p.map(|v| v * gain)
     });
 }
 
