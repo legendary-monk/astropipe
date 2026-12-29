@@ -49,6 +49,8 @@ const SHAPES = {
   halo: `<circle cx="12" cy="12" r="3" fill="currentColor"/><circle cx="12" cy="12" r="7.5" stroke-dasharray="2.5 2.5"/>`,
   detail: `<path d="M12 4 4.5 19h15z"/><path d="M12 4v15M8.3 11.5 12 15l3.7-3.5"/>`,
   nebula: `<path d="M4 15c-1.5-3.5 1-6.5 4-6 1-3.5 6-4.5 8-1.5 3.5-.5 5 3 3.5 5.5 1 3-2 5.5-5 4.5-2.5 2.5-9 2-10.5-2.5z"/><path d="M9 13c1.5-1.5 4-1.5 6 0"/>`,
+  away: `<path d="m9 5 1.5 4.5L15 11l-4.5 1.5L9 17l-1.5-4.5L3 11l4.5-1.5z" stroke-dasharray="2.6 1.9"/><path d="M14 18.5h7"/>`,
+  back: `<path d="m9 5 1.5 4.5L15 11l-4.5 1.5L9 17l-1.5-4.5L3 11l4.5-1.5z" fill="currentColor"/><path d="M17.5 15v7M14 18.5h7"/>`,
   core: `<circle cx="12" cy="12" r="2.5" fill="currentColor"/><path d="M12 5.5a6.5 6.5 0 0 1 6.5 6.5M12 18.5A6.5 6.5 0 0 1 5.5 12M20.5 15a9 9 0 0 1-5.5 5.5M3.5 9A9 9 0 0 1 9 3.5"/>`,
   stars: `<path d="m9 5 1.5 4.5L15 11l-4.5 1.5L9 17l-1.5-4.5L3 11l4.5-1.5z"/><path d="M18 5v4m-2-2h4M17 16.5v3m-1.5-1.5h3"/>`,
   spikes: `<path d="M12 2.5v19M2.5 12h19M7.5 7.5l9 9m0-9-9 9"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/>`,

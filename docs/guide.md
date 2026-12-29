@@ -83,7 +83,10 @@ Each pass is a layer. A layer changes the picture below it and stays open to cha
 | Light and colour | Levels, curves, hyperbolic, colour, picked colour, channel mixer, single colour |
 | Clean | Gradient removal, noise and colour blotches, banding, blue halos |
 | Nebula | Nebula (lifts, sharpens and colours it without the stars), bright core |
+| Stars apart | "Stars away" takes the stars out and keeps them, "Stars back" returns them. All layers between the two change only the nebula |
 | Shape | Sharpen or soften, stars (size, light, colour), star spikes |
+
+Stars and nebulae need different stretches: what shows a faint nebula makes stars too large. The action "Edit without the stars" adds "Stars away" and "Stars back". Each new pass then goes between the two, and the stars keep their size and colour. "Stars back" has sliders for the brightness, the faint stars and the colour. Hide it to see the picture without stars. "Deep nebula, stars apart" adds these two with a stretch, core protection, local contrast and colour, and every step stays open to change. The stars are found by their shape, without a neural network: in very dense star fields some small ones stay.
 
 The colour layer changes all colours or only one, such as the reds of a nebula, and leaves the noise of the empty sky alone.
 

@@ -1,5 +1,5 @@
 // The edits of the open picture: the look, its history, and the pass that is being set.
-import { KINDS, isPass, layer } from "./layers";
+import { KINDS, isPass, layer, topOf } from "./layers";
 import type { Layer, Pass } from "./layers";
 import { describe } from "./tone";
 import { AUTO } from "./tools";
@@ -55,7 +55,8 @@ export class Model {
   live(): Look {
     const d = this.draft;
     if (!d) return this.look;
-    return { ...this.look, layers: put(this.look.layers, d.at, d.layer) };
+    const { layers } = this.look;
+    return { ...this.look, layers: d.fresh ? [...layers.slice(0, d.at), d.layer, ...layers.slice(d.at)] : put(layers, d.at, d.layer) };
   }
 
   get touched(): boolean {
@@ -165,11 +166,11 @@ export class Model {
 
   // --------------------------------------------------------------------------------- passes
 
-  /** Opens a new pass on top of the picture. */
+  /** Opens a new pass on top of the picture, below stars that come back later. */
   begin(kind: Pass["kind"]) {
     this.settle();
     const fresh = layer(KINDS[kind].start());
-    this.draft = { at: this.look.layers.length, fresh: true, layer: fresh, trail: [fresh], pos: 0 };
+    this.draft = { at: topOf(this.look.layers), fresh: true, layer: fresh, trail: [fresh], pos: 0 };
     this.preview = true;
   }
 

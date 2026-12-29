@@ -7,7 +7,7 @@ import { develop, download } from "./files";
 import type { FileKind } from "./files";
 import { WHOLE, fits, quarter, refit, spin } from "./frame";
 import type { Icon } from "./icons";
-import { KINDS, NOTHING, PICKED, circleOf, isPainted, isPass, layer, neutralArea, pickedColour } from "./layers";
+import { KINDS, NOTHING, PICKED, circleOf, isPainted, isPass, layer, neutralArea, pickedColour, topOf } from "./layers";
 import type { Effect, Kind, Layer, Pass, Point, Stroke } from "./layers";
 import type { Model } from "./model";
 import { Border } from "./border";
@@ -512,9 +512,17 @@ export class Studio {
     model.settle();
     // Stripes add to the light, so they can be subtracted only before a stretch.
     const stretch = model.look.layers.findIndex((l) => isPass(l.effect));
-    const from = stretch >= 0 && fresh.every((l) => l.effect.kind === "banding") ? Math.min(stretch, model.selected + 1) : model.selected + 1;
+    // What changes stars goes above "Stars back", and everything else below it.
+    const forStars = fresh.some((l) => ["stars", "halo", "spikes"].includes(l.effect.kind));
+    const next = forStars ? model.selected + 1 : Math.min(model.selected + 1, topOf(model.look.layers));
+    const from = stretch >= 0 && fresh.every((l) => l.effect.kind === "banding") ? Math.min(stretch, next) : next;
     model.arrange((ls) => [...ls.slice(0, from), ...fresh, ...ls.slice(from)], label, () => from + fresh.length - 1);
     this.update();
+  }
+
+  /** Brightness of the empty sky. A nebula can fill more than half of the picture. */
+  get sky() {
+    return Math.min(0.3, Math.max(0.02, ...[0, 1, 2].map((c) => quantile(this.result, c, 0.25))));
   }
 
   /** Nothing has stretched the picture yet, so a tool can hardly show its effect. */
@@ -529,7 +537,8 @@ export class Studio {
       this.open = kind as Pass["kind"];
       return this.update();
     }
-    this.insert([layer(KINDS[kind].start())], `Add ${KINDS[kind].label.toLowerCase()}`);
+    // The stars go away and come back, with room for layers between the two.
+    this.insert((kind === "away" ? (["away", "back"] as const) : [kind]).map((k) => layer(KINDS[k].start())), `Add ${KINDS[kind].label.toLowerCase()}`);
     if (this.dark) say(DARK);
   }
 

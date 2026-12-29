@@ -27,6 +27,8 @@ export type Effect =
   | { kind: "detail"; fine: number; medium: number; large: number; fade: number }
   | { kind: "stars"; size: number; light: number; colour: number }
   | { kind: "nebula"; lift: number; contrast: number; colour: number; stars: number }
+  | { kind: "away" }
+  | { kind: "back"; light: number; faint: number; colour: number }
   | { kind: "core"; amount: number; contrast: number }
   | { kind: "spikes"; length: number; width: number; rays: number; angle: number; count: number };
 /** Layers that start with a tap on the picture. */
@@ -186,6 +188,17 @@ export const KINDS: Record<Kind, Info> = {
       { key: "stars", label: "Star brightness", help: "Zero shows the nebula without stars." },
     ],
   },
+  away: {
+    label: "Stars away", help: "Every layer above works without stars, until \"Stars back\". Hide \"Stars back\" to see the picture without stars.",
+    start: () => ({ kind: "away" }),
+  },
+  back: {
+    label: "Stars back", help: "Adds the stars that \"Stars away\" has kept. New layers go below this one, so they do not change the stars.",
+    start: () => ({ kind: "back", light: 1, faint: 0, colour: 0 }),
+    fields: [
+      { key: "light", label: "Brightness", to: 2 }, { key: "faint", label: "Hold back faint stars" }, { key: "colour", label: "Colour", ...both },
+    ],
+  },
   core: {
     label: "Bright core", help: "Brings back the structure in a core that looks burnt out.",
     start: () => ({ kind: "core", amount: 0.6, contrast: 0.5 }),
@@ -227,11 +240,14 @@ export function layer(effect: Effect, name = KINDS[effect.kind].label, rest: Par
   return { name, on: true, opacity: 1, blend: "normal", mask: { area, invert, strokes: [] }, effect, ...own };
 }
 
+/** Position for a new layer on top. It stays below "Stars back", so that the stars do not change. */
+export const topOf = (layers: Layer[]) => layers.length - (layers.at(-1)?.effect.kind === "back" ? 1 : 0);
+
 const all = (points: Point[]): Effect => ({ kind: "curves", points: [points, line(), line(), line()] });
 
 /** Each action adds ordinary layers, so every step stays open to change. A number is the width of
- *  a black border. */
-export const ACTIONS: { group: string; items: [string, () => Layer[] | number][] }[] = [
+ *  a black border. `sky` is the brightness of the empty sky. */
+export const ACTIONS: { group: string; items: [string, (sky: number) => Layer[] | number][] }[] = [
   { group: "Gradients", items: [
     ["Colour gradient removal", () => [layer({ kind: "gradient", fine: 1, tint_only: true, keep: false }, "Colour gradient")]],
     ["Light pollution removal", () => [layer({ kind: "gradient", fine: 0.3, tint_only: false, keep: false }, "Light pollution")]],
@@ -254,6 +270,15 @@ export const ACTIONS: { group: string; items: [string, () => Layer[] | number][]
     ["Vertical banding reduction", () => [layer({ kind: "banding", rows: 0, columns: 1 }, "Vertical banding")]],
   ] },
   { group: "Nebulae and galaxies", items: [
+    ["Edit without the stars", () => [layer(KINDS.away.start()), layer(KINDS.back.start())]],
+    ["Deep nebula, stars apart", (sky) => [
+      layer(KINDS.away.start()),
+      layer({ ...all([[0, 0], [sky, 0.45 * sky], [sky + 0.19, sky + 0.22], [0.7, 0.76], [1, 1]]), keep: true } as Effect, "Nebula stretch"),
+      layer({ kind: "core", amount: 0.7, contrast: 0.4 }),
+      layer({ kind: "detail", fine: 0.1, medium: 0.25, large: 0.25, fade: 0.3 }, "Local contrast"),
+      layer(colour({ saturation: 0.05, vibrance: 0.25 }), "Nebula colour"),
+      layer({ kind: "back", light: 0.9, faint: 0.35, colour: 0.15 }),
+    ]],
     ["Local contrast", () => [layer({ kind: "detail", fine: 0.1, medium: 0.25, large: 0.4, fade: 0.3 }, "Local contrast")]],
     ["Sharpen, mostly lighter", () => [layer({ kind: "detail", fine: 0.6, medium: 0.4, large: 0, fade: 0.7 }, "Sharpen")]],
     ["Lighten nebulae, dim stars", () => [layer({ kind: "nebula", lift: 0.6, contrast: 0.1, colour: 0.2, stars: 0.6 }, "Lighter nebulae")]],

@@ -105,6 +105,7 @@ fn area_effects() -> Vec<Effect> {
         Effect::Stars { size: 0.0, light: 1.0, colour: 0.8 },
         Effect::Nebula { lift: 0.6, contrast: 0.5, colour: 0.5, stars: 0.8 },
         Effect::Core { amount: 0.7, contrast: 0.6 },
+        Effect::Away,
         Effect::Spikes { length: 0.4, width: 0.4, rays: 4, angle: 0.25, count: 0.5 },
     ]
 }
@@ -890,5 +891,86 @@ fn an_edit_point_changes_only_its_circle() {
         let after = preview.render(&with(vec![layer]), Some(0)).picture;
         assert_eq!(patch(&after, at, 3), patch(&before, at, 3));
         assert!(grey_change(&after, outside) > 0.01);
+    }
+}
+
+fn back(light: f32, faint: f32, colour: f32) -> Effect {
+    Effect::Back { light, faint, colour }
+}
+
+#[test]
+fn the_stars_go_away_and_come_back() {
+    let edit = plain(2);
+    let show = |effects: Vec<Effect>| edit.render(&with(effects.into_iter().map(Layer::new).collect()));
+    let full = |at: (usize, usize)| (2 * at.0, 2 * at.1);
+    let star = |p: &Picture| grey(patch(p, full(STAR), 2)) - grey(patch(p, full(SKY), 16));
+    let nebula = |p: &Picture| grey(patch(p, full(NEBULA), 8));
+    let before = show(vec![]);
+
+    // Without a layer between the two, the picture stays as it was.
+    let same = show(vec![Effect::Away, back(1.0, 0.0, 0.0)]);
+    let far = before.rgb.iter().zip(&same.rgb).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(far < 65535 / 12, "{far}");
+    assert!((star(&same) - star(&before)).abs() < 0.005);
+
+    // A layer between the two changes the nebula and not the stars.
+    let gone = show(vec![Effect::Away]);
+    assert!(star(&gone).abs() < 0.03 * star(&before), "{} of {}", star(&gone), star(&before));
+    assert!((nebula(&gone) - nebula(&before)).abs() < 0.02);
+    let dark = || lines(&[[0.0, 0.0], [0.5, 0.2], [1.0, 0.7]]);
+    let (between, above) = (show(vec![Effect::Away, dark(), back(1.0, 0.0, 0.0)]), show(vec![dark()]));
+    assert!((nebula(&between) - nebula(&above)).abs() < 0.02 && nebula(&between) < 0.7 * nebula(&before));
+    assert!(star(&between) > 0.9 * star(&before) && star(&above) < 0.8 * star(&before));
+
+    // The sliders of the stars.
+    let light = |effect| star(&show(vec![Effect::Away, effect]));
+    assert!(light(back(0.0, 0.0, 0.0)).abs() < 0.03 * star(&before));
+    assert!((light(back(0.5, 0.0, 0.0)) / star(&before) - 0.5).abs() < 0.1);
+    assert!(light(back(2.0, 0.0, 0.0)) > light(back(1.0, 0.0, 0.0)) + 0.01);
+    let tint = |effect| {
+        let p = patch(&show(vec![Effect::Away, effect]), full(STAR), 2);
+        p[0] - p[2]
+    };
+    assert!(tint(back(1.0, 0.0, 1.0)) > tint(back(1.0, 0.0, 0.0)) && tint(back(1.0, 0.0, -1.0)).abs() < 0.03);
+
+    // Alone, or below the first layer, "back" has no stars to give.
+    assert!(show(vec![back(1.0, 0.0, 0.0), Effect::Away]).rgb == gone.rgb);
+}
+
+#[test]
+fn stars_away_works_before_the_stretch_and_in_a_painted_area() {
+    let edit = plain(1);
+    let hand =
+        || Layer::new(Effect::Hyperbolic { amount: 6.0, focus: 2.0, centre: 0.004, low: 0.0, high: 1.0, keep: false });
+    let star = |p: &Picture, at| grey(patch(p, at, 1)) - grey(patch(p, SKY, 8));
+    let linear = |layers| edit.render(&Look { linear: true, ..with(layers) });
+    let (before, gone) = (linear(vec![hand()]), linear(vec![Layer::new(Effect::Away), hand()]));
+    assert!(star(&gone, STAR) < 0.1 * star(&before, STAR));
+    let again = linear(vec![Layer::new(Effect::Away), hand(), Layer::new(back(1.0, 0.0, 0.0))]);
+    assert!(star(&again, STAR) > 0.6 * star(&before, STAR));
+
+    // Painted, only the stars in the area go, and only they come back.
+    let place = [STAR.0 as f32 / W as f32, STAR.1 as f32 / H as f32];
+    let dab = Stroke { r: 0.03, erase: false, fill: false, strength: 1.0, soft: 0.5, points: vec![place] };
+    let own = Layer { mask: Mask { strokes: vec![dab], ..Mask::default() }, ..Layer::new(Effect::Away) };
+    let (before, gone) = (edit.render(&with(vec![])), edit.render(&with(vec![own])));
+    let other = (STAR.0 + 160, STAR.1);
+    assert!(star(&gone, STAR) < 0.1 * star(&before, STAR));
+    assert!((star(&gone, other) - star(&before, other)).abs() < 1e-3);
+}
+
+#[test]
+fn the_heart_of_a_nebula_is_no_star() {
+    // A small star on a wide bright cloud that is burnt out in its centre.
+    let at = (400.0, 480.0);
+    let edit = scene(1, |c, x, y| {
+        let far = (x as f32 - at.0).hypot(y as f32 - at.1);
+        0.8 * (-(far / 2.0).powi(2)).exp() + [0.02, 0.05, 0.05][c] * (-far / 30.0).exp()
+    });
+    let (before, after) = (edit.render(&with(vec![])), edit.render(&with(vec![Layer::new(Effect::Away)])));
+    for x in [412, 425, 440] {
+        let (a, b) = (grey(patch(&before, (x, 480), 2)), grey(patch(&after, (x, 480), 2)));
+        println!("{x}: {a} to {b}");
+        assert!(b > 0.9 * a);
     }
 }

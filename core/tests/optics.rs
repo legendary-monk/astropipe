@@ -372,9 +372,14 @@ fn detail_view_equals_the_file() {
     });
     curve.mask.strokes = vec![painted];
     let even = Layer::new(Effect::Gradient { fine: 0.0, tint_only: false, keep: false });
-    for (name, mut l) in [("sky", sky.stack()), ("landscape", landscape(&sky))] {
-        let look =
-            Look { deblur: 1.0, glow: 0.7, warmth: 0.6, layers: vec![curve.clone(), even.clone()], ..Look::default() };
+    let stars = Layer::new(Effect::Back { light: 1.2, faint: 0.2, colour: 0.2 });
+    let apart = vec![Layer::new(Effect::Away), curve.clone(), even.clone(), stars];
+    for (name, mut l, layers) in [
+        ("sky", sky.stack(), vec![curve.clone(), even.clone()]),
+        ("landscape", landscape(&sky), vec![curve.clone(), even.clone()]),
+        ("stars apart", sky.stack(), apart),
+    ] {
+        let look = Look { deblur: 1.0, glow: 0.7, warmth: 0.6, layers, ..Look::default() };
         let edit = Edit::new(l.clone());
         let full = edit.render(&look);
         let mut preview = Preview::new(edit.reduced(2));
