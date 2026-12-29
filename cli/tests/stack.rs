@@ -254,6 +254,43 @@ fn phone_sessions_give_an_even_sky() {
     }
 }
 
+/// A phone corrects most of its lens shading with a map in the file. The weak rest must not become a bright disc
+/// after the stretch, and light from one side must stay in the linear stack.
+#[test]
+fn weak_shading_of_a_wide_lens_leaves_no_disc() {
+    for (loss, side) in [(0.16, 0.0), (0.28, 0.0), (0.16, 0.5)] {
+        let mut scene = Scene::phone(1200, 900, 1000, 41);
+        (scene.exposure_s, scene.interval_s, scene.satellite_rate) = (20.0, 31.0, 0.0);
+        (scene.shading, scene.gradient) = ([loss, 0.95 * loss, 0.9 * loss], side);
+        let s = stack(&scene, 25, Options::default());
+        assert_eq!(s.plan.accepted(), 25);
+        let edit = astro_core::edit::Edit::new(s.linear);
+        let p = edit.develop(&Default::default());
+        let block = |x0: usize, y0: usize| {
+            let mut v: Vec<u16> = (0..1600).map(|i| p.rgb[((y0 + i / 40) * p.width + x0 + i % 40) * 3 + 1]).collect();
+            v.sort();
+            v[640] as f32 / 257.0
+        };
+        // Typical sky at each distance from the centre, as in a picture of 8 bits.
+        let mut rings = vec![Vec::new(); 9];
+        for (y, x) in (0..p.height / 40).flat_map(|y| (0..p.width / 40).map(move |x| (y * 40, x * 40))) {
+            let (dx, dy) = (x as f32 + 20.0 - p.width as f32 / 2.0, y as f32 + 20.0 - p.height as f32 / 2.0);
+            let r = dx.hypot(dy) / (p.width as f32 / 2.0).hypot(p.height as f32 / 2.0);
+            rings[(r * 10.0) as usize % 9].push(block(x, y));
+        }
+        let rings: Vec<f32> = rings
+            .iter_mut()
+            .map(|r| {
+                r.sort_by(f32::total_cmp);
+                r[r.len() / 2]
+            })
+            .collect();
+        let range = rings.iter().copied().fold(0.0, f32::max) - rings.iter().copied().fold(255.0, f32::min);
+        println!("shading {loss}, side {side}: range of the rings {range:.1} steps {rings:.0?}");
+        assert!(range < 6.0);
+    }
+}
+
 /// A nebula in the picture centre looks like lens shading, but it moves with the stars. It must stay.
 /// With strong shading as well, both stay, because the stacker cannot separate them.
 #[test]
@@ -279,6 +316,31 @@ fn a_nebula_in_the_centre_is_no_lens_shading() {
         println!("shading {shading:?}: light of the nebula {light:.2}");
         // 0.14 and 0.36 when the round part of the sky counts as shading.
         assert!(light > 0.9 && (shading[0] > 0.0 || light < 1.1));
+    }
+}
+
+/// A large nebula or a star cloud in the middle of a wide picture is as weak as the shading that a phone leaves. It
+/// must stay.
+#[test]
+fn a_wide_lens_keeps_a_faint_cloud_in_the_centre() {
+    for radius in [0.1, 0.2] {
+        let (w, h) = (1200usize, 900usize);
+        let mut scene = Scene::phone(w, h, 1000, 43);
+        (scene.exposure_s, scene.interval_s, scene.satellite_rate, scene.gradient) = (20.0, 31.0, 0.0, 0.0);
+        let dir = scene.unproject([w as f64 / 2.0, h as f64 / 2.0], 12);
+        scene.glows.push(astro_synth::scene::Glow { dir, radius: radius * w as f64, level: [6.0, 9.0, 7.0] });
+        let s = stack(&scene, 25, Options::default());
+        let l = &s.linear;
+        let level = |x: usize, y: usize| {
+            let mut v: Vec<f32> = (0..3600).map(|i| l.rgb[1][(y - 30 + i / 60) * l.width + x - 30 + i % 60]).collect();
+            v.sort_by(f32::total_cmp);
+            v[1440] * (scene.white - scene.black)
+        };
+        let (x, y) = (l.width / 2, l.height / 2);
+        let sides = (level(60, y) + level(l.width - 60, y)) / 2.0;
+        let light = (level(x, y) - sides) / 9.0;
+        println!("radius {radius}: light of the cloud {light:.2}");
+        assert!(light > 0.85 && light < 1.1);
     }
 }
 
