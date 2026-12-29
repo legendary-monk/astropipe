@@ -61,15 +61,16 @@ Nothing is invented: there is no generative AI. Two tools are decoration and say
 
 ### Tools on the picture
 
-Three tools stand at the left. Two fingers always move and zoom the picture, and a short tap with two fingers is "Undo".
+Four tools stand at the left. Two fingers always move and zoom the picture, and a short tap with two fingers is "Undo".
 
 | Tool | How it works |
 |---|---|
 | Crop | Drag a corner or an edge, or drag inside to move the frame. "Straighten" turns the picture by up to 15 degrees, and the frame gets smaller so that no black corner is left. The crop removes nothing: open the tool again to change it |
-| Pick colour | Tap a colour. Its sliders open at once: saturation, brightness and hue change this colour and colours like it. "Range" and "Soft edge" say how many similar hues change too, and "Show selection" shows them |
+| Pick colour | Tap a colour, or drag: a magnifier shows the exact pixel with its red, green and blue values. The panel names the colour and shows it before and after your change. Saturation, hue, brightness, contrast, blue to orange and green to magenta change this colour and colours like it, everywhere in the picture. "Range" and "Soft edge" say how many similar hues change too, and "Show selection" shows them. Drag the square to take another pixel; the sliders stay |
+| Edit point | Tap a place. A circle appears, and the sliders change only what lies inside it. Drag the point to move it. Pinch inside the circle, drag its handle or use "Circle size" to change its size, and "Soft edge" to change its border. Tap elsewhere for one more point. "Only colours like the centre" leaves other colours in the circle alone, and "Outside the circle instead" changes everything else |
 | Paint area | Paint with the brush or draw with the lasso, then move the sliders. Only the painted area changes |
 
-Each picked colour and each painted area is a layer, so you can change or delete it later. A place in the sky with too little colour cannot be told from its neighbours. The app then offers "Make this area neutral", which takes the false colour out of the dim sky and leaves the nebula alone. Stronger colours and more brightness start above the colour noise of the sky, so the sky of a clean picture gets no grain. When the picture is noisy, the app says so: reduce the noise first, then pick the colour again.
+Each picked colour, edit point and painted area is a layer, so you can change or delete it later. Every place can be edited. In a grey place, saturation and hue have little to work with, and the panel says so: "Blue to orange" and "Green to magenta" add colour there, and "Make this area neutral" takes false colour out of the dim sky and leaves the nebula alone. A place that is burnt out to white holds no colour. When the picture is noisy, reduce the noise first, because stronger colours also show more grain.
 
 The brightness of a picked colour stays the same while you change its saturation or hue. The app measures it as luminance after ITU-R BT.709, and compares colours in OKLCh by Björn Ottosson.
 

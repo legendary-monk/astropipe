@@ -7,7 +7,7 @@ import { develop, download } from "./files";
 import type { FileKind } from "./files";
 import { WHOLE, fits, quarter, refit, spin } from "./frame";
 import type { Icon } from "./icons";
-import { KINDS, NOTHING, PICKED, isPainted, isPass, layer, neutralArea, pickedColour } from "./layers";
+import { KINDS, NOTHING, PICKED, circleOf, isPainted, isPass, layer, neutralArea, pickedColour } from "./layers";
 import type { Effect, Kind, Layer, Pass, Point, Stroke } from "./layers";
 import type { Model } from "./model";
 import { Border } from "./border";
@@ -15,9 +15,11 @@ import { describe, starmap } from "./starmap";
 import type { Parts as MapParts } from "./starmap";
 import type { Found, StarShape } from "./worker";
 import type { Calibrator } from "./calibration";
-import { actionsPanel, basePanel, historyPanel, infoPanel, layersPanel, stackPanel, summary, thumb } from "./panels";
+import { LEAST_CIRCLE, actionsPanel, basePanel, historyPanel, infoPanel, layersPanel, stackPanel, summary, thumb } from "./panels";
 import type { Panel } from "./panels";
 import { PassPanel } from "./pass";
+import { Points } from "./points";
+import type { Held, Spot } from "./points";
 import { Remote } from "./rpc";
 import type { Result, Settings } from "./store";
 import { pick } from "./tone";
@@ -25,7 +27,7 @@ import type { Tone } from "./tone";
 import type { Look } from "./tools";
 import { Viewer } from "./viewer";
 
-export type Tool = "hand" | "crop" | "pick" | "in" | "out" | "lasso" | "sky" | "land";
+export type Tool = "hand" | "crop" | "pick" | "point" | "in" | "out" | "lasso" | "sky" | "land";
 export type PanelName = Pass["kind"] | "layers" | "actions" | "base" | "stack" | "history" | "info";
 
 const DARK = "The layer is there, but the picture is still dark. First open Levels and tap Auto and Apply";
@@ -36,18 +38,12 @@ const RAIL: [PanelName, string, string][] = [
   ["actions", "Actions", "A"], ["base", "Base", "S"], ["stack", "Stacking", "W"], ["history", "History", "G"], ["info", "Histogram", "T"],
 ];
 /** Without a tool, a finger moves the picture. */
-const KEYS: Record<string, Tool> = { h: "hand", k: "crop", i: "pick", b: "in", e: "out", o: "lasso" };
+const KEYS: Record<string, Tool> = { h: "hand", k: "crop", i: "pick", x: "point", b: "in", e: "out", o: "lasso" };
 const isPaint = (t: Tool) => t === "in" || t === "out" || t === "lasso";
 const PAINTED = "Painted area";
 /** Step of the history that a tap with the picker makes. */
 const PICK = "Pick colour";
-/** Why a tap did not make a layer. */
-type Ask = { why: "dark" | "white" | "grey"; found: Found };
-const ASKS = {
-  dark: "The picture is not stretched yet. Open Levels and tap Auto, then pick a colour.",
-  white: "This star's centre is white (clipped). Tap the star's rim or a nebula.",
-  grey: "This spot is almost grey: too little colour to select.",
-};
+const POINT = "Edit point";
 const RATIOS: [string, string][] = [["free", "Free"], ["same", "Original"], ["1", "1:1"], ["1.5", "3:2"], ["1.3333", "4:3"], ["1.7778", "16:9"]];
 
 /** Fixed places for the panels that are always open on a computer screen. */
@@ -92,7 +88,6 @@ export class Studio {
   /** The panel that comes back after painting or cropping on a small screen. */
   private stash: PanelName | undefined;
   private brush = { size: 0.04, strength: 0.8, soft: 0.6, feather: 0.005, fill: 1, erase: false, lasso: false };
-  private ask: Ask | undefined;
   private cropFrom: Look | undefined;
   /** The frame that the user has set. Another angle or shape starts from it, so the way back loses nothing. */
   private held = { crop: WHOLE, tilt: 0 };
@@ -116,6 +111,7 @@ export class Studio {
     const page = $<HTMLTemplateElement>("workspace").content.cloneNode(true);
     $("result").replaceChildren(page);
     this.border = new Border($("border"), () => this.update());
+    this.points = new Points($("points"), $("view"));
     this.border.strokes = structuredClone(file.settings?.strokes ?? []);
     this.viewer = new Viewer($("stage"), $("sheet"), $("crop"), {
       cropped: (crop) => {
@@ -126,6 +122,8 @@ export class Studio {
       hold: (on) => void this.previous(on),
       zoomed: (scale) => {
         $("zoom").firstElementChild!.textContent = `${scale < 0.1 ? (scale * 100).toFixed(1) : Math.round(scale * 100)} %`;
+        // The marks keep their size on the screen.
+        this.points?.show(this.marks());
         this.moved();
       },
       hover: (x, y) => this.hover(x, y),
@@ -232,6 +230,7 @@ export class Studio {
     this.border.use(line);
     this.viewer.showCrop(this.tool === "crop" ? model.look.crop : undefined);
     this.connect();
+    this.points.show(this.marks());
     this.drawStrip();
     // The next picture can take a moment. The tint of the mask must not wait for it.
     if (!this.maskShown) $("mask").hidden = true;
@@ -246,7 +245,7 @@ export class Studio {
   private shown(): Look {
     const { model } = this, d = model.draft, look = model.live();
     const layers = d ? look.layers.map((l, i) => (i === d.at ? { ...l, on: l.on && model.preview && (!d.fresh || model.touched) } : l)) : look.layers;
-    const seen = this.selection ? layers.map((l, i) => (i === model.target && l.effect.kind === "picked" ? { ...l, effect: { ...l.effect, show: true } } : l)) : layers;
+    const seen = this.selection ? layers.map((l, i) => (i === model.target && (l.effect.kind === "picked" || l.effect.kind === "point") ? { ...l, effect: { ...l.effect, show: true } } : l)) : layers;
     return { ...look, layers: seen, ...(this.uncut ? { crop: WHOLE, frame: 0 } : {}), ...(this.tool === "sky" || this.tool === "land" ? { tilt: 0 } : {}) };
   }
 
@@ -581,13 +580,14 @@ export class Studio {
 
   /** The tool belongs to one layer. */
   private get works() {
-    return isPaint(this.tool) || (this.tool === "pick" && !this.tone);
+    return isPaint(this.tool) || this.tool === "point" || (this.tool === "pick" && !this.tone);
   }
 
   /** The panel shows only the layer of the tool. */
   get closeUp() {
     const l = this.model.live().layers[this.model.target];
-    return this.works && !DESK.matches && !!l && (isPaint(this.tool) || PICKED.includes(l.effect.kind));
+    if (!this.works || DESK.matches || !l) return false;
+    return isPaint(this.tool) || (this.tool === "point" ? l.effect.kind === "point" : l.effect.kind === "picked" || l.effect.kind === "neutral");
   }
 
   /** Nobody painted or changed anything, so the layer that a tool has made goes away again. */
@@ -601,8 +601,7 @@ export class Studio {
     const { model } = this;
     if (this.tool === "crop") model.commit("Crop");
     if (this.tool !== "hand") this.maskShown = false;
-    if (this.works && !isPaint(next) && next !== "pick") this.drop(PAINTED, PICK);
-    this.ask = undefined;
+    if (this.works && !isPaint(next) && next !== this.tool) this.drop(PAINTED, PICK, POINT);
     this.selection = false;
     this.cropFrom = undefined;
     this.tool = "hand";
@@ -610,7 +609,7 @@ export class Studio {
   }
 
   use(tool: Tool, tone?: Tone): void {
-    const { model } = this, paint = isPaint(tool), large = !["hand", "pick"].includes(tool);
+    const { model } = this, paint = isPaint(tool), large = !["hand", "pick", "point"].includes(tool);
     if (paint && model.target < 0) return this.paintArea();
     const was = this.open ?? this.stash;
     if (tool === "crop" && this.tool !== "crop") model.settle();
@@ -623,6 +622,11 @@ export class Studio {
       // The full picture keeps its shape. A frame of the user stays free.
       this.ratio = JSON.stringify(model.look.crop) === JSON.stringify(WHOLE) ? "same" : "free";
       this.viewer.ratio = this.ratio === "same" ? 1 : undefined;
+    }
+    if (tool === "point" && !circleOf(model.live().layers[model.target])) {
+      model.settle();
+      const last = model.look.layers.reduce((found, l, i) => (circleOf(l) ? i : found), -1);
+      if (last >= 0) model.selected = last;
     }
     if (paint) {
       this.maskShown = true;
@@ -638,10 +642,10 @@ export class Studio {
   private paintArea(): void {
     const { model, brush } = this;
     model.settle();
-    this.drop(PICK);
+    this.drop(PICK, POINT);
     const chosen = model.look.layers[model.selected];
     [brush.erase, brush.lasso] = [false, false];
-    if (chosen && !isPass(chosen.effect) && (isPainted(chosen.mask) || PICKED.includes(chosen.effect.kind))) return this.use("in");
+    if (chosen && !isPass(chosen.effect) && !circleOf(chosen) && (isPainted(chosen.mask) || PICKED.includes(chosen.effect.kind))) return this.use("in");
     const fresh = layer({ ...KINDS.colour.start(), saturation: 0, vibrance: 0 } as Layer["effect"], PAINTED);
     fresh.mask.strokes = [NOTHING];
     model.arrange((ls) => [...ls, fresh], PAINTED, (ls) => ls.length - 1);
@@ -649,41 +653,147 @@ export class Studio {
     say(`A new layer "${PAINTED}" was added. Paint where it acts, then move its sliders`);
   }
 
-  /** The second left tool. A tap makes a layer that changes the colour under the finger. */
+  /** The second left tool. Every tap makes a layer that changes the colour under the finger. */
   private async pickAt(x: number, y: number) {
-    const { model } = this;
+    const { model } = this, spot = this.origin(x, y);
     model.settle();
-    this.ask = undefined;
     this.selection = false;
+    const found = await this.read(spot);
+    if (!found || this.tool !== "pick" || this.tone) return;
+    this.take({ kind: "picked", ...pickedColour(found.at, found.noise, found.light, spot) }, PICK);
+    if (this.dark) say("The picture is still dark. Colours show better after a stretch with Levels");
+  }
+
+  /** The colour at a place, below the layer `under`. Nothing when the user has changed something meanwhile. */
+  private async read([u, v]: Point, under?: number): Promise<Found | undefined> {
+    const { look } = this.model, text = JSON.stringify({ ...look, layers: look.layers.slice(0, under) });
     $("busy").textContent = "Reading the colour";
-    const look = JSON.stringify(model.look), found = await this.remote.call("pick", look, ...this.origin(x, y)).catch(() => undefined);
+    const found = await this.remote.call("pick", text, u, v).catch(() => undefined);
     if (!this.running) $("busy").textContent = "";
-    // The user has changed something, or has taken another tool.
-    if (!found || this.tool !== "pick" || this.tone || this.end.signal.aborted || look !== JSON.stringify(model.look)) return;
-    if (this.dark) this.wonder("dark", found);
-    else this.check(found);
+    return this.end.signal.aborted || look !== this.model.look ? undefined : found ?? undefined;
   }
 
-  private check(found: Found) {
-    if (found.white) return this.wonder("white", found);
-    if (found.grey) return this.wonder("grey", found);
-    this.take(found);
-  }
-
-  private wonder(why: Ask["why"], found: Found) {
-    this.ask = { why, found };
-    this.update();
-  }
-
-  /** Adds the layer for a tapped colour on top and opens its sliders. */
-  private take({ at, noise, uneven }: Found, effect: Effect = pickedColour(at, noise)) {
-    const { model } = this, neutral = effect.kind === "neutral";
-    this.ask = undefined;
-    this.drop(PICK);
-    model.arrange((ls) => [...ls, layer(effect)], neutral ? "Neutral area" : PICK, (ls) => ls.length - 1);
+  /** Adds the layer for a tap on top and opens its sliders. */
+  private take(effect: Effect, label: string, strokes: Stroke[] = []) {
+    const { model } = this;
+    this.drop(PICK, POINT);
+    const fresh = layer(effect, label === POINT ? `${POINT} ${1 + Math.max(0, ...model.look.layers.map((l) => (l.effect.kind === "point" ? parseInt(l.name.split(" ").pop()!) || 0 : 0)))}` : undefined);
+    fresh.mask.strokes = strokes;
+    model.arrange((ls) => [...ls, fresh], label, (ls) => ls.length - 1);
     if (!DESK.matches) this.open = "layers";
-    if (uneven) say("This spot has varied brightness. Check the preview.");
     this.update();
+  }
+
+  /** Takes the colour out of the sky at the picked place, instead of changing the picked colour. */
+  neutral() {
+    const { model } = this, { target } = model, l = model.live().layers[target];
+    if (l?.effect.kind !== "picked") return;
+    const { at, spot } = l.effect;
+    model.arrange((ls) => ls.map((old, i) => (i === target ? layer({ ...neutralArea(at), spot } as Effect) : old)), "Neutral area", () => target);
+    this.update();
+  }
+
+  // --------------------------------------------------------------------------------- edit points
+
+  private grip: Held | undefined;
+  /** Where the finger came down. */
+  private from: Point = [0, 0];
+  private reach = 0;
+  /** The exact radius while two fingers change it. */
+  private squeeze: number | undefined;
+  private readonly points: Points;
+
+  /** The third left tool. A tap makes a circle, and its sliders act only inside. */
+  private async pointAt(x: number, y: number) {
+    const { model } = this, spot = this.origin(x, y);
+    model.settle();
+    this.selection = false;
+    const found = await this.read(spot);
+    if (!found || this.tool !== "point") return;
+    // A new circle has the size of the last one.
+    const last = circleOf(model.live().layers[model.target]);
+    this.take({ kind: "point", ...pickedColour(found.at, found.noise, found.light, spot) }, POINT,
+      [{ r: last?.r ?? 0.1, erase: false, fill: false, strength: 1, soft: last?.soft ?? 0.5, points: [spot] }]);
+  }
+
+  /** Changes the circle of the chosen point. */
+  private circle(change: Partial<Stroke>, label: string, done: boolean) {
+    const { model } = this, l = model.live().layers[model.target], first = circleOf(l);
+    if (!l || !first) return;
+    model.setLayer(model.target, { mask: { ...l.mask, strokes: [{ ...first, ...change }, ...l.mask.strokes.slice(1)] } }, label, done);
+    this.update();
+  }
+
+  /** A moved mark takes the colour of its new place and keeps its sliders. */
+  private async landed(spot: Point) {
+    const { model } = this, at = model.target, found = await this.read(spot, at), l = model.look.layers[at];
+    if (found && (l?.effect.kind === "point" || l?.effect.kind === "picked")) model.setLayer(at, { effect: { ...l.effect, at: found.at, noise: found.noise, light: found.light, spot } }, "move");
+    else this.circle({}, "move", true);
+    this.update();
+  }
+
+  /** Finds the mark under a finger and chooses its layer. */
+  private grab(x: number, y: number) {
+    const { model } = this;
+    this.grip = this.points.hit(x, y);
+    this.from = [x, y];
+    if (!this.grip || this.grip.layer === model.target) return;
+    this.drop(PICK, POINT);
+    model.selected = this.grip.layer;
+    if (!DESK.matches) this.open = "layers";
+    this.update();
+  }
+
+  /** The radius of the chosen circle as a share of the shown width. */
+  private get span() {
+    return ((circleOf(this.model.live().layers[this.model.target])?.r ?? 0) * Math.max(this.opened.width, this.opened.height)) / $<HTMLCanvasElement>("view").width;
+  }
+
+  private pointing(phase: "start" | "move" | "end" | "cancel", x: number, y: number) {
+    const { model } = this;
+    if (phase === "start") {
+      this.grab(x, y);
+      this.reach = this.span;
+    }
+    const { grip: held } = this, l = circleOf(model.live().layers[model.target]);
+    if (!held || !l) {
+      this.lens(phase === "start" || phase === "move", x, y);
+      if (phase === "end" && x >= 0 && y >= 0 && x <= 1 && y <= 1) void this.pointAt(x, y);
+      return;
+    }
+    const done = phase === "end" || phase === "cancel";
+    if (held.part === "move") {
+      const spot = this.origin(x - held.dx, y - held.dy), old = l.points[0]!;
+      if (phase === "move") this.circle({ points: [spot] }, "move", false);
+      else if (done && model.look !== model.steps[model.now]!.look) void this.landed(phase === "end" ? spot : old);
+    } else if (phase === "move") {
+      // The circle grows as far as the finger moves away from its centre.
+      const view = $("view").getBoundingClientRect(), [cx, cy] = this.place(l.points[0]!), [fx, fy] = this.from;
+      const far = (px: number, py: number) => Math.hypot((px - cx) * view.width, (py - cy) * view.height) / view.width;
+      this.circle({ r: this.radius(this.reach + far(x, y) - far(fx, fy)) }, "size", false);
+    } else if (done) this.circle({}, "size", true);
+    if (done) this.grip = undefined;
+  }
+
+  /** The radius in the look from a share of the shown width, within its limits. */
+  private radius(share: number) {
+    const r = (share * $<HTMLCanvasElement>("view").width) / Math.max(this.opened.width, this.opened.height);
+    return Math.round(clamp(r, LEAST_CIRCLE, 0.7) * 1000) / 1000;
+  }
+
+  /** The marks for the tool in use. */
+  private marks(): Spot[] {
+    const { model, tool } = this;
+    if (tool !== "point" && (tool !== "pick" || this.tone)) return [];
+    const { width } = $<HTMLCanvasElement>("view"), long = Math.max(this.opened.width, this.opened.height);
+    return model.live().layers.flatMap((l, layer): Spot[] => {
+      const circle = circleOf(l), on = layer === model.target, { spot } = l.effect as { spot?: Point };
+      const at = tool === "point" ? circle?.points[0] : circle ? undefined : spot;
+      if (!at) return [];
+      const [x, y] = this.place(at);
+      if (x < 0 || y < 0 || x > 1 || y > 1) return [];
+      return [{ layer, x, y, on, ...(circle ? { r: (circle.r * long) / width } : {}) }];
+    });
   }
 
   private paintWith(change: Partial<{ lasso: boolean; erase: boolean }>) {
@@ -719,7 +829,7 @@ export class Studio {
   /** The bar above the picture with the options of the tool. */
   private options() {
     const { model, tool } = this, box = $("opts");
-    const key = JSON.stringify([tool, this.tone, model.target, DESK.matches, PHONE.matches, BESIDE.matches, this.ask]);
+    const key = JSON.stringify([tool, this.tone, model.target, DESK.matches, PHONE.matches, BESIDE.matches, this.closeUp]);
     const painting = isPaint(tool);
     box.hidden = tool === "hand";
     if (key === this.optionsFor) return;
@@ -749,23 +859,14 @@ export class Studio {
         element("p", { className: "dim hint", textContent: "Drag a corner to set the crop. Drag inside to move the frame." }));
     } else if (tool === "sky" || tool === "land") {
       box.replaceChildren(element("span", { textContent: tool === "sky" ? "Paint a line on the sky. Then stack again" : "Paint a line on the landscape. Then stack again" }), row("end", done));
-    } else if (tool === "pick" && this.ask) {
-      const { why, found } = this.ask, again = () => {
-        this.ask = undefined;
-        this.update();
-      };
-      const ways = {
-        dark: [button({ text: "Open Levels", className: "b go" }, () => this.show("levels")), button({ text: "Continue" }, () => this.check(found))],
-        white: [button({ text: "Pick again" }, again)],
-        grey: [
-          button({ text: "Make this area neutral", className: "b go" }, () => this.take(found, neutralArea(found.at))),
-          button({ text: "Keep colour anyway" }, () => this.take(found)), button({ text: "Pick again" }, again),
-        ],
-      }[why];
-      box.replaceChildren(element("p", { className: "ask-text", textContent: ASKS[why] }), ...ways, row("end", button({ text: "Cancel", key: "Esc" }, () => this.use("hand"))));
+    } else if (tool === "point") {
+      const chosen = circleOf(model.live().layers[model.target]);
+      box.replaceChildren(
+        element("p", { className: "tip", textContent: chosen ? PHONE.matches ? "Pinch inside the circle for its size." : "Drag the point to move it. Pinch inside the circle, or drag its handle, for its size. Tap elsewhere for a new point." : "Tap the place that you want to change." }),
+        row("end", ...(chosen ? [button({ icon: "trash", text: PHONE.matches ? "Delete" : "Delete point" }, () => this.remove())] : []), done));
     } else if (tool === "pick") {
       const own = model.live().layers[model.target]?.effect.kind === "picked" && this.closeUp;
-      const text = this.tone ? { black: "Tap empty sky in the picture", grey: "Tap something that should be grey", white: "Tap something that should be white" }[this.tone] : own ? "Move a slider, or tap another colour" : "Tap a colour in the picture";
+      const text = this.tone ? { black: "Tap empty sky in the picture", grey: "Tap something that should be grey", white: "Tap something that should be white" }[this.tone] : own ? (PHONE.matches ? "Drag the square, or tap again" : "Drag the square, or tap another colour") : "Tap a colour, or drag to the exact pixel";
       const values = row("val");
       this.sync.push(() => {
         if (this.tone) return;
@@ -842,6 +943,14 @@ export class Studio {
     return ([[u, v], [v, 1 - u], [1 - u, 1 - v], [1 - v, u]] as Point[])[turn % 4]!;
   }
 
+  /** Position in the shown picture, from a position in the picture before its turns and crop. */
+  private place([p, q]: Point): Point {
+    const { width, height } = $<HTMLCanvasElement>("view"), { edge: border } = this, { turn, tilt, crop } = this.shown();
+    const [u, v] = spin(([[p, q], [1 - q, p], [1 - p, 1 - q], [q, 1 - p]] as Point[])[turn % 4]!, tilt, this.across);
+    const along = (v: number, size: number, from: number, to: number) => (border + ((v - from) / (to - from)) * (size - 2 * border)) / size;
+    return [along(u, width, crop[0], crop[2]), along(v, height, crop[1], crop[3])];
+  }
+
   /** Average colour around a position. */
   private hover(x?: number, y?: number) {
     const { width, height } = $<HTMLCanvasElement>("view"), { edge: b, pixels } = this;
@@ -872,41 +981,64 @@ export class Studio {
     Object.assign(ring.style, { left: `${x * 100}%`, top: `${y * 100}%`, width: `${(size / view.width) * 100}%`, height: `${(size / view.height) * 100}%` });
   }
 
-  /** A magnifier above the finger, which covers the place that it picks. */
+  /** A magnifier above the finger, which covers the pixel that it picks. Below it, the colour of this pixel. */
   private lens(on: boolean, x: number, y: number) {
     const lens = $<HTMLCanvasElement>("lens"), view = $<HTMLCanvasElement>("view");
     lens.hidden = !on;
     if (!on) return;
-    const SIDE = 96, UP = 4, [all, own] = [$("stage").getBoundingClientRect(), view.getBoundingClientRect()];
+    const SIDE = 128, FOOT = 32, UP = 8, [all, own] = [$("stage").getBoundingClientRect(), view.getBoundingClientRect()];
     const [px, py] = [own.left - all.left + x * own.width, own.top - all.top + y * own.height];
-    const top = py - SIDE - 36;
-    Object.assign(lens.style, { left: `${clamp(px - SIDE / 2, 4, all.width - SIDE - 4)}px`, top: `${top > 4 ? top : py + 36}px` });
-    [lens.width, lens.height] = [SIDE * 2, SIDE * 2];
-    const c = lens.getContext("2d")!, n = SIDE / UP, half = Math.max(1, Math.floor(Math.max(this.opened.width, this.opened.height) / 280)) + 0.5;
+    const top = py - SIDE - FOOT - 40;
+    Object.assign(lens.style, { left: `${clamp(px - SIDE / 2, 4, all.width - SIDE - 4)}px`, top: `${top > 4 ? top : Math.min(py + 40, all.height - SIDE - FOOT - 4)}px` });
+    [lens.width, lens.height] = [SIDE * 2, (SIDE + FOOT) * 2];
+    // An odd number of pixels, so one of them is the centre.
+    const c = lens.getContext("2d")!, n = SIDE / UP + 1, one = (2 * SIDE) / n, mid = ((n - 1) / 2) * one;
+    const [i, j] = [clamp(Math.floor(x * view.width), 0, view.width - 1), clamp(Math.floor(y * view.height), 0, view.height - 1)];
     c.imageSmoothingEnabled = false;
-    c.scale(2 * UP, 2 * UP);
-    c.drawImage(view, Math.floor(x * view.width) + 0.5 - n / 2, Math.floor(y * view.height) + 0.5 - n / 2, n, n, 0, 0, n, n);
-    // The square is what the picker reads.
-    for (const [colour, width] of [["#000", 0.6], ["#fff", 0.25]] as const) {
+    c.drawImage(view, i - (n - 1) / 2, j - (n - 1) / 2, n, n, 0, 0, 2 * SIDE, 2 * SIDE);
+    for (const [colour, width] of [["#000", 6], ["#fff", 3]] as const) {
       [c.strokeStyle, c.lineWidth] = [colour, width];
-      c.strokeRect(n / 2 - half, n / 2 - half, 2 * half, 2 * half);
-      c.beginPath();
-      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
-        c.moveTo(n / 2 + dx * (half + 0.5), n / 2 + dy * (half + 0.5));
-        c.lineTo(n / 2 + dx * n, n / 2 + dy * n);
-      }
-      c.stroke();
+      c.strokeRect(mid, mid, one, one);
     }
+    const rgb = [...this.pixels.subarray((j * view.width + i) * 4, (j * view.width + i) * 4 + 3)];
+    c.fillStyle = `rgb(${rgb.join(" ")})`;
+    c.fillRect(0, 2 * SIDE, 2 * SIDE, 2 * FOOT);
+    c.fillStyle = 0.3 * rgb[0]! + 0.6 * rgb[1]! + 0.1 * rgb[2]! > 128 ? "#000" : "#fff";
+    [c.font, c.textAlign, c.textBaseline] = [`26px ${getComputedStyle(lens).fontFamily}`, "center", "middle"];
+    c.fillText(rgb.join("  "), SIDE, 2 * SIDE + FOOT);
   }
 
   /** Connects touches on the picture with the tool. */
   private connect() {
     const { viewer, model, tool } = this;
+    viewer.pinch = undefined;
+    viewer.clear(this.works && !PHONE.matches);
     if (tool === "hand" || this.uncut) return void (viewer.touch = undefined);
+    if (tool === "point") {
+      viewer.touch = (phase, x, y) => this.pointing(phase, x, y);
+      viewer.pinch = (phase, x, y, factor) => {
+        const own = circleOf(model.live().layers[model.target]);
+        if (!own) return false;
+        if (phase === "start") return this.points.inside(x, y);
+        if (phase === "move") this.squeeze = clamp((this.squeeze ?? own.r) * factor, LEAST_CIRCLE, 0.7);
+        this.circle(this.squeeze ? { r: Math.round(this.squeeze * 1000) / 1000 } : {}, "size", phase === "end");
+        if (phase === "end") this.squeeze = undefined;
+        return true;
+      };
+      return;
+    }
     if (tool === "pick") {
       viewer.touch = (phase, x, y) => {
         if (phase !== "cancel") this.hover(x, y);
         this.lens(phase === "start" || phase === "move", x, y);
+        if (phase === "start") this.grip = undefined;
+        if (phase === "start" && !this.tone) this.grab(x, y);
+        // A tap on a mark chooses its colour again. A mark that is dragged takes the colour of its new place.
+        if (phase === "end" && this.grip) {
+          const view = $("view").getBoundingClientRect(), [fx, fy] = this.from;
+          if (Math.hypot((x - fx) * view.width, (y - fy) * view.height) > 6 && x >= 0 && y >= 0 && x <= 1 && y <= 1) void this.landed(this.origin(x, y));
+          return;
+        }
         if (phase === "end" && !this.tone && x >= 0 && y >= 0 && x <= 1 && y <= 1) return void this.pickAt(x, y);
         if (phase !== "end" || !this.tone || !model.draft) return;
         const { tone } = this, { at } = model.draft;
@@ -1130,6 +1262,7 @@ export class Studio {
     const tools = [
       tool("crop", "Crop", "K", () => this.tool === "crop", () => this.use("crop")),
       tool("pick", "Pick colour", "I", () => this.tool === "pick", () => this.use("pick")),
+      tool("point", "Edit point", "X", () => this.tool === "point", () => this.use("point")),
       tool("paintIn", "Paint area", "B", () => isPaint(this.tool), () => this.paintArea()),
     ];
     const hold = button({ icon: "compare", text: "Compare", label: "Compare: hold to see the picture as opened", key: "\\", className: "tool" });

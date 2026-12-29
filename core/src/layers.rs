@@ -4,6 +4,7 @@
 //! Work that depends on the size of things, such as finding stars, happens on a [`Grid`] that has
 //! the size of the preview. So the preview and the full picture get the same result.
 
+use std::cell::Cell;
 use std::f32::consts::{PI, TAU};
 
 use serde::{Deserialize, Serialize};
@@ -164,6 +165,8 @@ pub enum Effect {
     },
     /// Changes the colour that the user has picked, and colours like it.
     Picked(Picked),
+    /// The same sliders for a circle, which is the mask of the layer.
+    Point(Picked),
     /// Takes the false colour out of the sky.
     Neutral(Neutral),
     /// Share of the old red, green and blue in each new colour.
@@ -251,11 +254,11 @@ pub(crate) fn apply_with(
                 if k > 0.0 { join(layer.blend, p, f(p), k) } else { p }
             });
         } else if opacity == 1.0 && mask.is_none() && layer.blend == Blend::Normal {
-            layer.effect.area(rgb, &grid, nebula.as_deref(), ready);
+            layer.effect.area(rgb, &grid, nebula.as_deref(), None, ready);
             each_pixel(rgb, |p| p.map(|v| v.clamp(0.0, 1.0)));
         } else {
             let old = rgb.clone();
-            layer.effect.area(rgb, &grid, nebula.as_deref(), ready);
+            layer.effect.area(rgb, &grid, nebula.as_deref(), mask.as_deref(), ready);
             let mut i = 0;
             each_pixel(rgb, |q| {
                 let p = [old[0][i], old[1][i], old[2][i]];
@@ -690,10 +693,15 @@ impl Stars {
 
 fn mask(m: &Mask, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
     let mut out = area(m.area, rgb, g);
-    if m.invert {
+    // Without another area, the painted one turns around.
+    let turned = m.invert && m.area == Area::All && !m.strokes.is_empty();
+    if m.invert && !turned {
         out = Some(out.map_or(vec![0.0; g.cells()], |v| v.into_iter().map(|v| 1.0 - v).collect()));
     }
     if let Some(mut painted) = painted(&m.strokes, g) {
+        if turned {
+            painted.iter_mut().for_each(|p| *p = 1.0 - *p);
+        }
         if let Some(area) = out {
             painted.iter_mut().zip(area).for_each(|(p, a)| *p *= a);
         }
@@ -892,10 +900,11 @@ impl Effect {
     }
 
     /// Effects that look at the surroundings.
-    fn area(&self, rgb: &mut Planes, g: &Grid, marked: Option<&[f32]>, ready: Option<&Ready>) {
+    fn area(&self, rgb: &mut Planes, g: &Grid, marked: Option<&[f32]>, mask: Option<&[f32]>, ready: Option<&Ready>) {
         match *self {
-            Effect::Picked(own) => return with_lab(rgb, g, ready, own.change()),
-            Effect::Neutral(own) => return with_lab(rgb, g, ready, |p, lab, near| own.change(p, lab, near)),
+            Effect::Picked(own) => return with_lab(rgb, g, mask, ready, own.change(false)),
+            Effect::Point(own) => return with_lab(rgb, g, mask, ready, own.change(!own.similar)),
+            Effect::Neutral(own) => return with_lab(rgb, g, mask, ready, |p, lab, near| own.change(p, lab, near)),
             _ => {}
         }
         if g.too_small() {
@@ -939,7 +948,7 @@ impl Effect {
     }
 }
 
-/// Smooth OKLab planes of the grid: brightness without the smoothing, then a and b.
+/// Smooth OKLab planes of the grid: brightness without the smoothing, then a and b. Small stars keep their own colour.
 fn calm_lab(rgb: &Planes, g: &Grid) -> [Vec<f32>; 3] {
     let [r, green, b]: [Vec<f32>; 3] = std::array::from_fn(|c| g.reduce(&rgb[c]));
     let mut out = [0; 3].map(|_| Vec::with_capacity(r.len()));
@@ -948,8 +957,15 @@ fn calm_lab(rgb: &Planes, g: &Grid) -> [Vec<f32>; 3] {
         out.iter_mut().zip(v).for_each(|(o, v)| o.push(v));
     }
     let [level, mut a, mut b] = out;
-    g.blur(&mut a, &[1, 1]);
-    g.blur(&mut b, &[1, 1]);
+    let mut around = level.clone();
+    g.blur(&mut around, &[1, 1]);
+    for plane in [&mut a, &mut b] {
+        let own = plane.clone();
+        g.blur(plane, &[1, 1]);
+        for (i, own) in own.into_iter().enumerate() {
+            plane[i] += (own - plane[i]) * smooth(0.06, 0.12, level[i] - around[i]);
+        }
+    }
     [level, a, b]
 }
 
@@ -962,7 +978,7 @@ pub(crate) struct Ready {
 impl Ready {
     /// Nothing for a layer that does not use it.
     pub fn of(layer: &Layer, rgb: &Planes, w: usize, h: usize, scale: usize) -> Option<Self> {
-        if !matches!(layer.effect, Effect::Picked(_) | Effect::Neutral(_)) {
+        if !matches!(layer.effect, Effect::Picked(_) | Effect::Point(_) | Effect::Neutral(_)) {
             return None;
         }
         let g = Grid::new(w, h, scale);
@@ -973,21 +989,36 @@ impl Ready {
     }
 }
 
-/// Changes each pixel with its OKLab values and the colour around it.
-fn with_lab(rgb: &mut Planes, g: &Grid, ready: Option<&Ready>, f: impl Fn([f32; 3], [f32; 3], [f32; 2]) -> [f32; 3]) {
+/// Changes each pixel with its OKLab values and the colour around it. Places outside the mask need no work.
+fn with_lab(
+    rgb: &mut Planes,
+    g: &Grid,
+    mask: Option<&[f32]>,
+    ready: Option<&Ready>,
+    f: impl Fn([f32; 3], [f32; 3], [f32; 2]) -> [f32; 3],
+) {
+    let skip = |i: usize| mask.is_some_and(|m| m[i] <= 0.0);
     if let Some(Ready { lab: [l, a, b], near: [near_a, near_b] }) = ready {
-        let mut all = l.iter().zip(a).zip(b).zip(near_a.iter().zip(near_b));
-        each_pixel(rgb, |p| all.next().map_or(p, |(((l, a), b), (na, nb))| f(p, [*l, *a, *b], [*na, *nb])));
+        let mut i = 0;
+        each_pixel(rgb, |p| {
+            let at = i;
+            i += 1;
+            if skip(at) { p } else { f(p, [l[at], a[at], b[at]], [near_a[at], near_b[at]]) }
+        });
     } else {
+        // The full picture has no room for these planes in the memory of a browser.
         let [_, a, b] = calm_lab(rgb, g);
-        g.each(rgb, [&a, &b], |p, near| f(p, lab_of(p), near));
+        let next = Cell::new(0);
+        g.each(rgb, [&a, &b], |p, near| if skip(next.replace(next.get() + 1)) { p } else { f(p, lab_of(p), near) });
     }
 }
 
-/// Colour noise of the empty sky, for [`crate::pick`].
-pub(crate) fn colour_noise(rgb: &Planes, w: usize, h: usize, scale: usize) -> f32 {
-    let [level, a, b] = calm_lab(rgb, &Grid::new(w, h, scale));
-    sky_noise(&level, [&a, &b])
+/// The colour of one pixel without the noise, and the colour noise of the empty sky, for [`crate::pick`].
+pub(crate) fn calm_at(rgb: &Planes, w: usize, h: usize, scale: usize, at: usize) -> ([f32; 2], f32) {
+    let g = Grid::new(w, h, scale);
+    let [level, a, b] = calm_lab(rgb, &g);
+    let noise = sky_noise(&level, [&a, &b]);
+    ([g.grow(&a)[at], g.grow(&b)[at]], noise)
 }
 
 /// A stretch: `own` balances the single colours, then `all` changes the brightness. A steep curve

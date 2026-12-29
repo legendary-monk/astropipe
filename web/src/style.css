@@ -380,7 +380,7 @@ svg.i { display: block; flex: none; width: 22px; height: 22px; fill: none; strok
 .zoom { position: absolute; right: 8px; bottom: 8px; display: flex; align-items: center; border-radius: var(--r); background: #000000d9; cursor: default; }
 .once { position: absolute; top: 12px; left: 50%; display: flex; gap: 16px; align-items: center; min-height: 44px; padding: 0 16px; border-radius: var(--r); background: #000000eb; white-space: nowrap; transform: translateX(-50%); }
 .once b { color: var(--lit); }
-#lens { position: absolute; z-index: 3; width: 96px; height: 96px; border: 1px solid #fff; outline: 1px solid #000; background: #000; pointer-events: none; }
+#lens { position: absolute; z-index: 3; width: 128px; height: 160px; border: 1px solid #fff; outline: 1px solid #000; background: #000; pointer-events: none; }
 #zoom { min-width: 66px; padding: 0 6px; }
 #top .desk { display: none; }
 #save { margin-left: 4px; }
@@ -429,6 +429,16 @@ svg.i { display: block; flex: none; width: 22px; height: 22px; fill: none; strok
 :is(#mask, #starmap, #pixels) { pointer-events: none; }
 #border { touch-action: none; cursor: crosshair; }
 #ring { position: absolute; border: 1.5px solid #fff; border-radius: 50%; outline: 1px solid #000a; pointer-events: none; transform: translate(-50%, -50%); }
+#points { position: absolute; inset: 0; pointer-events: none; }
+#points i { position: absolute; transform: translate(-50%, -50%); }
+/* The marks keep their size when the user zooms in. */
+#points :is(.pin, .spot, .grip) { transform: translate(-50%, -50%) scale(var(--k, 1)); }
+#points .pin { width: 18px; height: 18px; border: 2px solid #fff; border-radius: 50%; background: #0008; box-shadow: 0 0 0 1.5px #000a; }
+#points .pin.on { background: #fff; }
+#points .spot { width: 15px; height: 15px; border: 1.5px solid #fff; box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000; }
+#points .spot:not(.on) { opacity: .6; }
+#points .circle { border: calc(1.5px * var(--k, 1)) solid #fff; border-radius: 50%; outline: calc(1px * var(--k, 1)) solid #000a; }
+#points .grip { width: 20px; height: 20px; border: 2px solid #000a; border-radius: 50%; background: #fff; background-clip: padding-box; }
 #crop { position: absolute; border: 1px solid #fff; outline: 200vmax solid #000b; cursor: move; touch-action: none; }
 #crop::before, #crop::after { content: ""; position: absolute; border: solid #fff6; pointer-events: none; }
 #crop::before { inset: 0 33.3%; border-width: 0 1px; }
@@ -436,7 +446,8 @@ svg.i { display: block; flex: none; width: 22px; height: 22px; fill: none; strok
 #crop .hint { display: none; }
 #opts .hint { flex: 1 1 100%; margin: 0; padding: 0 4px 2px; }
 .ask-text { flex: 1 1 280px !important; color: var(--lit); }
-#noisy { color: var(--lit); }
+.note { color: var(--lit); }
+#opts .tip { flex: 1 1 240px; }
 /* The handles keep their size when the user zooms in. */
 .corner, .edge { position: absolute; z-index: 1; width: 48px; height: 48px; margin: -24px; transform: scale(var(--k, 1)); }
 .edge::after { content: ""; position: absolute; inset: 22px 12px; background: #fff; }
@@ -576,7 +587,12 @@ svg.i { display: block; flex: none; width: 22px; height: 22px; fill: none; strok
 /* The sliders of the layer that a tool on the picture works for. */
 .lay.only :is(.ls, .hd .b:not(.close)) { display: none; }
 .swatch { display: flex; align-items: center; gap: 10px; color: var(--dim); }
-.swatch i { flex: none; width: 34px; height: 34px; border: 1px solid var(--mark); border-radius: var(--r); }
+.swatch i { flex: none; width: 46px; height: 46px; border: 1px solid var(--mark); border-radius: var(--r); }
+.swatch i + i { margin-left: -11px; border-left: 0; border-radius: 0 var(--r) var(--r) 0; }
+.swatch i:has(+ i) { border-radius: var(--r) 0 0 var(--r); }
+.swatch b { display: block; color: var(--lit); font-weight: 500; }
+/* The colours along a slider lie below it, from the first to the last place of its handle. */
+.f .strip { grid-column: 1 / -1; height: 7px; margin: -7px 2px 6px; border-radius: 4px; }
 .two, .col { display: flex; flex-direction: column; gap: var(--gap); }
 .g2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .g4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
@@ -767,7 +783,10 @@ dialog { border: 0; background: var(--room); color: inherit; font-size: var(--fs
   #tools { flex-direction: row; gap: 0; padding: 2px 4px; }
   .grp { flex-direction: row; gap: 0; }
   #tools { overflow: auto hidden; }
-  .tool { width: auto; min-width: 50px; min-height: 48px; padding: 4px; font-size: 11px; }
+  .tool { flex: none; width: 50px; min-height: 48px; padding: 4px 1px; font-size: 11px; }
+  /* The name of the last change gets the free room. */
+  .grp:last-child { flex: 1; min-width: 0; justify-content: flex-end; }
+  .grp:last-child .tool:nth-last-child(2) { flex: 0 1 auto; width: auto; min-width: 50px; }
   .tool[aria-pressed="true"]::before { top: -1px; right: auto; left: calc(50% - 5px); width: 10px; height: 6px; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
   #studio { height: 47dvh; }
   #name span, .wide, .zoom .b:not(#zoom), #top .b:not(#zoom) .t { display: none !important; }
