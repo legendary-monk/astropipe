@@ -4,10 +4,11 @@ What the app can do and how to use it. Overview: [README.md](../README.md).
 
 ## Use
 
-1. Select all photos of one session (RAW, FITS, TIFF or JPEG), and the app stacks them. Or open one picture: JPEG, PNG, TIFF, FITS or RAW (DNG). A stack in TIFF or FITS keeps the most detail.
-2. Choose "Stretch by hand" for a dark stack, or start from an automatic look.
-3. Make passes until the picture is right. Then use layers, actions and crop.
-4. Save as JPEG, 16-bit TIFF, or as unedited 32-bit TIFF or FITS for other programs.
+1. The start page has two ways. "Stack photos" opens the stacker: select all photos of one session (RAW, FITS, TIFF or JPEG). "Edit a picture" opens one picture in the editor: JPEG, PNG, TIFF, FITS or RAW (DNG). A stack in TIFF or FITS keeps the most detail.
+2. After a stack, compare the picture with one of its photos. Then continue in the editor, or download a TIFF: 16-bit and ready to view, or 32-bit linear for other programs. The editor gets the full 32-bit stack without a file.
+3. Choose "Stretch by hand" for a dark stack, or start from an automatic look.
+4. Make passes until the picture is right. Then use layers, actions and crop.
+5. Save as JPEG, 16-bit TIFF, or as unedited 32-bit TIFF or FITS for other programs.
 
 The editor is designed for a tablet and a desktop browser. It also works on a phone.
 

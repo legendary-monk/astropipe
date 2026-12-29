@@ -9,6 +9,9 @@ use crate::register::Placement;
 use crate::skymap::SkyMap;
 use crate::surface::Surface;
 
+/// Focal length in picture widths. No nebula fills the picture of a lens that is shorter.
+pub const WIDE: f64 = 1.5;
+
 /// Even powers of the distance from the picture centre.
 const POWERS: usize = 4;
 
@@ -23,6 +26,8 @@ pub struct Session<'a> {
     pub frames: Vec<(&'a Placement, &'a SkyMap)>,
     /// Typical noise per colour. The same unit for all frames, so a place of the sky keeps its value.
     pub noise: [f32; 3],
+    /// So strong that a wide lens needs no proof from the movement.
+    pub strong: bool,
 }
 
 impl Session<'_> {
@@ -31,21 +36,24 @@ impl Session<'_> {
     pub fn shading(&self, round: &SkyMap) -> Option<SkyMap> {
         /// Lens shading alone gives 0.8 to 1.03, a nebula alone -0.05 to 0.07, and both together about 0.5.
         const LENS: f64 = 0.7;
+        /// The same for a wide lens, where the light of the sky changes more during the night. The Milky Way
+        /// alone gives less than 0.1.
+        const WIDE_LENS: f64 = 0.6;
         /// With a larger error the movement was too small to tell.
         const UNSURE: f64 = 0.15;
-        /// Focal length in picture widths. No nebula fills the picture of a wide lens.
-        const WIDE: f64 = 1.5;
         /// Drift in picture widths that shows the focal length.
         const ENOUGH: f64 = 0.01;
         let (seen, part) = self.seen(0..3, |c, x, y| [round.at(c, x, y)]);
         let found = on_sensor(&seen, 3 * self.frames.len(), &part, 0.0).map(|([share], [error])| (share, error));
+        let w = self.width as f64;
+        let wide = self.camera.f < WIDE * w;
+        let least = if wide && !self.rounded { WIDE_LENS } else { LENS };
         match found.filter(|f| f.1 < UNSURE) {
-            None => {
-                let w = self.width as f64;
-                (self.camera.f < WIDE * w && self.drift as f64 > ENOUGH * w).then(|| round.clone())
-            }
-            Some((share, error)) if share - 2.0 * error < LENS => None,
-            Some(_) if self.rounded => Some(round.clone()),
+            None => (self.strong && wide && self.drift as f64 > ENOUGH * w).then(|| round.clone()),
+            Some((share, error)) if share - 2.0 * error < least => None,
+            // A smooth shape is only necessary to leave a nebula in the centre. In real photos of a phone it left
+            // rings.
+            Some(_) if self.rounded || wide => Some(round.clone()),
             Some(_) => Some(self.shape(round)),
         }
     }

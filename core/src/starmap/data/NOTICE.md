@@ -1,6 +1,6 @@
 # Data of the star map
 
-`stars.bin`, `deep.bin` and `chart.json` come from the npm package [d3-celestial](https://www.npmjs.com/package/d3-celestial) 0.7.35 by Olaf Frohn, except for 71 objects in `chart.json`. `scripts/sky-data.mjs` makes them. The sources, as the readme of d3-celestial names them:
+`stars.bin`, `deep.bin` and `chart.json` come from the npm package [d3-celestial](https://www.npmjs.com/package/d3-celestial) 0.7.35 by Olaf Frohn, except for 71 objects in `chart.json`. `scripts/sky-data.mjs` makes them. The stars of the start page, `web/src/orion.bin`, are a part of `stars.bin`, made by `scripts/orion.mjs`. The sources, as the readme of d3-celestial names them:
 
 | Content | Source | Changes |
 |---|---|---|

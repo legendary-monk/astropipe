@@ -126,6 +126,18 @@ export class LiveView implements Watch {
     this.draw();
   }
 
+  /** How many times lower the noise of the stack is than the noise of one photo. */
+  get gain(): number | undefined {
+    const [first] = this.falls, now = this.falls.at(-1);
+    return first && now && now[0] > 1 ? (first[1] * Math.sqrt(first[0])) / now[1] : undefined;
+  }
+
+  /** The same for the complete stack. Nothing when the last measurement was too early, or for star trails. */
+  get finalGain(): number | undefined {
+    const last = this.falls.at(-1)?.[0] ?? 0;
+    return !this.trails && last >= 0.85 * this.order.length ? this.gain : undefined;
+  }
+
   private picture(small: Small) {
     this.small = small;
     // The next session of this camera starts with the right shape.
@@ -257,7 +269,7 @@ export class LiveView implements Watch {
     c.beginPath();
     for (let px = 0; px <= w; px++) c.lineTo(px, y(1 / Math.sqrt(1 + (px / w) * (n - 1))));
     c.stroke();
-    const [first] = this.falls, now = this.falls.at(-1);
+    const [first] = this.falls, now = this.falls.at(-1), { gain } = this;
     $("noise-now").textContent = "";
     if (!first || !now) return;
     // One photo has the noise that the first measurement and its number of photos give.
@@ -277,7 +289,7 @@ export class LiveView implements Watch {
     c.beginPath();
     c.arc(x(now[0]), y(now[1] / one), 3.5, 0, 7);
     c.fill();
-    if (now[0] > 1) $("noise-now").textContent = `${(one / now[1]).toFixed(1)} times lower`;
+    if (gain) $("noise-now").textContent = `${gain.toFixed(1)} times lower`;
   }
 
   /** The way of the stars over the sensor, one point for each photo. */

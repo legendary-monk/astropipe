@@ -314,6 +314,9 @@ impl Plan {
     pub(crate) fn level(&mut self, maps: &[Option<&SkyMap>], shows: &dyn Fn([f64; 2]) -> bool) {
         /// Weaker differences than this part of the level are more likely a part of the sky.
         const STRONG: f32 = 0.2;
+        /// The same for a wide lens, when the movement shows that it is the lens. Phones correct most of the shading
+        /// with a map in the file, and the rest is still visible after the stretch.
+        const WEAK: f32 = 0.04;
         let (w, h) = (self.width, self.height);
         let used: Vec<&SkyMap> =
             maps.iter().zip(&self.frames).filter(|(_, p)| p.is_ok()).filter_map(|(m, _)| *m).collect();
@@ -329,7 +332,9 @@ impl Plan {
             map.layers.iter_mut().for_each(|l| l.fill(0.0));
             map
         };
-        if (0..3).map(strength).fold(0.0, f32::max) >= STRONG {
+        let strength = (0..3).map(strength).fold(0.0, f32::max);
+        let wide = !self.rounded() && self.camera.f < vignette::WIDE * w as f64;
+        if strength >= if wide { WEAK } else { STRONG } {
             /// More frames make the result no better, only slower.
             const ENOUGH: usize = 40;
             let mut frames: Vec<(&Placement, &SkyMap)> =
@@ -343,6 +348,7 @@ impl Plan {
                 rounded: self.rounded(),
                 frames,
                 noise,
+                strong: strength >= STRONG,
             };
             camera_sky = session.shading(&camera_sky).unwrap_or_else(|| nothing(camera_sky));
         } else if !self.rounded() {

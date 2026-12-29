@@ -26,11 +26,11 @@ One photo of the night sky is mostly noise. astro-pipe finds the stars in all yo
 ## Start
 
 1. Open [astro-pipe.vercel.app](https://astro-pipe.vercel.app).
-2. Choose all photos of one session: RAW, FITS, TIFF or JPEG. Dark, flat and bias photos are optional.
+2. Press "Stack photos" and choose all photos of one session: RAW, FITS, TIFF or JPEG. Dark, flat and bias photos are optional.
 3. Watch the picture grow while the app stacks.
 4. Edit the result, then save it as JPEG, TIFF or FITS.
 
-You already have a stack from another program? Open it as one picture and go directly to the editor.
+You already have a stack from another program? Press "Edit a picture" and go directly to the editor.
 
 ## What it does
 
@@ -59,7 +59,7 @@ We measure it against Siril, DeepSkyStacker, ASTAP and Sequator, with the same p
 
 astro-pipe leads here because it leaves out the cloudy photos by itself. When Siril gets the same 37 good photos, both are equal. All tests, also those that we do not win, are in [bench/README.md](bench/README.md).
 
-**Status:** early version. It is tested with synthetic photos and a small number of real sessions, none of them from a phone. Please [report](https://github.com/legendary-monk/astro-pipe/issues) what goes wrong.
+**Status:** early version. It is tested with synthetic photos and a small number of real sessions. Please [report](https://github.com/legendary-monk/astro-pipe/issues) what goes wrong.
 
 ## Build
 
