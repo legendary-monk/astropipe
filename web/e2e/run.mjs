@@ -29,7 +29,7 @@ async function visit() {
   page.on("pageerror", (e) => errors.push(String(e)));
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   await page.goto(address);
-  await page.locator("#home").waitFor();
+  await page.locator("#landing").waitFor();
   return page;
 }
 const shot = (page, name) => shots && page.screenshot({ path: join(shots, `${name}.png`) });
@@ -41,9 +41,58 @@ async function open(page, file) {
     await page.getByRole("button", { name: "File", exact: true }).click();
     await page.getByRole("button", { name: "Start page" }).click();
   }
-  await page.setInputFiles("#files", file);
+  await page.setInputFiles("#picture", file);
   await page.locator("#name").getByText(basename(file)).waitFor({ timeout: 90_000 });
   await editor(page).idle();
+}
+
+/** Waits for the page after a stack and goes on to the editor. */
+async function finished(page) {
+  await page.locator("#done").waitFor({ timeout: 120_000 });
+  const seen = await page.evaluate(() => {
+    const light = (id) => {
+      const c = document.querySelector(id), d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+      return d.reduce((s, v, i) => s + (i % 4 < 3 ? v : 0), 0) / d.length;
+    };
+    return { stacked: light("#stacked"), one: light("#one-photo"), wide: document.documentElement.scrollWidth <= innerWidth };
+  });
+  assert(seen.stacked > 5 && seen.one > 1 && seen.wide, JSON.stringify(seen));
+  await shot(page, "done");
+}
+const onward = async (page) => {
+  await page.getByRole("button", { name: "Continue in the editor" }).click();
+  await page.locator("#result").waitFor();
+};
+
+/** The start page: a line to drag, two ways, and the back button of the browser. */
+async function start(page) {
+  const line = page.getByRole("slider", { name: "Steps from one photo" }), read = page.locator("#line-read");
+  await read.getByText("128 photos").waitFor();
+  // The picture is on the screen, brighter on the side of the editor.
+  await page.waitForFunction(() => document.querySelector("#orion").width > 300);
+  const look = () => page.locator("#landing").screenshot().then((b) => b.toString("base64"));
+  const before = await look();
+  await line.focus();
+  await page.keyboard.press("End");
+  await read.getByText("Finished").waitFor();
+  assert.notEqual(await look(), before);
+  await page.keyboard.press("Home");
+  await read.getByText("Dark and noisy").waitFor();
+  const b = await line.boundingBox();
+  await page.mouse.move(b.x + 5, b.y + 30);
+  await page.mouse.down();
+  await page.mouse.move(b.x + b.width * 0.8, b.y + 30, { steps: 4 });
+  await page.mouse.up();
+  await read.getByText("Colour").waitFor();
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByRole("button", { name: "Stack photos" }).click();
+  await page.locator("#home").waitFor();
+  await page.goBack();
+  await page.locator("#landing").waitFor();
+  await page.setInputFiles("#picture", { name: "phone.heic", mimeType: "image/heic", buffer: Buffer.from("no") });
+  await visible(page, "The app cannot read phone.heic");
+  await page.getByRole("button", { name: "Stack photos" }).click();
+  await page.locator("#home").waitFor();
 }
 
 /** What the tests need from the editor. */
@@ -130,7 +179,9 @@ async function landscape(folder, darks) {
   const e = editor(page);
   const list = (dir) => readdirSync(dir).sort().map((n) => join(dir, n));
   const done = async () => {
-    await page.locator("#result").waitFor({ timeout: 120_000 });
+    // The page after a stack comes only the first time. Another stack returns to the editor.
+    await page.locator("#done, #result").locator("visible=true").waitFor({ timeout: 120_000 });
+    if (await page.locator("#done").isVisible()) await onward(page);
     await e.idle();
     assert.match(await page.locator("#facts").textContent(), /^Sky and landscape\. /);
     assert.equal(await page.locator("#note").getAttribute("hidden"), "", "the dark photos fit");
@@ -381,7 +432,8 @@ async function linearPhotos() {
     await page.setInputFiles("#files", files);
     await visible(page, "Is this picture stretched?");
     await page.getByRole("button", { name: answer }).click();
-    await page.locator("#result").waitFor({ timeout: 60_000 });
+    await finished(page);
+    await onward(page);
     await editor(page).idle();
     const [{ values }, sky] = await page.evaluate(async () => {
       const root = await navigator.storage.getDirectory();
@@ -400,7 +452,8 @@ async function badFiles(folder, darks) {
   const page = await window({ viewport: { width: 1440, height: 900 } });
   await page.setInputFiles("#first-dark", darks);
   await page.setInputFiles("#files", [...Array.from({ length: 6 }, (_, i) => ({ name: `a${i}.dng`, mimeType: "", buffer: Buffer.from("not a photo") })), ...list(folder, 8)]);
-  await page.locator("#result").waitFor({ timeout: 120_000 });
+  await finished(page);
+  await onward(page);
   await editor(page).idle();
   assert.match(await page.locator("#facts").textContent(), /of 14 photos/);
   await page.context().close();
@@ -409,7 +462,7 @@ async function badFiles(folder, darks) {
   const dead = await other.newPage();
   await other.route(/worker-.*\.js/, (route) => route.abort());
   await dead.goto(address);
-  await dead.locator("#home").waitFor();
+  await dead.locator("#landing").waitFor();
   await dead.setInputFiles("#files", list(folder, 8));
   await dead.locator("#problem").waitFor({ timeout: 20_000 });
   await other.close();
@@ -728,6 +781,11 @@ async function computer(file) {
   // The edits come back after the page was closed.
   const kept = await e.pixels();
   await page.reload();
+  // The address names the editor, so the picture opens again at once.
+  await page.locator("#result").waitFor();
+  await e.idle();
+  assert.equal(await e.pixels(), kept);
+  await page.goBack();
   await page.waitForFunction(() => document.querySelector("#shown").naturalWidth > 300);
   await page.getByText("Continue with last picture").click();
   await e.idle();
@@ -752,6 +810,8 @@ function fits(bytes) {
 
 try {
   let page = await visit();
+  await shot(page, "landing");
+  await start(page);
   await shot(page, "home");
 
   // The drawn example gets less noise with more photos.
@@ -796,6 +856,8 @@ try {
 
   page = await visit();
   await visible(page, "Unfinished stack");
+  await page.getByRole("button", { name: /^Unfinished stack, \d+% complete/ }).click();
+  await page.locator("#unfinished").waitFor();
   await shot(page, "unfinished");
   const complete = Number((await page.locator("#unfinished-text").textContent()).match(/(\d+)%/)[1]);
   assert(complete > 0, "the checkpoint must hold part of the work");
@@ -805,7 +867,17 @@ try {
   // The live view also works in the middle of a stack.
   await page.waitForFunction(() => document.querySelector("#live").width > 400 && document.querySelector("#drift-now").textContent);
   await shot(page, "resumed");
-  await page.locator("#result").waitFor({ timeout: 120_000 });
+  await finished(page);
+  // Both kinds of TIFF. The linear one opens in the editor like any other file.
+  await page.getByRole("button", { name: "Download TIFF" }).click();
+  const tiffs = [];
+  for (const [name, bits] of [[/^16-bit/, 16], [/^32-bit linear/, 32]]) {
+    const [file] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name }).click()]);
+    await visible(page, `The ${bits}-bit TIFF is in your downloads`);
+    tiffs.push(readFileSync(await file.path()));
+  }
+  assert(tiffs.every((t) => t.readUInt16LE(0) === 0x4949) && tiffs[1].length > 1.9 * tiffs[0].length);
+  await onward(page);
   let e = editor(page);
   await e.idle();
   console.log(`resumed at ${complete}% of stacking`);
@@ -881,7 +953,7 @@ try {
 
   // The files open again as pictures: a JPEG, a 16-bit TIFF, the FITS stack and one RAW photo.
   const outputs = mkdtempSync(join(tmpdir(), "astro-files-"));
-  for (const [name, bytes] of [["a.jpg", jpeg], ["b.tif", tiff], ["c.fits", fitsFile], ["d.dng", readFileSync(photos.find((p) => p.endsWith(".dng") && !p.endsWith("broken.dng")))]]) {
+  for (const [name, bytes] of [["a.jpg", jpeg], ["linear.tif", tiffs[1]], ["b.tif", tiff], ["c.fits", fitsFile], ["d.dng", readFileSync(photos.find((p) => p.endsWith(".dng") && !p.endsWith("broken.dng")))]]) {
     writeFileSync(join(outputs, name), bytes);
     // An open pass of the last picture must not stop the next one.
     await page.locator("[data-panel=curves]").click();
@@ -896,7 +968,7 @@ try {
   assert.equal((await save("jpeg")).readUInt16BE(0), 0xffd8);
   await page.getByRole("button", { name: "File", exact: true }).click();
   await page.getByRole("button", { name: "Start page" }).click();
-  await page.setInputFiles("#files", photos.find((p) => p.endsWith("broken.dng")));
+  await page.setInputFiles("#picture", photos.find((p) => p.endsWith("broken.dng")));
   await visible(page, "This file could not be opened");
 
   await linearPhotos();
