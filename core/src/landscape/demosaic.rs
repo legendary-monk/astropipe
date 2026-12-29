@@ -172,25 +172,60 @@ pub fn halved(plane: &[f32], w: usize, out: &Raster) -> Vec<f32> {
         .collect()
 }
 
-/// Variance of a developed ground in the pixels of the result.
-pub fn moved_variance(planes: Rgb, w: usize, out: &Raster) -> Rgb {
+/// Variance of a developed ground in the pixels of the result, moved like the picture in [`moved`].
+pub fn moved_variance(planes: Rgb, w: usize, h: usize, by: [f64; 2], out: &Raster) -> Rgb {
     /// Variance of the mean of 2x2 pixels after bilinear interpolation, for noise of one.
     const SHARE: [f32; 3] = [0.391, 0.196, 0.391];
-    if out.zoom == 1.0 {
+    if out.zoom < 1.0 {
+        let full = moved_variance(planes, w, h, by, &Raster { width: w, height: h, zoom: 1.0 });
+        return [0, 1, 2].map(|c| halved(&full[c], w, out).into_iter().map(|v| v * SHARE[c]).collect());
+    }
+    if out.zoom == 1.0 && by == [0.0; 2] {
         return planes;
     }
-    if out.zoom < 1.0 {
-        return [0, 1, 2].map(|c| halved(&planes[c], w, out).into_iter().map(|v| v * SHARE[c]).collect());
-    }
-    // Interpolation gives no new information, so all pixels inside a sensor pixel have its variance.
+    // Interpolation gives no new information, so each pixel has the variance of the closest sensor pixel.
+    let closest = |p: f64, n: usize| p.round().clamp(0.0, (n - 1) as f64) as usize;
+    let columns: Vec<usize> = (0..out.width).map(|x| closest(out.sensor(x as f64, 0.0)[0] - by[0], w)).collect();
+    let rows: Vec<usize> = (0..out.height).map(|y| closest(out.sensor(0.0, y as f64)[1] - by[1], h)).collect();
     planes.map(|p| {
-        let at = |i: usize| out.place(i).map(|p| p.round() as usize);
-        (0..out.width * out.height).map(at).map(|[x, y]| p[y * w + x]).collect()
+        let line = |y: &usize| {
+            let row = &p[y * w..][..w];
+            columns.iter().map(|x| row[*x])
+        };
+        rows.iter().flat_map(line).collect()
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::raster::Raster;
+    use crate::session::Size;
+
+    /// The edge between a dark and a bright ground lies at the same place in the picture and in its noise map.
+    #[test]
+    fn noise_moves_with_the_ground() {
+        let (w, h) = (40, 32);
+        let step: Vec<f32> = (0..w * h).map(|i| if i % w >= 20 && i / w >= 16 { 4.0 } else { 1.0 }).collect();
+        for (size, zoom) in [(Size::Half, 0.5), (Size::Full, 1.0), (Size::Double, 2.0)] {
+            let out = Raster::new(w, h, size);
+            for by in [[0.0, 0.0], [6.0, -4.0], [-3.0, 5.0]] {
+                let picture = super::moved(&step, w, h, by, &out);
+                let noise = super::moved_variance([0; 3].map(|_| step.clone()), w, h, by, &out);
+                assert_eq!(noise[1].len(), out.width * out.height);
+                // The lowest noise belongs to the dark ground.
+                let dark = noise[1].iter().copied().fold(f32::MAX, f32::min);
+                let near = |i: usize| {
+                    let [x, y] = out.place(i);
+                    (x - by[0] - 19.5).abs() < 2.5 || (y - by[1] - 15.5).abs() < 2.5
+                };
+                for i in (0..picture.len()).filter(|&i| !near(i)) {
+                    let bright = noise[1][i] > 2.0 * dark;
+                    assert_eq!(bright, picture[i] > 2.0, "zoom {zoom}, shift {by:?}, pixel {i}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn spread_of_an_empty_picture() {
         let mut rng = astro_synth::rng::Rng::new(1);

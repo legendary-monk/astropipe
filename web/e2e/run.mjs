@@ -291,6 +291,130 @@ async function orion(file) {
   await page.context().close();
 }
 
+/** The star map belongs to the picture and to the switch, also when the search ends late. The saved map has the crop
+ *  of the saved picture. */
+async function mapFaults(file) {
+  const page = await window({ viewport: { width: 1440, height: 900 } });
+  const e = editor(page), over = (worker) => new Promise((done) => worker.on("close", done));
+  const search = async () => {
+    await page.locator("#map").click();
+    const [worker] = await Promise.all([page.waitForEvent("worker"), page.locator("#map-on").click()]);
+    return over(worker);
+  };
+  await open(page, file);
+  await page.getByRole("button", { name: "Automatic The app" }).click();
+  await e.idle();
+  // Off again before the search ends.
+  const first = search();
+  await visible(page, "Finding the place in the sky");
+  await page.locator("#map-on").click();
+  await first;
+  await e.idle();
+  assert(!(await page.locator("#starmap").isVisible()), "the switch is off");
+  // The user leaves the picture during the search.
+  await open(page, file);
+  const second = search();
+  await visible(page, "Finding the place in the sky");
+  await page.keyboard.press("Escape");
+  await open(page, file);
+  await second;
+  assert(!(await page.locator("#starmap").isVisible()), "a new picture starts without a map");
+
+  await search();
+  await page.keyboard.press("Escape");
+  await page.locator("#starmap").waitFor();
+  await e.tap("Crop and turn");
+  await e.drag(page.locator('[data-corner="lt"]'), [0.5, 0.5], [9, 9]);
+  await page.locator("#frame").fill("0.4");
+  const save = async () => {
+    await page.locator("#save").click();
+    const [download] = await Promise.all([page.waitForEvent("download", { timeout: 60_000 }), page.getByText("Save JPEG with star map").click()]);
+    return readFileSync(await download.path());
+  };
+  const during = await save();
+  await e.tap("Done");
+  await e.idle();
+  assert(during.equals(await save()), "the open crop tool does not move the map");
+  // The crop belongs to the photo, so the automatic look keeps it.
+  const size = await e.size();
+  await e.show("base");
+  await page.locator("#stretch").fill("0.9");
+  await e.tap("Reset to automatic");
+  assert.deepEqual(await e.size(), size);
+  await page.context().close();
+}
+
+/** A 16-bit TIFF file without a colour profile. `value` gives the light of a pixel from 0 to 1. */
+function plainTiff(width, height, value) {
+  const tags = [[256, 4, 1, width], [257, 4, 1, height], [258, 3, 3, 8], [259, 3, 1, 1], [262, 3, 1, 2], [273, 4, 1, 14], [277, 3, 1, 3], [278, 4, 1, height], [279, 4, 1, width * height * 6]];
+  const start = 14 + width * height * 6, out = Buffer.alloc(start + 2 + 12 * tags.length + 4);
+  out.write("II");
+  out.writeUInt16LE(42, 2);
+  out.writeUInt32LE(start, 4);
+  for (const k of [8, 10, 12]) out.writeUInt16LE(16, k);
+  for (let i = 0; i < width * height; i++) for (let c = 0; c < 3; c++) out.writeUInt16LE(Math.max(0, Math.min(65535, Math.round(65535 * value(i % width, Math.floor(i / width))))), 14 + 6 * i + 2 * c);
+  out.writeUInt16LE(tags.length, start);
+  tags.forEach(([tag, type, count, v], i) => {
+    const at = start + 2 + 12 * i;
+    out.writeUInt16LE(tag, at);
+    out.writeUInt16LE(type, at + 2);
+    out.writeUInt32LE(count, at + 4);
+    out.writeUInt32LE(v, at + 8);
+  });
+  return out;
+}
+
+/** 16-bit photos can hold the light itself. The app asks once, and the answer reaches the measurement. */
+async function linearPhotos() {
+  let seed = 7;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const stars = Array.from({ length: 90 }, () => [20 + 440 * random(), 20 + 320 * random(), 0.05 + 0.5 * random()]);
+  const files = Array.from({ length: 5 }, (_, k) => {
+    const light = new Float32Array(480 * 360).map(() => 0.02 + 0.002 * (random() + random() + random() - 1.5));
+    for (const [x, y, v] of stars) {
+      for (let j = Math.round(y) - 6; j <= y + 6; j++) for (let i = Math.round(x) - 6; i <= x + 6; i++) light[j * 480 + i] += v * Math.exp(-((i - x - 0.7 * k) ** 2 + (j - y - 0.4 * k) ** 2) / 3.5);
+    }
+    return { name: `sky${k}.tif`, mimeType: "image/tiff", buffer: plainTiff(480, 360, (x, y) => light[y * 480 + x]) };
+  });
+  for (const [answer, low, high] of [["Linear stack", 0.018, 0.022], ["Stretched picture", 0.001, 0.003]]) {
+    const page = await window({ viewport: { width: 1440, height: 900 } });
+    await page.setInputFiles("#files", files);
+    await visible(page, "Is this picture stretched?");
+    await page.getByRole("button", { name: answer }).click();
+    await page.locator("#result").waitFor({ timeout: 60_000 });
+    await editor(page).idle();
+    const [{ values }, sky] = await page.evaluate(async () => {
+      const root = await navigator.storage.getDirectory();
+      const read = async (dir, name) => JSON.parse(await (await (await (await root.getDirectoryHandle(dir)).getFileHandle(name)).getFile()).text());
+      const { result } = await read("state", "state.json");
+      return [result.measured, (await read(result.measured.dir, "analyses.json"))[0].sky[1]];
+    });
+    assert(values === (answer === "Linear stack" ? "light" : "display") && sky > low && sky < high, `${answer}: ${values}, sky ${sky}`);
+    await page.context().close();
+  }
+}
+
+/** Darks also work when the first photos do not open. Without its workers the app says so and does not wait. */
+async function badFiles(folder, darks) {
+  const list = (dir, n) => readdirSync(dir).sort().slice(0, n).map((name) => ({ name, mimeType: "", buffer: readFileSync(join(dir, name)) }));
+  const page = await window({ viewport: { width: 1440, height: 900 } });
+  await page.setInputFiles("#first-dark", darks);
+  await page.setInputFiles("#files", [...Array.from({ length: 6 }, (_, i) => ({ name: `a${i}.dng`, mimeType: "", buffer: Buffer.from("not a photo") })), ...list(folder, 8)]);
+  await page.locator("#result").waitFor({ timeout: 120_000 });
+  await editor(page).idle();
+  assert.match(await page.locator("#facts").textContent(), /of 14 photos/);
+  await page.context().close();
+
+  const other = await browser.newContext();
+  const dead = await other.newPage();
+  await other.route(/worker-.*\.js/, (route) => route.abort());
+  await dead.goto(address);
+  await dead.locator("#home").waitFor();
+  await dead.setInputFiles("#files", list(folder, 8));
+  await dead.locator("#problem").waitFor({ timeout: 20_000 });
+  await other.close();
+}
+
 /** The screen while the app stacks: the picture grows, and the instruments show measured values. */
 async function live(page) {
   await page.waitForFunction(() => /times lower/.test(document.querySelector("#noise-now").textContent) && document.querySelector("#drift-now").textContent);
@@ -775,6 +899,9 @@ try {
   await page.setInputFiles("#files", photos.find((p) => p.endsWith("broken.dng")));
   await visible(page, "This file could not be opened");
 
+  await linearPhotos();
+  if (process.env.ORION) await mapFaults(process.env.ORION);
+  if (process.env.LANDSCAPE && process.env.DARKS) await badFiles(process.env.LANDSCAPE, readdirSync(process.env.DARKS).map((n) => join(process.env.DARKS, n)));
   if (process.env.LANDSCAPE) await landscape(process.env.LANDSCAPE, process.env.DARKS);
   if (process.env.ORION) await orion(process.env.ORION);
   await tablet(join(outputs, "c.fits"));

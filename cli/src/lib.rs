@@ -49,16 +49,18 @@ pub struct Session {
     pub reference: Vec<Star>,
 }
 
-/// Joins calibration photos for the correction of `photo`, one of the photos to stack. `load` reads a file.
+/// Joins calibration photos for the correction of `photo`, one of the photos to stack. `values` is the choice for
+/// all TIFF and PNG files. `load` reads a file.
 pub fn calibration(
     photo: &Frame,
     files: &[(Kind, PathBuf)],
+    values: Option<Values>,
     load: impl Fn(&Path) -> Result<Vec<u8>, String>,
 ) -> Result<Calibration, String> {
     let mut masters = Masters::new(photo);
     for wanted in [Kind::Bias, Kind::Dark, Kind::Flat] {
         for (kind, file) in files.iter().filter(|f| f.0 == wanted) {
-            let done = calibrator(load(file)?, photo).and_then(|frame| masters.add(&frame, *kind));
+            let done = calibrator(load(file)?, photo, values).and_then(|frame| masters.add(&frame, *kind));
             done.map_err(|e| format!("{}: {e}", file.display()))?;
         }
     }
