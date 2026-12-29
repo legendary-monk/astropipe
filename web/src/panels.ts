@@ -202,12 +202,12 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
       });
       if (colour && along(f.key, effect)) own1.box.append(strip);
       half(i).append(own1.box);
-      // Below the two sliders that need it, so it does not move them under the finger.
-      if (effect.kind === "picked" && f.key === "brightness") {
-        const warning = note("noisy", "This picture is noisy, so the sky can get grainy. Reduce the noise first, then pick the colour again.");
+      // Below the first three sliders, so it does not move them under the finger.
+      if (colour && i === 2) {
+        const warning = note("noisy", "This picture is noisy, so the sky can get grainy. Reduce the noise first.");
         sync.push(() => {
-          const { noise, saturation, brightness } = own().effect as Picked;
-          warning.hidden = noise < NOISY || Math.max(saturation, brightness) <= 0;
+          const { noise, saturation, brightness, contrast } = own().effect as Picked;
+          warning.hidden = noise < NOISY || Math.max(saturation, brightness, contrast) <= 0;
         });
         left.append(warning);
       }
@@ -290,7 +290,7 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
 export function actionsPanel(s: Studio): Panel {
   const groups = ACTIONS.map(({ group, items }) => element("div", { className: "group" },
     element("h3", { textContent: group }),
-    row("acts", ...items.map(([name, make]) => button({ text: name, className: "act" }, () => s.run(name, make()))))));
+    row("acts", ...items.map(([name, make]) => button({ text: name, className: "act" }, () => s.run(name, make(s.sky)))))));
   const jump = row("jump", ...ACTIONS.map(({ group }, i) => button({ text: group }, () => {
     const e = groups[i]!;
     e.parentElement!.scrollTo({ top: e.offsetTop - e.parentElement!.offsetTop, behavior: "smooth" });

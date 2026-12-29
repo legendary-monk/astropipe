@@ -12,7 +12,7 @@ use crate::deblur::{Blocked, Change, Measured, Shape};
 use crate::flat::Flat;
 use crate::glow::Lamps;
 use crate::landscape::compose::Field;
-use crate::layers::{self, Area, Dark, Effect, Layer};
+use crate::layers::{self, Area, Cover, Dark, Effect, Kept, Layer};
 use crate::linear::{Linear, Rect};
 use crate::par;
 use crate::pick::{self, Pick};
@@ -420,7 +420,7 @@ impl Edit {
         }
         let mut rgb = self.base(look, &mut Common::default());
         set_levels(&mut rgb, &look.levels);
-        layers::apply(&look.layers, &mut rgb, w, h, scale);
+        layers::apply(&look.layers, &mut rgb, w, h, scale, &mut Kept::default());
         cut(&rgb, w, h, look)
     }
 
@@ -1647,7 +1647,8 @@ pub struct Preview {
     base: Option<(Look, Planes, Common)>,
     /// From [`Edit::sharpen`], as soon as a look needs it.
     change: Option<Change>,
-    below: Option<(Look, Planes)>,
+    /// With the stars that a layer has taken away.
+    below: Option<(Look, Planes, Kept)>,
     /// For the layer in use, when its picture is the one in `below`.
     ready: Option<layers::Ready>,
 }
@@ -1693,16 +1694,21 @@ impl Preview {
 
     /// The picture that layer `n` receives.
     fn below(&mut self, look: &Look, n: usize) -> &Planes {
+        &self.under(look, n).1
+    }
+
+    fn under(&mut self, look: &Look, n: usize) -> &(Look, Planes, Kept) {
         let key = Self::key(look, n);
         let old = self.below.take().filter(|b| b.0 == key);
         let new = old.unwrap_or_else(|| {
             let mut planes = self.base(look).clone();
             set_levels(&mut planes, &look.levels);
-            layers::apply(&key.layers, &mut planes, self.edit.width, self.edit.height, self.edit.scale);
+            let mut kept = Kept::default();
+            layers::apply(&key.layers, &mut planes, self.edit.width, self.edit.height, self.edit.scale, &mut kept);
             self.ready = None;
-            (key, planes)
+            (key, planes, kept)
         });
-        &self.below.insert(new).1
+        self.below.insert(new)
     }
 
     /// `layer` is the position of the layer in use.
@@ -1710,12 +1716,12 @@ impl Preview {
         let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
         let view = View::new(w, h, look);
         let n = layer.unwrap_or(look.layers.len()).min(look.layers.len());
-        let mut rgb = self.below(look, n).clone();
+        let (_, mut rgb, mut kept) = self.under(look, n).clone();
         let below = histogram(&rgb, &view);
         if self.ready.is_none() {
             self.ready = look.layers.get(n).and_then(|l| layers::Ready::of(l, &rgb, w, h, scale));
         }
-        layers::apply_with(&look.layers[n..], &mut rgb, w, h, scale, None, self.ready.as_ref());
+        layers::apply_with(&look.layers[n..], &mut rgb, w, h, scale, None, self.ready.as_ref(), &mut kept);
         let histogram = if n == look.layers.len() { below.clone() } else { histogram(&rgb, &view) };
         Shown { picture: cut(&rgb, w, h, look), histogram, below }
     }
@@ -1784,6 +1790,19 @@ impl Preview {
         let (w, h, k) = (self.edit.width, self.edit.height, self.edit.scale);
         // The preview below the next layer.
         let mut small = None;
+        let place = |p: usize, n: usize| {
+            let t = ((p as f32 + 0.5) / k as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+            let i = (t as usize).min(n.saturating_sub(2));
+            (i, (i + 1).min(n - 1), t - i as f32)
+        };
+        // A value of the preview at a pixel of this part.
+        let read = |i: usize, f: &dyn Fn(usize) -> f32| {
+            let (x0, x1, u) = place(around.x + i % around.width, w);
+            let (y0, y1, t) = place(around.y + i / around.width, h);
+            let line = |y: usize| f(y * w + x0) * (1.0 - u) + f(y * w + x1) * u;
+            line(y0) * (1.0 - t) + line(y1) * t
+        };
+        let mut kept = Kept::default();
         for (n, layer) in look.layers.iter().enumerate().filter(|(_, l)| l.on && l.opacity > 0.0) {
             let single = matches!(
                 layer.effect,
@@ -1796,6 +1815,7 @@ impl Preview {
                     | Effect::Picked(_)
                     | Effect::Point(_)
                     | Effect::Neutral(_)
+                    | Effect::Back { .. }
             );
             if single && layer.mask.area == Area::All {
                 let mut own = layer.clone();
@@ -1810,30 +1830,38 @@ impl Preview {
                 // A part of the picture does not show how dark the sky is.
                 let sky = own.effect.is_calm().then(|| Dark::of(self.below(look, n)));
                 let whole = layers::Whole { side: wide.max(high), sky };
-                layers::apply_with(&[own], rgb, around.width, around.height, 1, Some(whole), None);
+                layers::apply_with(&[own], rgb, around.width, around.height, 1, Some(whole), None, &mut kept);
                 continue;
             }
-            let below = match small.take() {
-                Some((at, planes)) if at == n => planes,
-                _ => self.below(look, n).clone(),
+            let (below, stars) = match small.take() {
+                Some((at, planes, stars)) if at == n => (planes, stars),
+                _ => {
+                    let (_, planes, stars) = self.under(look, n);
+                    (planes.clone(), stars.clone())
+                }
             };
-            let mut above = below.clone();
-            layers::apply(std::slice::from_ref(layer), &mut above, w, h, k);
-            let place = |p: usize, n: usize| {
-                let t = ((p as f32 + 0.5) / k as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-                let i = (t as usize).min(n.saturating_sub(2));
-                (i, (i + 1).min(n - 1), t - i as f32)
-            };
+            if layer.effect == Effect::Away {
+                // The preview finds the stars, and each pixel gives away its own light.
+                let share = layers::mask_of(layer, &below, w, h, k);
+                if let Some(cover) = Cover::grown(&below, w, h, k) {
+                    let mut i = 0;
+                    each_pixel(rgb, |p| {
+                        let mask = read(i, &|j| cover.mask[j] * share.as_ref().map_or(1.0, |m| m[j]));
+                        let behind = std::array::from_fn(|c| read(i, &|j| cover.behind[c][j]));
+                        i += 1;
+                        kept.take(i - 1, cover.split(p, mask * layer.opacity.min(1.0), behind))
+                    });
+                }
+                continue;
+            }
+            let (mut above, mut left) = (below.clone(), stars);
+            layers::apply(std::slice::from_ref(layer), &mut above, w, h, k, &mut left);
             for ((p, a), b) in rgb.iter_mut().zip(&above).zip(&below) {
                 for (i, v) in p.iter_mut().enumerate() {
-                    let (x0, x1, u) = place(around.x + i % around.width, w);
-                    let (y0, y1, t) = place(around.y + i / around.width, h);
-                    let at = |x: usize, y: usize| a[y * w + x] - b[y * w + x];
-                    let line = |y: usize| at(x0, y) * (1.0 - u) + at(x1, y) * u;
-                    *v = (*v + line(y0) * (1.0 - t) + line(y1) * t).clamp(0.0, 1.0);
+                    *v = (*v + read(i, &|j| a[j] - b[j])).clamp(0.0, 1.0);
                 }
             }
-            small = Some((n + 1, above));
+            small = Some((n + 1, above, left));
         }
     }
 
@@ -1846,8 +1874,9 @@ impl Preview {
         let mut rgb = self.base(&look).each_ref().map(|p| average(p, w, k, sw, sh));
         set_levels(&mut rgb, &look.levels);
         let mut out = vec![cut(&rgb, sw, sh, &look)];
+        let mut kept = Kept::default();
         for layer in &look.layers {
-            layers::apply(std::slice::from_ref(layer), &mut rgb, sw, sh, scale * k);
+            layers::apply(std::slice::from_ref(layer), &mut rgb, sw, sh, scale * k, &mut kept);
             out.push(cut(&rgb, sw, sh, &look));
         }
         out
