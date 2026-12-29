@@ -364,8 +364,12 @@ const api = {
   async openPreview(dir: string, header: string) {
     const room = Darkroom.from_header(header);
     await restore(dir, "preview.bin", room.count(), (i) => view(room.plane(i)));
+    // A nebula or a cluster does not fill the picture of a short lens. With a long or an unknown lens, a light
+    // centre can be one of these, and the repair would cut a hole into it.
+    const { lens } = JSON.parse((await text(dir, "hints.json")) ?? "{}") as { lens?: number | null };
+    const corners = room.trusts_flat();
     const facts = {
-      width: room.width(), height: room.height(), corners: room.trusts_flat(), lens: room.trusts_flat(),
+      width: room.width(), height: room.height(), corners, lens: corners && !!lens && lens <= 60,
       land: room.has_land(), trails: room.has_trails(), lamps: room.has_lamps(),
       shape: JSON.parse(room.star_shape()) as StarShape,
     };
