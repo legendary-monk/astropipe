@@ -233,6 +233,8 @@ export class Studio {
     this.viewer.showCrop(this.tool === "crop" ? model.look.crop : undefined);
     this.connect();
     this.drawStrip();
+    // The next picture can take a moment. The tint of the mask must not wait for it.
+    if (!this.maskShown) $("mask").hidden = true;
   }
 
   /** The tool needs the complete picture. */
@@ -323,7 +325,8 @@ export class Studio {
     if (view.width !== width || view.height !== height) [view.width, view.height] = [width, height];
     this.drawMap();
     view.getContext("2d")!.putImageData(new ImageData(shades as Uint8ClampedArray<ArrayBuffer>, width), 0, 0);
-    mask.hidden = !share;
+    // The user can switch the mask off while the picture is on its way.
+    mask.hidden = !share || !this.maskShown;
     if (!share) return;
     [mask.width, mask.height] = [width, height];
     const tint = new ImageData(width - 2 * border, height - 2 * border);

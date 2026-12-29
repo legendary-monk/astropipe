@@ -436,6 +436,7 @@ svg.i { display: block; flex: none; width: 22px; height: 22px; fill: none; strok
 #crop .hint { display: none; }
 #opts .hint { flex: 1 1 100%; margin: 0; padding: 0 4px 2px; }
 .ask-text { flex: 1 1 280px !important; color: var(--lit); }
+#noisy { color: var(--lit); }
 /* The handles keep their size when the user zooms in. */
 .corner, .edge { position: absolute; z-index: 1; width: 48px; height: 48px; margin: -24px; transform: scale(var(--k, 1)); }
 .edge::after { content: ""; position: absolute; inset: 22px 12px; background: #fff; }

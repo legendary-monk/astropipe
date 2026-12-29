@@ -25,6 +25,8 @@ export type Effect =
   | { kind: "spikes"; length: number; width: number; rays: number; angle: number; count: number };
 /** Layers that start with a tap on the picture. */
 export const PICKED: Effect["kind"][] = ["picked", "neutral"];
+/** Colour noise of the sky from which a stronger or brighter colour makes it grainy. Clean stacks have less than 0.002. */
+export const NOISY = 0.007;
 export const pickedColour = (at: Lch, noise: number): Effect => ({ kind: "picked", at, noise, saturation: 0, brightness: 0, hue: 0, range: 12, edge: 18, light: Math.round(35 * at[0] + 3) / 100 });
 export const neutralArea = (at: Lch): Effect => ({ kind: "neutral", at, amount: 0.8, light: 0.08 });
 export type Kind = Effect["kind"];

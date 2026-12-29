@@ -348,6 +348,15 @@ mod tests {
             assert!(saturation == 0.0 || (c > own.at[1]) == (saturation > 0.0));
             assert!(hue == 0.0 || (h - own.at[2] - hue).abs() < 3.0);
         }
+        // A selection without soft edges still gives a colour, inside and outside.
+        for (edge, light) in [(0.0, 0.0), (0.0, 0.5), (180.0, 0.0)] {
+            let sharp = Picked { saturation: -1.0, edge, light, ..own };
+            let sharp = sharp.change();
+            for p in [RED, [0.30, 0.42, 0.25], [0.0; 3], [1.0; 3]] {
+                assert!(sharp(p, lab_of(p), near(p)).iter().all(|v| (0.0..=1.0).contains(v)), "{edge} {light} {p:?}");
+            }
+            assert!(lch_of(sharp(RED, lab_of(RED), near(RED)))[1] < 0.02 * own.at[1]);
+        }
         let up = Picked { brightness: 1.0, ..own }.change()(RED, lab_of(RED), near(RED));
         let down = Picked { brightness: -1.0, ..own }.change()(RED, lab_of(RED), near(RED));
         assert!(glow(up) > 2.0 * glow(RED) && glow(down) < 0.4 * glow(RED));

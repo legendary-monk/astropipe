@@ -69,7 +69,7 @@ Three tools stand at the left. Two fingers always move and zoom the picture, and
 | Pick colour | Tap a colour. Its sliders open at once: saturation, brightness and hue change this colour and colours like it. "Range" and "Soft edge" say how many similar hues change too, and "Show selection" shows them |
 | Paint area | Paint with the brush or draw with the lasso, then move the sliders. Only the painted area changes |
 
-Each picked colour and each painted area is a layer, so you can change or delete it later. A place in the sky with too little colour cannot be told from its neighbours. The app then offers "Make this area neutral", which takes the false colour out of the dim sky and leaves the nebula alone. Stronger colours and more brightness start above the colour noise of the sky, so the sky gets no grain.
+Each picked colour and each painted area is a layer, so you can change or delete it later. A place in the sky with too little colour cannot be told from its neighbours. The app then offers "Make this area neutral", which takes the false colour out of the dim sky and leaves the nebula alone. Stronger colours and more brightness start above the colour noise of the sky, so the sky of a clean picture gets no grain. When the picture is noisy, the app says so: reduce the noise first, then pick the colour again.
 
 The brightness of a picked colour stays the same while you change its saturation or hue. The app measures it as luminance after ITU-R BT.709, and compares colours in OKLCh by Björn Ottosson.
 

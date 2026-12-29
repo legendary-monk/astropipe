@@ -11,7 +11,7 @@ import { histogram, lost, quantile, surface } from "./charts";
 import { askName, button, choice as list, draggable, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import { icon } from "./icons";
 import type { Icon } from "./icons";
-import { ACTIONS, AREAS, BLENDS, KINDS, PICKED, isPainted, isPass } from "./layers";
+import { ACTIONS, AREAS, BLENDS, KINDS, NOISY, PICKED, isPainted, isPass } from "./layers";
 import type { Area, Blend, Effect, Kind, Layer, Mask } from "./layers";
 import { readout, rgbOf } from "./oklch";
 import { forget, save, saved } from "./presets";
@@ -179,6 +179,15 @@ function layerControls(s: Studio, get: () => Layer | undefined, sync: (() => voi
       });
       sync.push(() => own1.show(read(own().effect, f.key) as number));
       left.append(own1.box);
+      // Below the two sliders that need it, so it does not move them under the finger.
+      if (effect.kind === "picked" && f.key === "brightness") {
+        const warning = element("p", { id: "noisy", textContent: "This picture is noisy, so the sky can get grainy. Reduce the noise first, then pick the colour again." });
+        sync.push(() => {
+          const { noise, saturation, brightness } = own().effect as typeof effect;
+          warning.hidden = noise < NOISY || Math.max(saturation, brightness) <= 0;
+        });
+        left.append(warning);
+      }
     }
     if (effect.kind === "picked") {
       const seen = toggle("effect-show", "Show selection", (on) => {
