@@ -16,6 +16,7 @@ use crate::layers::{self, Area, Dark, Effect, Layer};
 use crate::linear::{Linear, Rect};
 use crate::par;
 use crate::pick::{self, Pick};
+use crate::starmap::colour;
 use crate::surface::Surface;
 
 /// Slider positions from 0 to 1. The default is the automatic result.
@@ -243,7 +244,8 @@ impl Edit {
     /// Takes the stack, because a second copy would not fit in the memory of a phone.
     pub fn new(linear: Linear) -> Self {
         let sky = [0, 1, 2].map(|c| Surface::fit_sky(&linear.rgb[c], &linear.land, linear.width, linear.height));
-        let gain = star_white_balance(&linear);
+        // The known colours of the stars are best. A small field shows too few of them.
+        let gain = colour::white(&linear).map_or_else(|| star_white_balance(&linear), |w| w.gain);
         let (w, h) = (linear.width, linear.height);
         let noise =
             [0, 1, 2].map(|c| median(&mut linear.variance[c].iter().step_by(31).copied().collect::<Vec<_>>()).sqrt());

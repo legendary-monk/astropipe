@@ -4,6 +4,7 @@
 
 pub mod catalogue;
 pub mod chart;
+pub mod colour;
 pub mod detect;
 pub mod hints;
 pub mod planets;

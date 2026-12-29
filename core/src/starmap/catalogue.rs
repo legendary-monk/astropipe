@@ -4,6 +4,8 @@ use crate::geometry::{V3, dot};
 
 /// All stars to magnitude 8.
 static MAIN: &[u8] = include_bytes!("data/stars.bin");
+/// Colour of the same stars in the same order: one byte each, 0.01 per step from -0.5. Zero is unknown.
+static COLOURS: &[u8] = include_bytes!("data/colours.bin");
 /// Fainter stars, for small fields. Complete to about magnitude 8.5. A web app loads the same file only
 /// when it needs it, so nothing in the library uses this by itself.
 pub static DEEP: &[u8] = include_bytes!("data/deep.bin");
@@ -58,6 +60,13 @@ pub fn load(deep: Option<&[u8]>) -> Result<Vec<Light>, String> {
         .and_then(|_| deep.map_or(Some(()), |d| unpack(d, &mut out)))
         .ok_or("The star file is damaged.")?;
     Ok(out)
+}
+
+/// The stars to magnitude 8 whose colour is known, with their B-V colour: about -0.3 for blue stars, 0.65 for
+/// the Sun and 1.5 for red stars.
+pub fn coloured() -> impl Iterator<Item = (Light, f32)> {
+    let stars = load(None).unwrap_or_default().into_iter().zip(COLOURS);
+    stars.filter(|(_, c)| **c > 0).map(|(s, c)| (s, 0.01 * (*c as f32 - 1.0) - 0.5))
 }
 
 /// Square of the distance of two unit vectors. The cosine would be too coarse for small angles.

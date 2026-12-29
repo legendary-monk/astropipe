@@ -1,10 +1,10 @@
 # Data of the star map
 
-`stars.bin`, `deep.bin` and `chart.json` come from the npm package [d3-celestial](https://www.npmjs.com/package/d3-celestial) 0.7.35 by Olaf Frohn, except for 71 objects in `chart.json`. `scripts/sky-data.mjs` makes them. The stars of the start page, `web/src/orion.bin`, are a part of `stars.bin`, made by `scripts/orion.mjs`. The sources, as the readme of d3-celestial names them:
+`stars.bin`, `colours.bin`, `deep.bin` and `chart.json` come from the npm package [d3-celestial](https://www.npmjs.com/package/d3-celestial) 0.7.35 by Olaf Frohn, except for 71 objects in `chart.json`. `scripts/sky-data.mjs` makes them. The stars of the start page, `web/src/orion.bin`, are a part of `stars.bin`, made by `scripts/orion.mjs`. The sources, as the readme of d3-celestial names them:
 
 | Content | Source | Changes |
 |---|---|---|
-| Stars | XHIP: An Extended Hipparcos Compilation, Anderson E., Francis C. (2012), VizieR V/137D | Position and magnitude only |
+| Stars | XHIP: An Extended Hipparcos Compilation, Anderson E., Francis C. (2012), VizieR V/137D | Position, magnitude and B-V colour only |
 | Star names and letters | Cross indexes VizieR IV/27A (Kostjuk 2002) and IV/22 (Smith 1996), and others | Stars to magnitude 5, some names left out |
 | Constellation lines and names | Olaf Frohn, after the IAU constellation pages | Line ends moved to their stars, better English names |
 | Messier objects | Messier Objects with Data, H. Frommert, seds.org | Some names |
