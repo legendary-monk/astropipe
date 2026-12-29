@@ -1038,6 +1038,54 @@ async function computer(file) {
   await page.context().close();
 }
 
+/** The stars go away, passes change the nebula, and the stars come back. */
+async function starsApart(file) {
+  const page = await window({ viewport: { width: 1280, height: 854 }, hasTouch: true, isMobile: true });
+  const e = editor(page);
+  await open(page, file);
+  const bright = () => e.read((d) => {
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i + 1] > 200) n++;
+    return n;
+  });
+  const start = await e.average(), stars = await bright();
+  assert(stars > 20, `${stars} bright pixels`);
+  await e.show("actions");
+  await e.tap("Edit without the stars");
+  assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Stars back"]);
+  const same = await e.average();
+  assert(same.every((v, c) => Math.abs(v - start[c]) < 0.7), `${start} to ${same}`);
+  await e.show("layers");
+  await page.getByRole("button", { name: "Hide Stars back" }).click();
+  assert(await bright() < 0.2 * stars, `${await bright()} of ${stars}`);
+  await page.getByRole("button", { name: "Show Stars back" }).click();
+  // A new pass goes below the stars.
+  await e.show("curves");
+  await page.getByRole("button", { name: "Arcsinh 10:" }).click();
+  await e.idle();
+  assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Curves", "3. Stars back"]);
+  await e.tap("Apply");
+  await e.idle();
+  assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Curves", "3. Stars back"]);
+  // A tool for stars goes above them although "Curves" is selected, and a later pass still goes below.
+  await e.show("actions");
+  await e.tap("Star spikes");
+  assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Curves", "3. Stars back", "4. Star spikes"]);
+  await e.show("curves");
+  await page.getByRole("button", { name: "Arcsinh 10:" }).click();
+  await e.idle();
+  await e.tap("Apply");
+  await e.idle();
+  assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Curves", "3. Curves", "4. Stars back", "5. Star spikes"]);
+  while (await page.getByRole("button", { name: /^Undo ./ }).isEnabled().catch(() => false)) await e.go("Undo");
+  await e.show("actions");
+  await e.tap("Deep nebula, stars apart");
+  await e.fits();
+  assert.equal((await e.passes()).length, 7);
+  await shot(page, "tablet-stars-apart");
+  await page.context().close();
+}
+
 /** Header values and pixels of a FITS file. */
 function fits(bytes) {
   const header = {};
@@ -1230,6 +1278,7 @@ try {
   if (process.env.ORION) await orion(process.env.ORION);
   await colours(reference);
   await leftBar(reference);
+  await starsApart(reference);
   await tablet(join(outputs, "c.fits"));
   await computer(join(outputs, "b.tif"));
 
