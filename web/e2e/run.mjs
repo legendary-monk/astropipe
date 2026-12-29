@@ -1067,6 +1067,16 @@ async function starsApart(file) {
   await e.tap("Apply");
   await e.idle();
   assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Curves", "3. Stars back"]);
+  // A tool for stars goes above them although "Curves" is selected, and a later pass still goes below.
+  await e.show("actions");
+  await e.tap("Star spikes");
+  assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Curves", "3. Stars back", "4. Star spikes"]);
+  await e.show("curves");
+  await page.getByRole("button", { name: "Arcsinh 10:" }).click();
+  await e.idle();
+  await e.tap("Apply");
+  await e.idle();
+  assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Curves", "3. Curves", "4. Stars back", "5. Star spikes"]);
   while (await page.getByRole("button", { name: /^Undo ./ }).isEnabled().catch(() => false)) await e.go("Undo");
   await e.show("actions");
   await e.tap("Deep nebula, stars apart");

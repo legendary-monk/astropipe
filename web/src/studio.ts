@@ -507,16 +507,22 @@ export class Studio {
 
   // -------------------------------------------------------------------------------- layers
 
+  /** Adds layers above the selected one. */
   private insert(fresh: Layer[], label: string) {
     const { model } = this;
     model.settle();
     // Stripes add to the light, so they can be subtracted only before a stretch.
     const stretch = model.look.layers.findIndex((l) => isPass(l.effect));
     // What changes stars goes above "Stars back", and everything else below it.
-    const forStars = fresh.some((l) => ["stars", "halo", "spikes"].includes(l.effect.kind));
-    const next = forStars ? model.selected + 1 : Math.min(model.selected + 1, topOf(model.look.layers));
+    const forStars = fresh.some((l) => ["stars", "halo", "spikes", "back"].includes(l.effect.kind));
+    const top = topOf(model.look.layers), back = top < model.look.layers.length;
+    const next = forStars ? Math.max(model.selected + 1, back ? top + 1 : 0) : Math.min(model.selected + 1, top);
     const from = stretch >= 0 && fresh.every((l) => l.effect.kind === "banding") ? Math.min(stretch, next) : next;
-    model.arrange((ls) => [...ls.slice(0, from), ...fresh, ...ls.slice(from)], label, () => from + fresh.length - 1);
+    this.put(from, fresh, label);
+  }
+
+  private put(from: number, fresh: Layer[], label: string) {
+    this.model.arrange((ls) => [...ls.slice(0, from), ...fresh, ...ls.slice(from)], label, () => from + fresh.length - 1);
     this.update();
   }
 
@@ -556,7 +562,7 @@ export class Studio {
     const { model } = this;
     model.settle();
     const old = model.look.layers[model.selected];
-    if (old) this.insert([{ ...old, name: `${old.name.replace(/ copy$/, "")} copy` }], `Duplicate ${old.name}`);
+    if (old) this.put(model.selected + 1, [{ ...old, name: `${old.name.replace(/ copy$/, "")} copy` }], `Duplicate ${old.name}`);
   }
 
   remove() {

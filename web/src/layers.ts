@@ -240,8 +240,11 @@ export function layer(effect: Effect, name = KINDS[effect.kind].label, rest: Par
   return { name, on: true, opacity: 1, blend: "normal", mask: { area, invert, strokes: [] }, effect, ...own };
 }
 
-/** Position for a new layer on top. It stays below "Stars back", so that the stars do not change. */
-export const topOf = (layers: Layer[]) => layers.length - (layers.at(-1)?.effect.kind === "back" ? 1 : 0);
+/** Position for a new layer on top. It stays below the last "Stars back", so that the stars do not change. */
+export const topOf = (layers: Layer[]) => {
+  const back = layers.map((l) => l.effect.kind).lastIndexOf("back");
+  return back < 0 ? layers.length : back;
+};
 
 const all = (points: Point[]): Effect => ({ kind: "curves", points: [points, line(), line(), line()] });
 
