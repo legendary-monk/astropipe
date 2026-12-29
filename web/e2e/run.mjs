@@ -959,7 +959,14 @@ try {
   assert.equal(jpeg.readUInt16BE(0), 0xffd8);
   const tiff = await save("tiff");
   const web = fits(await save("fits")), cli = fits(readFileSync(reference));
-  assert.deepEqual(web.header, cli.header);
+  // The pixels differ by rounding, and so do the noise and the sum of the pixels.
+  const exact = ({ NOISER, NOISEG, NOISEB, PIXSUM, ...rest }) => rest;
+  assert.deepEqual(exact(web.header), exact(cli.header));
+  assert.match(web.header.PIXSUM, /^'[0-9a-f]{16}'$/);
+  for (const name of ["NOISER", "NOISEG", "NOISEB"]) {
+    const [a, b] = [web, cli].map((f) => Number(f.header[name]));
+    assert(b > 0 && Math.abs(a / b - 1) < 1e-3, `${name}: ${a} and ${b}`);
+  }
   assert(tiff.length > web.header.NAXIS1 * web.header.NAXIS2 * 6);
 
   // Frames enter in another order and in a resumed run, so only rounding may differ.

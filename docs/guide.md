@@ -8,7 +8,7 @@ What the app can do and how to use it. Overview: [README.md](../README.md).
 2. After a stack, compare the picture with one of its photos. Then continue in the editor, or download a TIFF: 16-bit and ready to view, or 32-bit linear for other programs. The editor gets the full 32-bit stack without a file.
 3. Choose "Stretch by hand" for a dark stack, or start from an automatic look.
 4. Make passes until the picture is right. Then use layers, actions and crop.
-5. Save as JPEG, 16-bit TIFF, or as unedited 32-bit TIFF or FITS for other programs.
+5. Save as JPEG, 16-bit TIFF, or as unedited 32-bit TIFF or FITS for other programs. The unedited files also hold the colour and noise data of the camera, so the app opens them with the same look as the fresh stack. When another program changes the pixels, the app ignores this data.
 
 The editor is designed for a tablet and a desktop browser. It also works on a phone.
 
