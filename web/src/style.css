@@ -135,7 +135,7 @@ input[type="range"]:disabled { opacity: .4; cursor: default; }
 .files { padding: 0; list-style: none; overflow-wrap: anywhere; }
 .files li { padding: 5px 0; color: var(--text); }
 
-/* ------------------------------------------------------------------ start page and live view */
+/* --------------------------------------------------------------------- stacker and live view */
 /* The picture stands at the same place in both. Instruments stand below it and beside it. */
 .bench { --under: 190px; display: grid; grid-template-columns: auto minmax(280px, 380px); gap: 0 28px; justify-content: center; min-height: 100vh; min-height: 100dvh; padding: 14px; }
 .object { width: min(100vw - 336px, (100dvh - 28px - var(--under)) * var(--shape)); }
@@ -144,7 +144,6 @@ input[type="range"]:disabled { opacity: .4; cursor: default; }
 .frame::before { content: ""; position: absolute; inset: 0; z-index: -1; background: conic-gradient(from 90deg at 1px 1px, #0000 90deg, var(--mark) 0) 0 0 / calc(100% - 1px) calc(100% - 1px); -webkit-mask: conic-gradient(from 90deg at 24px 24px, #0000 90deg, #000 0) -12px -12px / calc(100%) calc(100%); mask: conic-gradient(from 90deg at 24px 24px, #0000 90deg, #000 0) -12px -12px; }
 .frame :is(canvas, img) { display: block; width: 100%; height: 100%; object-fit: cover; }
 .frame #callouts { position: absolute; inset: 0; pointer-events: none; }
-#last { display: block; width: 100%; height: 100%; }
 .dropping .frame { outline: 2px solid var(--lit); outline-offset: 4px; }
 .column { display: flex; flex-direction: column; align-items: stretch; min-width: 0; }
 .column h1 { color: var(--lit); font-size: 27px; font-weight: 480; line-height: 1.15; text-wrap: balance; }
@@ -167,11 +166,6 @@ input[type="range"]:disabled { opacity: .4; cursor: default; }
 .under { padding-top: 12px; }
 .under .f label { color: var(--dim); }
 .under .f output { font-size: 19px; }
-#back { justify-content: space-between; }
-#back p { flex: 1; min-width: 0; line-height: 1.3; }
-#back :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#back small { color: var(--dim); font-size: 15px; }
-#back .b { flex: none; min-height: 44px; font-size: 16px; }
 
 #work { font-size: 16px; }
 #work .column { min-height: 100%; }
@@ -229,7 +223,108 @@ progress::-moz-progress-bar { background: var(--lit); }
   #work #stop { position: sticky; bottom: 12px; }
   .gauge figcaption { flex-direction: column; margin-bottom: 4px; line-height: 1.3; }
   .gauge figcaption b { min-height: 1.3em; }
-  #back { flex-wrap: wrap; }
+}
+
+/* -------------------------------------------------------------------------------- landing page */
+/* The picture stands behind everything. It takes the height that the ground leaves free. */
+#landing { --side: 36px; --least: 330px; position: relative; display: grid; grid-template-rows: minmax(var(--least), 1fr) auto; min-height: 100vh; min-height: 100dvh; overflow: hidden; font-size: 18px; line-height: 1.4; }
+#landing > canvas { position: absolute; top: 0; left: 0; display: block; pointer-events: none; }
+#above, #ground { position: relative; min-width: 0; }
+#above { padding: 0 var(--side); cursor: ew-resize; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+/* Shade under the words. */
+#above::before { content: ""; position: absolute; inset: 0 0 auto; height: 170px; background: linear-gradient(#000a, #0008 45%, #0000); pointer-events: none; }
+#above > * { position: relative; }
+.bar { display: flex; justify-content: space-between; align-items: center; gap: 20px; min-height: 76px; }
+.bar b { color: var(--lit); font-size: 21px; white-space: nowrap; }
+.bar p { font-size: 16px; }
+#above h1 { max-width: 13em; color: var(--lit); font-size: clamp(44px, 4.9vw, 76px); font-weight: 380; letter-spacing: -.018em; line-height: 1.02; text-wrap: balance; }
+#above :is(h1, .hint) { transition: opacity .5s; }
+.held :is(h1, .hint) { opacity: 0; transition-duration: .2s; }
+.hint { max-width: 32em; margin-top: 18px; }
+.hint small { display: block; color: #b8b8b8; font-size: 15.5px; }
+/* The scale under the line. One finger can take it anywhere. */
+#line { position: relative; height: 88px; margin: 0 var(--side); touch-action: none; cursor: ew-resize; user-select: none; -webkit-user-select: none; }
+#line:focus-visible { outline: 0; }
+#line:focus-visible #line-read { outline: 2px solid var(--lit); outline-offset: 4px; }
+#line-read { position: absolute; top: 9px; left: 0; color: var(--dim); font-size: 17px; line-height: 24px; white-space: nowrap; will-change: transform; }
+#line-read b { margin-right: 8px; color: var(--lit); }
+#line-marks span { position: absolute; top: 58px; color: var(--dim); font-size: 15px; line-height: 20px; white-space: nowrap; transform: translateX(-50%); }
+#line-marks .first { transform: none; }
+#trouble { padding: 10px var(--side) 0; }
+.ways { display: grid; grid-template-columns: 1fr 1fr; padding: 14px var(--side) 18px; }
+.way { position: relative; display: flex; flex-direction: column; padding-right: 36px; }
+.way h2 { color: var(--lit); font-size: 40px; font-weight: 420; letter-spacing: -.01em; line-height: 1.08; }
+.way p { flex: 1; max-width: 25em; margin: 8px 0 18px; text-wrap: pretty; }
+.way .b { max-width: 400px; min-height: 58px; font-size: 19px; }
+/* Both buttons stand on one line when only one way has a second button. */
+.ways:has(.again:not([hidden])) .way:not(:has(.again:not([hidden]))) { padding-bottom: 52px; }
+.again { display: inline-flex; align-items: center; align-self: flex-start; gap: 12px; min-height: 44px; color: var(--dim); font-size: 16px; line-height: 1.25; text-align: left; transition: color var(--off); }
+.way .again { margin-top: 8px; }
+.again span { text-decoration: underline; text-decoration-color: var(--mark); text-decoration-thickness: 1px; text-underline-offset: 5px; }
+.again:is(:hover, :active) { color: var(--lit); transition-duration: 0s; }
+.again:disabled { opacity: .5; }
+.again i { flex: none; width: 64px; height: 2px; background: linear-gradient(90deg, var(--lit) var(--share), var(--press) 0); }
+.again img { flex: none; width: 60px; height: 40px; background: #111; object-fit: cover; }
+.dropping #landing { outline: 2px solid var(--lit); outline-offset: -8px; }
+@media (max-width: 640px) {
+  #landing { --side: 16px; --least: 300px; font-size: 16.5px; }
+  .bar { min-height: 54px; }
+  .bar b { font-size: 19px; }
+  .bar p { font-size: 14.5px; line-height: 1.25; text-align: right; text-wrap: balance; }
+  #above::before { height: 290px; background: linear-gradient(#000b, #0009 70%, #0000); }
+  #above h1 { margin-top: 6px; font-size: 35px; }
+  .hint { margin-top: 10px; line-height: 1.35; }
+  .hint small { max-width: 17em; margin-top: 4px; font-size: 14.5px; }
+  #line { height: 82px; }
+  #line-read { font-size: 15.5px; }
+  #line-read b { margin-right: 6px; }
+  #line-marks span { font-size: 14px; }
+  #line-marks .wide { display: none; }
+  .ways { gap: 0 16px; padding-top: 8px; padding-bottom: 12px; }
+  .way { padding: 0; }
+  .way h2 { font-size: 29px; }
+  .way p { margin: 6px 0 14px; line-height: 1.32; }
+  .way .b { min-height: 54px; padding: 0 8px; font-size: 17.5px; white-space: normal; line-height: 1.15; }
+  .way .again { font-size: 15px; }
+  .way .again i { display: none; }
+  .way .again img { width: 45px; height: 45px; }
+}
+@media (max-height: 700px) and (min-width: 641px) {
+  #landing { --least: 280px; }
+  .bar { min-height: 58px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #above :is(h1, .hint) { transition: none; }
+}
+
+/* ------------------------------------------------------------------------------ finished stack */
+/* The picture stays where the live view had it. */
+#done { --under: 104px; }
+#against { --cut: 24%; cursor: ew-resize; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+#against #one-photo { position: absolute; inset: 0; clip-path: inset(0 calc(100% - var(--cut)) 0 0); }
+#against .edge { position: absolute; top: 0; bottom: 0; left: var(--cut); width: 1px; background: var(--lit); }
+#against .edge::after { content: ""; position: absolute; bottom: 0; left: -7px; width: 15px; height: 10px; background: var(--lit); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+#against .tag { position: absolute; bottom: 14px; padding: 3px 9px; border-radius: var(--r); background: #000000d9; color: var(--lit); font-size: 16px; white-space: nowrap; pointer-events: none; }
+#against .one { right: calc(100% - var(--cut) + 14px); }
+#against .all { left: calc(var(--cut) + 14px); }
+#against input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; pointer-events: none; }
+#against:has(:focus-visible) { outline: 2px solid var(--lit); outline-offset: 3px; }
+#done-marks { display: block; width: 100%; height: 14px; }
+#done-facts { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 24px; margin-top: 16px; padding: 0; color: var(--dim); font-size: 19px; list-style: none; white-space: nowrap; }
+#done-facts b { color: var(--lit); font-weight: var(--normal); }
+#ready { outline: 0; font-size: 34px; }
+#done .column > .b { margin-top: 28px; }
+#tiff-kinds { display: grid; gap: 8px; margin-top: 8px; }
+#tiff-kinds .b { flex-direction: column; align-items: flex-start; gap: 1px; min-height: 60px; padding: 8px 13px; line-height: 1.25; text-align: left; white-space: normal; }
+#tiff-kinds b { color: var(--lit); }
+#tiff-kinds small { color: var(--dim); font-size: 15px; }
+#done-rejects { max-height: 30vh; margin-top: 18px; overflow-y: auto; }
+#stack-more { margin-top: auto; padding-top: 14px; }
+#to-start { margin: -8px 0 6px; }
+@media (max-width: 640px) {
+  #done-facts { display: grid; grid-template-columns: auto auto; font-size: 16px; }
+  #ready { font-size: 30px; }
+  #done .column > .b { margin-top: 20px; }
 }
 
 /* Stacking choices, on the start page and in the editor */

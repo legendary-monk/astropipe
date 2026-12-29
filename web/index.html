@@ -11,12 +11,41 @@
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
-    <main id="home" class="bench">
-      <section class="object">
-        <div class="frame" id="drop">
-          <canvas id="example" role="img" aria-label="Drawn example of a night sky"></canvas>
-          <button id="last" hidden><img id="shown" alt="Your last picture" /></button>
+    <main id="landing">
+      <canvas id="orion" aria-hidden="true"></canvas>
+      <canvas id="trace" aria-hidden="true"></canvas>
+      <header id="above">
+        <div class="bar"><b>astro-pipe</b><p>Free. Your photos never leave this device.</p></div>
+        <h1>From one dark photo to the finished picture</h1>
+        <p class="hint">Drag along the line to see each step.<small>The picture is drawn. Its bright stars are the real stars of Orion.</small></p>
+      </header>
+      <div id="ground">
+        <div id="line" role="slider" tabindex="0" aria-label="Steps from one photo to the finished picture" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+          <p id="line-read"></p>
+          <div id="line-marks" aria-hidden="true"></div>
         </div>
+        <p id="trouble" class="flag" role="alert" hidden></p>
+        <div class="ways">
+          <section class="way" id="to-stacker">
+            <h2>Stacker</h2>
+            <p>For many photos of the same sky. It turns them into one clean picture.</p>
+            <button class="b go" id="open-stacker">Stack photos</button>
+            <button class="again" id="unfinished-link" hidden><span id="unfinished-share"></span><i></i></button>
+          </section>
+          <section class="way" id="to-editor">
+            <h2>Editor</h2>
+            <p>For one picture, stacked or not. It brings out the faint light and the colour.</p>
+            <input id="picture" type="file" />
+            <label class="b go" id="open-editor" for="picture">Edit a picture</label>
+            <button class="again" id="go-on" hidden><img id="shown" alt="" /><span>Continue with last picture</span></button>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <main id="home" class="bench" hidden>
+      <section class="object">
+        <div class="frame" id="drop"><canvas id="example" role="img" aria-label="Drawn example of a night sky"></canvas></div>
         <div class="under" id="try">
           <div class="f">
             <label for="photos-in-example">Drawn example: drag to add photos</label>
@@ -24,14 +53,11 @@
             <input id="photos-in-example" type="range" min="0" max="8" step="0.05" value="4" style="--ticks: 8" />
           </div>
         </div>
-        <div class="under row" id="back" hidden>
-          <p><strong id="last-name"></strong><small id="last-facts"></small></p>
-          <button class="b" id="go-on">Continue with last picture</button>
-        </div>
       </section>
       <section class="column">
+        <button class="again" id="to-start"><span>Start page</span></button>
         <h1>Stack the photos of one night</h1>
-        <p>Choose all of them at once, or drop them here. The app lines up the stars and adds the light. One picture alone opens for editing.</p>
+        <p>Choose all of them at once, or drop them here. The app lines up the stars and adds the light.</p>
         <p id="problem" class="flag" role="alert" hidden></p>
         <input id="files" type="file" multiple />
         <label class="b go tall" id="pick" for="files">Choose photos</label>
@@ -88,6 +114,40 @@
         <p id="advice" hidden></p>
         <p class="quiet">Keep this page open and the screen on.</p>
         <button class="b tall" id="stop">Stop</button>
+      </section>
+    </main>
+
+    <main id="done" class="bench" hidden>
+      <section class="object">
+        <div class="frame" id="against">
+          <canvas id="stacked" role="img" aria-label="Your stacked picture"></canvas>
+          <canvas id="one-photo" aria-hidden="true"></canvas>
+          <i class="edge"></i>
+          <span class="tag one">1 photo</span><span class="tag all" id="all-photos"></span>
+          <input id="cut" type="range" min="0" max="100" value="24" aria-label="Compare one photo with the stack" />
+        </div>
+        <div class="under">
+          <canvas id="done-marks" role="img" aria-label="All photos. The ones that were left out are orange"></canvas>
+          <ul id="done-facts"></ul>
+        </div>
+      </section>
+      <section class="column">
+        <h1 id="ready" tabindex="-1">Your picture is ready</h1>
+        <p class="quiet">Drag the line to compare it with one photo.</p>
+        <button class="b go tall" id="edit">Continue in the editor</button>
+        <p class="quiet">The editor gets the full 32-bit stack. You do not need to save it first.</p>
+        <button class="b tall" id="tiff" aria-expanded="false" aria-controls="tiff-kinds">Download TIFF</button>
+        <div id="tiff-kinds" hidden>
+          <button class="b" id="tiff-ready"><b>16-bit</b><small>Bright, ready to view and print</small></button>
+          <button class="b" id="tiff-linear"><b>32-bit linear</b><small>Dark as recorded, for Siril or PixInsight</small></button>
+        </div>
+        <p id="saved" class="quiet" role="status"></p>
+        <details id="done-rejects" class="flag" hidden>
+          <summary></summary>
+          <ul class="files"></ul>
+        </details>
+        <p id="done-note" class="quiet" hidden></p>
+        <button class="again" id="stack-more"><span>Stack other photos</span></button>
       </section>
     </main>
 

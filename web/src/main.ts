@@ -12,6 +12,8 @@ import { Studio } from "./studio";
 import { AUTO } from "./tools";
 import { example } from "./example";
 import { LiveView, listRejected } from "./live";
+import { Landing } from "./landing";
+import { Done } from "./done";
 
 const STEPS: Record<Step, string> = {
   calibrate: "Joining the calibration photos",
@@ -29,9 +31,30 @@ let state: State = {};
 let runner: Runner | undefined;
 let studio: Studio | undefined;
 
-function show(screen: "home" | "work" | "result") {
-  for (const id of ["home", "work", "result"]) $(id).hidden = id !== screen;
+type Screen = "landing" | "home" | "work" | "done" | "result";
+/** The part of the address behind the page. It makes the back button of the browser work. */
+const PLACES: Record<Screen, string> = { landing: "", home: "#stacker", work: "#stacker", done: "#done", result: "#editor" };
+let screen: Screen = "landing";
+/** Counts the changes of the page. A picture that opens too late does not show itself. */
+let visit = 0;
+const landing = new Landing(), done = new Done();
+
+function show(next: Screen) {
+  visit++;
+  screen = next;
+  if (next !== "result") closeStudio();
+  for (const id of Object.keys(PLACES)) $(id).hidden = id !== next;
+  if (location.hash !== PLACES[next]) mark();
+  if (next === "landing") void landing.open();
+  else landing.close();
   scrollTo(0, 0);
+}
+
+const mark = () => history.pushState(null, "", PLACES[screen] || location.pathname + location.search);
+
+function closeStudio() {
+  studio?.close();
+  studio = undefined;
 }
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -41,37 +64,64 @@ function minutes(m: number): string {
   return m < 90 ? `about ${plural(Math.round(m), "minute")}` : `about ${(m / 60).toFixed(1)} hours`;
 }
 
-// ------------------------------------------------------------------------------------ home
+// ------------------------------------------------------------------------------ start page
 
-function goHome(problem = "") {
-  studio?.close();
-  studio = undefined;
-  const s = state.session;
-  $("unfinished").hidden = !s;
-  if (s) {
-    // A comet needs two stacks.
-    const passes = s.done / s.files.length + (s.prune ? 1 : 0), both = s.settings.follow ? 2 : 1;
-    const share = Math.round(((passes + (s.second ? 2 : 0)) / (2 * both)) * 100);
-    $("unfinished-text").textContent = `${plural(s.summary.selected, "photo")}, first ${s.files[0]?.name}. Stacking is ${share}% complete.`;
-  }
-  $("problem").hidden = !problem;
-  $("problem").textContent = problem;
+/** The start page: the choice between the stacker and the editor. */
+function goStart(problem = "") {
+  const share = unfinished();
+  $("unfinished-link").hidden = share === undefined;
+  $("unfinished-share").textContent = `Unfinished stack, ${share}% complete`;
+  $("unfinished-link").style.setProperty("--share", `${share}%`);
+  $("trouble").hidden = !problem;
+  $("trouble").textContent = problem;
+  show("landing");
   void showLast();
-  show("home");
 }
 
-/** The frame of the start page holds the last picture, or a drawn example before the first one. */
+/** Percent of the unfinished stack that is complete. */
+function unfinished(): number | undefined {
+  const s = state.session;
+  if (!s) return;
+  // A comet needs two stacks.
+  const passes = s.done / s.files.length + (s.prune ? 1 : 0), both = s.settings.follow ? 2 : 1;
+  return Math.round(((passes + (s.second ? 2 : 0)) / (2 * both)) * 100);
+}
+
+/** A small copy of the last picture stands beside its button. */
 async function showLast() {
   const r = state.result, img = $<HTMLImageElement>("shown");
-  for (const id of ["example", "try"]) $(id).hidden = !!r;
-  for (const id of ["last", "back"]) $(id).hidden = !r;
-  if (!r) return drawExample();
-  $("last-name").textContent = r.imported ?? `Stack of ${plural(r.summary.used, "photo")}`;
-  $("last-facts").textContent = `${r.width} \u00d7 ${r.height} pixels`;
+  $("go-on").hidden = !r;
+  if (!r) return;
+  $("go-on").title = `${r.imported ?? `Stack of ${plural(r.summary.used, "photo")}`}, ${r.width} \u00d7 ${r.height} pixels`;
   const kept = localStorage.getItem(`shown ${r.dir}`);
   const file = kept ? undefined : await readFile(r.dir, "before.jpg").catch(() => undefined);
   if (img.src.startsWith("blob:")) URL.revokeObjectURL(img.src);
   img.src = kept ?? (file ? URL.createObjectURL(file) : "");
+}
+
+$("open-stacker").onclick = $("unfinished-link").onclick = () => goHome();
+$("to-start").onclick = () => goStart();
+$("go-on").onclick = () => void openResult(state.result!);
+
+const picture = $<HTMLInputElement>("picture");
+picture.onchange = () => {
+  const file = picture.files?.[0];
+  picture.value = "";
+  if (!file || opening || runner) return;
+  if (USELESS.test(file.name)) return goStart(`The app cannot read ${file.name}. It reads RAW, FITS, TIFF, JPEG and PNG.`);
+  void openFile(file);
+};
+
+// --------------------------------------------------------------------------------- stacker
+
+function goHome(problem = "") {
+  const s = state.session;
+  $("unfinished").hidden = !s;
+  if (s) $("unfinished-text").textContent = `${plural(s.summary.selected, "photo")}, first ${s.files[0]?.name}. Stacking is ${unfinished()}% complete.`;
+  $("problem").hidden = !problem;
+  $("problem").textContent = problem;
+  show("home");
+  drawExample();
 }
 
 const amount = $<HTMLInputElement>("photos-in-example");
@@ -149,7 +199,7 @@ addEventListener("drop", (e) => {
   if (!e.dataTransfer || runner || opening) return;
   void dropped(e.dataTransfer).then((all) => {
     if (!all.length) return;
-    goHome();
+    if (screen !== "landing") goHome();
     void take(all);
   });
 });
@@ -159,7 +209,7 @@ let opening = false;
 
 function setOpening(on: boolean) {
   opening = on;
-  for (const id of ["files", "first-dark", "first-flat", "first-bias", "again", "discard", "last", "go-on"]) $<HTMLInputElement>(id).disabled = on;
+  for (const id of ["files", "first-dark", "first-flat", "first-bias", "again", "discard", "picture", "open-stacker", "unfinished-link", "go-on"]) $<HTMLInputElement>(id).disabled = on;
 }
 
 /** The numbers of some 16-bit files do not tell what they mean, so the user decides. */
@@ -187,8 +237,8 @@ function isLinear(name: string, more = ""): Promise<boolean> {
 
 /** Opens one picture in the editor. */
 async function openFile(file: File) {
-  $("problem").hidden = true;
-  const label = $("pick");
+  $("problem").hidden = $("trouble").hidden = true;
+  const back = screen === "home" ? goHome : goStart, label = $(screen === "home" ? "pick" : "open-editor");
   const text = label.textContent;
   label.textContent = "Opening. This can take a minute";
   setOpening(true);
@@ -214,7 +264,7 @@ async function openFile(file: File) {
   }
   await tidy(state);
   setOpening(false);
-  if (problem) return goHome(problem);
+  if (problem) return back(problem);
   await openResult(state.result!);
 }
 
@@ -283,7 +333,6 @@ $("discard").onclick = async () => {
   await tidy(state);
   goHome();
 };
-for (const id of ["last", "go-on"]) $(id).onclick = () => void openResult(state.result!);
 
 // ------------------------------------------------------------------------------------ work
 
@@ -331,7 +380,8 @@ async function work(action: (r: Runner) => Promise<void>) {
   await lock?.release();
   if (stopped) return goHome();
   if (problem) return goHome(problem);
-  await openResult(state.result!);
+  // Another stack of the same photos started in the editor, and its edits wait there.
+  await (state.result!.from ? openResult(state.result!) : openDone(state.result!, live.finalGain));
 }
 
 $("stop").onclick = async () => {
@@ -344,8 +394,27 @@ $("stop").onclick = async () => {
 
 const NAMES = { auto: "", sky: "", landscape: "Sky and landscape. ", trails: "Star trails. " };
 
+/** The page after a stack: the picture, a TIFF file, or on to the editor. */
+async function openDone(r: Result, gain?: number) {
+  const mine = ++visit;
+  try {
+    await done.fill(r, await firstPicture(r), gain);
+  } catch (e) {
+    // The user can be on another page by now.
+    if (mine !== visit) return;
+    return goStart(`The stack could not be shown. ${e instanceof Error ? e.message : e}`);
+  }
+  if (mine !== visit) return;
+  show("done");
+  $("ready").focus({ preventScroll: true });
+}
+$("edit").onclick = () => void openResult(state.result!);
+$("stack-more").onclick = () => goHome();
+
 async function openResult(r: Result) {
+  closeStudio();
   const remote = new Remote();
+  let mine = ++visit;
   try {
     const { lens, ...facts } = await remote.call("openPreview", r.dir, r.preview);
     let auto = { ...AUTO, corners: lens && r.imported ? 1 : 0 };
@@ -361,14 +430,17 @@ async function openResult(r: Result) {
     for (const key of Object.keys(localStorage)) {
       if (/^(look|snapshots|shown) /.test(key) && !key.endsWith(` ${r.dir}`)) localStorage.removeItem(key);
     }
+    if (mine !== visit) return remote.close();
     show("result");
+    mine = visit;
     studio = new Studio(new Model(r.dir, auto), remote, r, { ...facts, before }, (open) => {
-      goHome();
-      if (open) files.click();
+      goStart();
+      if (open) picture.click();
     }, source);
   } catch (e) {
     remote.close();
-    return goHome(`The last picture could not be opened. ${e instanceof Error ? e.message : e}`);
+    if (mine !== visit) return;
+    return goStart(`The last picture could not be opened. ${e instanceof Error ? e.message : e}`);
   }
   describe(r);
 }
@@ -421,7 +493,7 @@ function alone(): Promise<void> {
     const hold = () => (ready(), new Promise<never>(() => {}));
     void navigator.locks.request("astro-pipe", { ifAvailable: true }, (free) => {
       if (free) return hold();
-      goHome("This app is open in another tab. Close the other tab to continue here.");
+      goStart("This app is open in another tab. Close the other tab to continue here.");
       setOpening(true);
       void navigator.locks.request("astro-pipe", () => (setOpening(false), hold()));
       return undefined;
@@ -429,15 +501,31 @@ function alone(): Promise<void> {
   });
 }
 
+/** Opens the page that the address names. */
+function arrive() {
+  const r = state.result;
+  if (location.hash === PLACES.result && r) return void openResult(r);
+  if (location.hash === PLACES.done && r && !r.imported) return void openDone(r);
+  if (location.hash === PLACES.home) goHome();
+  else goStart();
+}
+addEventListener("popstate", () => {
+  // Work that runs keeps its page. "Stop" ends it.
+  if (runner || opening) mark();
+  else arrive();
+});
+
 tooltips();
 document.documentElement.style.setProperty("--shape", localStorage.getItem("shape") ?? "1.5");
+if (location.hash) $("landing").hidden = true;
+else void landing.open();
 await alone();
 try {
   state = await loadState();
-  goHome();
+  arrive();
   await tidy(state);
 } catch (e) {
   // Delete nothing when the saved state is not readable.
-  goHome(`Saved pictures could not be opened. ${e instanceof Error ? e.message : e}`);
+  goStart(`Saved pictures could not be opened. ${e instanceof Error ? e.message : e}`);
 }
 if (import.meta.env.PROD) void navigator.serviceWorker?.register("/sw.js");
