@@ -3,6 +3,7 @@
 use astro_core::edit::{BINS, Edit, Look, NO_LEVELS, Picture, Preview};
 use astro_core::layers::{Area, Blend, Curve, Effect, Layer, Mask, Stroke, hyperbolic};
 use astro_core::linear::Linear;
+use astro_core::pick::{Neutral, Picked};
 use astro_synth::rng::Rng;
 
 const W: usize = 960;
@@ -196,6 +197,7 @@ fn painted_masks_follow_the_picture_through_turn_and_crop() {
         erase,
         fill: false,
         strength: 1.0,
+        soft: 0.6,
         points: vec![[x as f32 / W as f32, y as f32 / H as f32]],
     };
     let layer = |strokes: Vec<Stroke>| Layer { mask: Mask { strokes, ..Mask::default() }, ..Layer::new(lift()) };
@@ -325,7 +327,7 @@ fn a_painted_nebula_keeps_its_light() {
     });
     let look = |layers| Look { background: 0.0, ..with(layers) };
     let outline = [[0.05, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]].to_vec();
-    let paint = Stroke { r: 0.01, erase: false, fill: true, strength: 1.0, points: outline };
+    let paint = Stroke { r: 0.01, erase: false, fill: true, strength: 1.0, soft: 0.6, points: outline };
     let layer = |keep| Layer {
         mask: Mask { strokes: if keep { vec![paint.clone()] } else { vec![] }, ..Mask::default() },
         ..Layer::new(Effect::Gradient { fine: 1.0, tint_only: false, keep })
@@ -696,6 +698,7 @@ fn a_lasso_fills_its_inside() {
         erase: false,
         fill: true,
         strength,
+        soft: 0.6,
         points: [[-d, -d], [d, -d], [d, d], [-d, d]]
             .map(|p| [(x as f32 + p[0]) / W as f32, (y as f32 + p[1]) / H as f32])
             .to_vec(),
@@ -767,4 +770,73 @@ fn one_colour_changes_without_the_others() {
     for other in 3..=5 {
         assert_eq!(at(vec![Layer::new(colour(1.0, true, other))]), before, "colour {other}");
     }
+}
+
+/// A tap on the red nebula, then every slider of the picked colour, in the preview and in the file.
+#[test]
+fn a_picked_colour_changes_only_its_own_places() {
+    let edit = plain(2);
+    let base = Look::default();
+    let mut preview = Preview::new(edit.reduced(2));
+    let place = |(x, y): (usize, usize)| (x as f32 / W as f32, y as f32 / H as f32);
+    let (x, y) = place((NEBULA.0 + 24, NEBULA.1 + 8));
+    let found = preview.pick(&base, x, y).unwrap();
+    println!("{found:?}");
+    assert!(!found.grey && !found.white && found.colour[0] > found.colour[1]);
+    let (sx, sy) = place(SKY);
+    assert!(preview.pick(&base, sx, sy).unwrap().grey);
+
+    let own = Picked {
+        at: found.at,
+        noise: found.noise,
+        saturation: 0.0,
+        brightness: 0.0,
+        hue: 0.0,
+        range: 12.0,
+        edge: 18.0,
+        light: 0.35 * found.at[0] + 0.03,
+        show: false,
+    };
+    let before = preview.render(&base, None).picture;
+    let force = |p: &Picture, at| {
+        let [r, g, b] = patch(p, at, 3);
+        r.max(g).max(b) - r.min(g).min(b)
+    };
+    let tap = (NEBULA.0 + 24, NEBULA.1 + 8);
+    for (name, own) in [
+        ("saturation", Picked { saturation: -1.0, ..own }),
+        ("stronger", Picked { saturation: 1.0, ..own }),
+        ("brightness", Picked { brightness: 1.0, ..own }),
+        ("hue", Picked { hue: 30.0, ..own }),
+    ] {
+        let look = with(vec![Layer::new(Effect::Picked(own))]);
+        // The first picture fills the memory of the preview, and the second one uses it.
+        let first = preview.render(&look, Some(0)).picture;
+        assert_eq!(first.rgb, preview.render(&look, Some(0)).picture.rgb, "{name}");
+        assert_eq!(first.rgb, preview.render(&look, None).picture.rgb, "{name} without the memory");
+        let (old, new) = (patch(&before, tap, 3), patch(&first, tap, 3));
+        println!("{name}: {old:?} to {new:?}");
+        match name {
+            "saturation" => assert!(force(&first, tap) < 0.1 * force(&before, tap)),
+            "stronger" => assert!(force(&first, tap) > 1.5 * force(&before, tap)),
+            "brightness" => assert!(grey(new) > 1.2 * grey(old)),
+            _ => assert!((new[1] - old[1]) > 0.01),
+        }
+        // The empty sky keeps its light and gets no new grain.
+        let grain = |p: &Picture| {
+            let all: Vec<f32> =
+                (0..900).map(|i| grey(patch(p, (SKY.0 - 15 + i % 30, SKY.1 - 15 + i / 30), 0))).collect();
+            let mean = all.iter().sum::<f32>() / 900.0;
+            (all.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / 900.0).sqrt()
+        };
+        assert!(grain(&first) < 1.05 * grain(&before), "{name}: {} to {}", grain(&before), grain(&first));
+        // The saved file shows the same.
+        let full = edit.render(&look);
+        let mean = |p: &Picture, k: usize| grey(patch(p, (tap.0 * k, tap.1 * k), 3 * k));
+        assert!((mean(&full, 2) - mean(&first, 1)).abs() < 0.01, "{name}");
+    }
+    let neutral = Neutral { at: preview.pick(&base, sx, sy).unwrap().at, amount: 1.0, light: 0.08 };
+    let look = with(vec![Layer::new(Effect::Neutral(neutral))]);
+    let after = preview.render(&look, None).picture;
+    assert!(force(&after, SKY) < 0.004 && (force(&after, tap) - force(&before, tap)).abs() < 0.01);
 }

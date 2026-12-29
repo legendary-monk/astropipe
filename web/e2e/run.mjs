@@ -108,7 +108,10 @@ const editor = (page) => {
   };
   return {
     idle,
+    read,
     tap: (name) => page.getByRole("button", { name, exact: true }).locator("visible=true").first().click(),
+    /** Undo or redo. The button also names the change. */
+    go: (word) => page.getByRole("button", { name: new RegExp(`^${word}( |$)`) }).locator("visible=true").first().click(),
     show: (panel) => page.locator(`[data-panel=${panel}]`).click(),
     pixels: () => read(async (d) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", d))].join()),
     size: () => read((_, w, h) => [w, h]),
@@ -282,6 +285,132 @@ async function landscape(folder, darks) {
   await page.context().close();
 }
 
+/** The tools of the left bar on a tablet: straighten, paint an area, and pick a colour to change it. */
+async function leftBar(file) {
+  const page = await window({ viewport: { width: 1280, height: 854 }, hasTouch: true, isMobile: true });
+  await open(page, file);
+  const e = editor(page);
+  await page.getByRole("button", { name: "Automatic The app" }).click();
+  await page.getByRole("button", { name: "Pinch to zoom" }).click();
+  await page.locator("section.pn .close").first().click();
+  const start = await e.pixels(), full = await e.size();
+
+  // A straight horizon has no black corners. Cancel leaves no trace, and Undo brings the frame back.
+  const corners = () => e.read((d, w, h) => [[0, 0], [w - 4, 0], [0, h - 4], [w - 4, h - 4]].map(([x, y]) => {
+    let sum = 0;
+    for (let j = 0; j < 4; j++) for (let i = 0; i < 4; i++) sum += d[((y + j) * w + x + i) * 4 + 1];
+    return sum;
+  }));
+  await e.tap("Crop");
+  await page.locator("#straighten").fill("7.5");
+  await e.tap("Cancel");
+  assert.equal(await e.pixels(), start);
+  await e.tap("Crop");
+  await page.locator("#straighten").fill("7.5");
+  await e.fits();
+  await shot(page, "tablet-straighten");
+  await e.tap("Apply");
+  const level = await e.size();
+  assert(level[0] < full[0] && Math.abs(level[0] / level[1] - full[0] / full[1]) < 0.01, `${full} to ${level}`);
+  assert((await corners()).every((v) => v > 0), `${await corners()}`);
+  await page.getByRole("button", { name: "Undo Crop" }).click();
+  assert.equal(await e.pixels(), start);
+
+  // The brush brings its own layer. Without paint it goes away again.
+  await e.tap("Paint area");
+  assert.deepEqual(await e.layers(), ["Painted area", "Base"]);
+  await e.fits();
+  await e.tap("Done");
+  assert.deepEqual(await e.passes(), ["Automatic base"]);
+  await e.tap("Paint area");
+  await e.drag(page.locator("#sheet"), [0.3, 0.3], [0.7, 0.3]);
+  await page.locator("#effect-warmth").fill("1");
+  await shot(page, "tablet-paint-area");
+  await e.tap("Done");
+  assert.equal(await page.locator("#mask").isVisible(), false);
+  assert.notEqual(await e.pixels(), start);
+  await e.go("Undo");
+  await e.go("Undo");
+  await e.go("Undo");
+  assert.equal(await e.pixels(), start);
+
+  // One tap picks a colour, and one slider takes it away. Other places stay as they were.
+  const strongest = () => e.read((d, w, h) => {
+    let best = [0, 0, 0];
+    for (let y = 40; y < h - 40; y += 8) for (let x = 40; x < w - 40; x += 8) {
+      let [low, high] = [255, 0];
+      for (const [i, j] of [[0, 0], [-6, 0], [6, 0], [0, -6], [0, 6]]) {
+        const at = ((y + j) * w + x + i) * 4;
+        low = Math.min(low, d[at] - d[at + 1]);
+        high = Math.max(high, d[at], d[at + 1], d[at + 2]);
+      }
+      if (high < 240 && low > best[0]) best = [low, x / w, y / h];
+    }
+    return best;
+  });
+  const red = (x, y) => e.read((d, w, h, x, y) => {
+    const at = (Math.round(y * h) * w + Math.round(x * w)) * 4;
+    return Math.max(d[at], d[at + 1], d[at + 2]) - Math.min(d[at], d[at + 1], d[at + 2]);
+  }, x, y);
+  const touch = async (x, y) => {
+    const b = await page.locator("#view").boundingBox();
+    await page.touchscreen.tap(b.x + b.width * x, b.y + b.height * y);
+  };
+  const [force, x, y] = await strongest();
+  assert(force > 15, `the picture has a red place: ${force}`);
+  await e.tap("Pick colour");
+  await touch(x, y);
+  await page.locator("#effect-saturation").waitFor();
+  assert.match(await page.locator(".swatch").textContent(), /^R \d+ G \d+ B \d+ . Hue \d+. . Colour 0\.\d{3}$/);
+  assert.equal(await e.pixels(), start, "the layer waits for a slider");
+  const before = await red(x, y);
+  await page.locator("#effect-saturation").fill("-1");
+  assert((await red(x, y)) < 0.25 * before, `${before} to ${await red(x, y)}`);
+  await e.fits();
+  await shot(page, "tablet-picked");
+  const reduced = await e.pixels();
+  await page.locator("#effect-show").check();
+  assert.notEqual(await e.pixels(), reduced);
+  await e.tap("Done");
+  assert.equal(await e.pixels(), reduced, "the selection is only a view");
+  // A tap that nobody uses leaves no layer.
+  await e.go("Undo");
+  assert.equal(await e.pixels(), start);
+  await e.tap("Pick colour");
+  await touch(x, y);
+  await page.locator("#effect-saturation").waitFor();
+  await e.tap("Done");
+  assert.deepEqual(await e.passes(), ["Automatic base"]);
+
+  // The dim sky has too little colour. The app says so and offers what helps.
+  const dull = await e.read((d, w, h) => {
+    let best = [255, 0, 0];
+    for (let y = 40; y < h - 40; y += 8) for (let x = 40; x < w - 40; x += 8) {
+      let far = 0;
+      for (let j = -6; j <= 6; j += 3) for (let i = -6; i <= 6; i += 3) {
+        const p = d.slice(((y + j) * w + x + i) * 4, ((y + j) * w + x + i) * 4 + 3);
+        far = Math.max(far, Math.max(...p) - Math.min(...p), Math.max(...p) > 200 ? 255 : 0);
+      }
+      if (far < best[0]) best = [far, x / w, y / h];
+    }
+    return best;
+  });
+  await e.tap("Pick colour");
+  await touch(dull[1], dull[2]);
+  await visible(page, "This spot is almost grey");
+  await e.fits();
+  await e.tap("Make this area neutral");
+  await e.idle();
+  assert.deepEqual(await e.passes(), ["Automatic base", "1. Neutral area"]);
+  await e.tap("Done");
+  // Fit and 100 %.
+  await e.tap("Fit / 100 %");
+  assert.equal(await page.locator("#zoom").textContent(), "100 %");
+  await e.tap("Fit / 100 %");
+  assert.notEqual(await page.locator("#zoom").textContent(), "100 %");
+  await page.context().close();
+}
+
 /** The way to stronger colours after a start by hand. */
 async function colours(file) {
   const page = await window({ viewport: { width: 1280, height: 854 }, hasTouch: true, isMobile: true });
@@ -293,7 +422,7 @@ async function colours(file) {
   await e.show("actions");
   await e.tap("Stronger colours");
   await visible(page, "the picture is still dark");
-  await e.tap("Undo");
+  await e.go("Undo");
   // Auto brings the light of a dark picture.
   await e.show("levels");
   await e.tap("Auto");
@@ -305,7 +434,7 @@ async function colours(file) {
   for (const name of ["Stronger colours", "Warmer", "Cooler"]) {
     await e.tap(name);
     assert.notEqual(await e.pixels(), before, name);
-    await e.tap("Undo");
+    await e.go("Undo");
     assert.equal(await e.pixels(), before);
   }
   // A pass from an older version keeps its colours with the blend mode. The switch shows and ends that.
@@ -423,8 +552,8 @@ async function mapFaults(file) {
   await search();
   await page.keyboard.press("Escape");
   await page.locator("#starmap").waitFor();
-  await e.tap("Crop and turn");
-  await e.drag(page.locator('[data-corner="lt"]'), [0.5, 0.5], [9, 9]);
+  await e.tap("Crop");
+  await e.drag(page.locator('[data-corner="lt"]'), [0.5, 0.5], [5, 5]);
   await page.locator("#frame").fill("0.4");
   const save = async () => {
     await page.locator("#save").click();
@@ -432,7 +561,7 @@ async function mapFaults(file) {
     return readFileSync(await download.path());
   };
   const during = await save();
-  await e.tap("Done");
+  await e.tap("Apply");
   await e.idle();
   assert(during.equals(await save()), "the open crop tool does not move the map");
   // The crop belongs to the photo, so the automatic look keeps it.
@@ -580,7 +709,7 @@ async function tablet(file) {
   await e.idle();
   await e.show("layers");
   assert.deepEqual(await e.layers(), ["Bright core", "Base"]);
-  await e.tap("Undo");
+  await e.go("Undo");
   await e.show("curves");
 
   // Pass after pass: each one works on the result of the last one, and lifts the picture further.
@@ -611,9 +740,9 @@ async function tablet(file) {
   assert.equal(await page.locator("section.levels").getByRole("button", { name: "Red", exact: true }).getAttribute("aria-pressed"), "true");
   await page.locator("section.levels").getByRole("button", { name: "All", exact: true }).tap();
   // Undo and redo work inside the pass. The preview switch shows the picture without it.
-  await e.tap("Undo");
+  await e.go("Undo");
   assert.deepEqual(await e.average(), first);
-  await e.tap("Redo");
+  await e.go("Redo");
   assert.deepEqual(await e.average(), second);
   await e.tap("Preview");
   assert.deepEqual(await e.average(), first);
@@ -726,31 +855,31 @@ async function tablet(file) {
 
   // Crop with a handle, a shape and a turn. The full picture returns while the tool is open.
   const full = await e.size();
-  await e.tap("Crop and turn");
+  await e.tap("Crop");
   await e.drag(page.locator('[data-corner="lt"]'), [0.5, 0.5], [3, 3]);
   await e.fits();
   await shot(page, "tablet-crop");
-  await e.tap("Done");
+  await e.tap("Apply");
   const cropped = await e.size();
   assert(cropped[0] < full[0] * 0.95 && cropped[1] < full[1] * 0.95, `crop ${full} to ${cropped}`);
-  await e.tap("Crop and turn");
+  await e.tap("Crop");
   await e.tap("1:1");
-  await e.tap("Done");
+  await e.tap("Apply");
   const square = await e.size();
   assert(Math.abs(square[0] - square[1]) < 3, `${square}`);
 
   // Paint and lasso limit a layer, also after a turn and with a border.
-  await e.tap("Crop and turn");
+  await e.tap("Crop");
   await e.tap("Quarter turn");
   await page.locator("#frame").fill("0.5");
-  await e.tap("Done");
+  await e.tap("Apply");
   await e.show("layers");
   await e.tap("Add layer");
   await page.locator("#pop").getByRole("button", { name: "Single colour" }).click();
   assert.equal((await e.layers())[0], "Single colour");
   const plain = [await e.at(0.35, 0.35), await e.at(0.7, 0.7)];
   await page.locator("#effect-negative").check();
-  await e.tap("Paint the layer in");
+  await e.tap("Paint in");
   await e.fits();
   await e.drag(page.locator("#sheet"), [0.3, 0.35], [0.4, 0.35]);
   const painted = [await e.at(0.35, 0.35), await e.at(0.7, 0.7)];
@@ -941,9 +1070,9 @@ try {
   const lifted = await e.pixels();
   assert.notEqual(lifted, automatic);
   await shot(page, "base");
-  await e.tap("Undo");
+  await e.go("Undo");
   assert.equal(await e.pixels(), automatic);
-  await e.tap("Redo");
+  await e.go("Redo");
   assert.equal(await e.pixels(), lifted);
   await e.tap("Reset to automatic");
   assert.equal(await e.pixels(), automatic);
@@ -1033,6 +1162,7 @@ try {
   if (process.env.LANDSCAPE) await landscape(process.env.LANDSCAPE, process.env.DARKS);
   if (process.env.ORION) await orion(process.env.ORION);
   await colours(reference);
+  await leftBar(reference);
   await tablet(join(outputs, "c.fits"));
   await computer(join(outputs, "b.tif"));
 

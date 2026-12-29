@@ -2,16 +2,18 @@
 import { BINS, empty, quantile } from "./charts";
 import type { Counts } from "./charts";
 import { $, button, clamp, closeMenu, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
+import type { Range } from "./dom";
 import { develop, download } from "./files";
 import type { FileKind } from "./files";
+import { WHOLE, fits, quarter, refit, spin } from "./frame";
 import type { Icon } from "./icons";
-import { KINDS, isPass, layer } from "./layers";
-import type { Kind, Layer, Pass, Point, Stroke } from "./layers";
+import { KINDS, NOTHING, PICKED, isPainted, isPass, layer, neutralArea, pickedColour } from "./layers";
+import type { Effect, Kind, Layer, Pass, Point, Stroke } from "./layers";
 import type { Model } from "./model";
 import { Border } from "./border";
 import { describe, starmap } from "./starmap";
 import type { Parts as MapParts } from "./starmap";
-import type { StarShape } from "./worker";
+import type { Found, StarShape } from "./worker";
 import type { Calibrator } from "./calibration";
 import { actionsPanel, basePanel, historyPanel, infoPanel, layersPanel, stackPanel, summary, thumb } from "./panels";
 import type { Panel } from "./panels";
@@ -33,16 +35,27 @@ const RAIL: [PanelName, string, string][] = [
   ["levels", "Levels", "L"], ["curves", "Curves", "M"], ["hyperbolic", "Hyperbolic", "N"], ["layers", "Layers", "Y"],
   ["actions", "Actions", "A"], ["base", "Base", "S"], ["stack", "Stacking", "W"], ["history", "History", "G"], ["info", "Histogram", "T"],
 ];
-const TOOLS: [Tool, Icon, string, string][] = [
-  ["hand", "hand", "Move and zoom", "H"], ["crop", "crop", "Crop and turn", "K"], ["pick", "pick", "Read colours", "I"],
-  ["in", "paintIn", "Paint the layer in", "B"], ["out", "paintOut", "Paint the layer out", "E"], ["lasso", "lasso", "Lasso", "O"],
-];
-const RATIOS: [string, string][] = [["free", "Free"], ["same", "Original"], ["1.5", "3:2"], ["1.7778", "16:9"], ["1", "1:1"]];
+/** Without a tool, a finger moves the picture. */
+const KEYS: Record<string, Tool> = { h: "hand", k: "crop", i: "pick", b: "in", e: "out", o: "lasso" };
+const isPaint = (t: Tool) => t === "in" || t === "out" || t === "lasso";
+const PAINTED = "Painted area";
+/** Step of the history that a tap with the picker makes. */
+const PICK = "Pick colour";
+/** Why a tap did not make a layer. */
+type Ask = { why: "dark" | "white" | "grey"; found: Found };
+const ASKS = {
+  dark: "The picture is not stretched yet. Open Levels and tap Auto, then pick a colour.",
+  white: "This star's centre is white (clipped). Tap the star's rim or a nebula.",
+  grey: "This spot is almost grey: too little colour to select.",
+};
+const RATIOS: [string, string][] = [["free", "Free"], ["same", "Original"], ["1", "1:1"], ["1.5", "3:2"], ["1.3333", "4:3"], ["1.7778", "16:9"]];
 
 /** Fixed places for the panels that are always open on a computer screen. */
 const DESK = matchMedia("(min-width: 1360px) and (pointer: fine)");
 const WIDE = matchMedia("(min-width: 1720px) and (pointer: fine)");
 const PHONE = matchMedia("(max-width: 640px)");
+/** A panel stands beside the picture, so it takes no height. */
+const BESIDE = matchMedia("(min-width: 1020px) and (min-aspect-ratio: 1/1)");
 
 export type Opened = { width: number; height: number; corners: boolean; land: boolean; trails: boolean; lamps: boolean; shape: StarShape; before: HTMLCanvasElement };
 /** The photos of this stack. The browser forgets them when the page closes. */
@@ -62,6 +75,8 @@ export class Studio {
   log = false;
   clipping = false;
   maskShown = false;
+  /** Shows in the picture which places the picked colour selects. */
+  selection = false;
   tool: Tool = "hand";
   tone: Tone | undefined;
   /** Colour under the pointer, and its position in the file. */
@@ -76,8 +91,11 @@ export class Studio {
   private open: PanelName | undefined;
   /** The panel that comes back after painting or cropping on a small screen. */
   private stash: PanelName | undefined;
-  private brush = { size: 0.04, strength: 1, soft: 0.01, erase: false };
+  private brush = { size: 0.04, strength: 0.8, soft: 0.6, feather: 0.005, fill: 1, erase: false, lasso: false };
+  private ask: Ask | undefined;
   private cropFrom: Look | undefined;
+  /** The frame that the user has set. Another angle or shape starts from it, so the way back loses nothing. */
+  private held = { crop: WHOLE, tilt: 0 };
   private ratio = "free";
   private edge = 0;
   private pixels = new Uint8ClampedArray(4);
@@ -100,7 +118,12 @@ export class Studio {
     this.border = new Border($("border"), () => this.update());
     this.border.strokes = structuredClone(file.settings?.strokes ?? []);
     this.viewer = new Viewer($("stage"), $("sheet"), $("crop"), {
-      cropped: (crop) => this.model.try({ crop }),
+      cropped: (crop) => {
+        this.model.try({ crop });
+        this.held = { crop, tilt: this.model.look.tilt };
+      },
+      allowed: (crop) => fits(crop, this.model.look.tilt, this.across),
+      hold: (on) => void this.previous(on),
       zoomed: (scale) => {
         $("zoom").firstElementChild!.textContent = `${scale < 0.1 ? (scale * 100).toFixed(1) : Math.round(scale * 100)} %`;
         this.moved();
@@ -114,6 +137,7 @@ export class Studio {
     };
     this.top();
     this.tools();
+    this.zooms();
     const { signal } = this.end;
     for (const screen of [DESK, WIDE, PHONE]) screen.addEventListener("change", () => this.update(), { signal });
     addEventListener("keydown", (e) => this.key(e), { signal });
@@ -209,6 +233,8 @@ export class Studio {
     this.viewer.showCrop(this.tool === "crop" ? model.look.crop : undefined);
     this.connect();
     this.drawStrip();
+    // The next picture can take a moment. The tint of the mask must not wait for it.
+    if (!this.maskShown) $("mask").hidden = true;
   }
 
   /** The tool needs the complete picture. */
@@ -220,7 +246,8 @@ export class Studio {
   private shown(): Look {
     const { model } = this, d = model.draft, look = model.live();
     const layers = d ? look.layers.map((l, i) => (i === d.at ? { ...l, on: l.on && model.preview && (!d.fresh || model.touched) } : l)) : look.layers;
-    return { ...look, layers, ...(this.uncut ? { crop: [0, 0, 1, 1] as Look["crop"], frame: 0 } : {}) };
+    const seen = this.selection ? layers.map((l, i) => (i === model.target && l.effect.kind === "picked" ? { ...l, effect: { ...l.effect, show: true } } : l)) : layers;
+    return { ...look, layers: seen, ...(this.uncut ? { crop: WHOLE, frame: 0 } : {}), ...(this.tool === "sky" || this.tool === "land" ? { tilt: 0 } : {}) };
   }
 
   private running: Promise<void> | undefined;
@@ -250,7 +277,8 @@ export class Studio {
   private async loop() {
     while (this.stale) {
       this.stale = false;
-      const text = JSON.stringify(this.shown()), at = this.model.draft?.at;
+      // The core remembers the picture below the layer in use.
+      const text = JSON.stringify(this.shown()), at = this.model.draft?.at ?? (this.model.target < 0 ? undefined : this.model.target);
       const masked = this.maskShown && this.model.target >= 0 ? this.model.target : undefined;
       const key = JSON.stringify([text, at, masked, this.tool, this.clipping]);
       if (key === this.current) continue;
@@ -259,7 +287,7 @@ export class Studio {
       const share = masked === undefined ? undefined : new Uint8Array(await this.remote.call("mask", text, masked));
       if (this.end.signal.aborted) return;
       // Before the first stroke nothing is painted, although the layer still acts everywhere.
-      if (["in", "lasso"].includes(this.tool) && !this.model.live().layers[masked!]?.mask.strokes.length) share?.fill(0);
+      if (isPaint(this.tool) && !this.brush.erase && !this.model.live().layers[masked!]?.mask.strokes.length) share?.fill(0);
       const [width, height, border] = new Uint32Array(bytes, 0, 3) as unknown as [number, number, number];
       this.edge = border;
       this.result = new Uint32Array(bytes, 12, 3 * BINS);
@@ -297,12 +325,13 @@ export class Studio {
     if (view.width !== width || view.height !== height) [view.width, view.height] = [width, height];
     this.drawMap();
     view.getContext("2d")!.putImageData(new ImageData(shades as Uint8ClampedArray<ArrayBuffer>, width), 0, 0);
-    mask.hidden = !share;
+    // The user can switch the mask off while the picture is on its way.
+    mask.hidden = !share || !this.maskShown;
     if (!share) return;
     [mask.width, mask.height] = [width, height];
-    const red = new ImageData(width - 2 * border, height - 2 * border);
-    share.forEach((v, i) => red.data.set([255, 40, 40, v * 0.55], i * 4));
-    mask.getContext("2d")!.putImageData(red, border, border);
+    const tint = new ImageData(width - 2 * border, height - 2 * border);
+    share.forEach((v, i) => tint.data.set([255, 214, 40, v * 0.4], i * 4));
+    mask.getContext("2d")!.putImageData(tint, border, border);
   }
 
   /** Places a canvas over the picture without its border, or over a part of it. */
@@ -333,7 +362,14 @@ export class Studio {
     // The visible part in pixels of the turned picture.
     const place = (v: number, size: number, k: 0 | 1) => crop[k] + clamp((v * (size + 2 * edge) - edge) / size) * (crop[k + 2]! - crop[k]);
     const [l, t, r, b] = viewer.visible;
-    const [x0, y0] = [Math.floor(place(l, w, 0) * tw), Math.floor(place(t, h, 1) * th)], [x1, y1] = [Math.ceil(place(r, w, 0) * tw), Math.ceil(place(b, h, 1) * th)];
+    const seen = [place(l, w, 0), place(t, h, 1), place(r, w, 0), place(b, h, 1)] as Look["crop"];
+    // A tilted part needs a larger upright one.
+    const ends = ([[seen[0], seen[1]], [seen[2], seen[1]], [seen[0], seen[3]], [seen[2], seen[3]]] as Point[]).map((p) => spin(p, -look.tilt, [tw, th]));
+    const reach = (k: 0 | 1, size: number) => {
+      const all = ends.map((p) => clamp(p[k]) * size);
+      return [Math.floor(Math.min(...all)), Math.ceil(Math.max(...all))] as const;
+    };
+    const [[x0, x1], [y0, y1]] = [reach(0, tw), reach(1, th)];
     const memory = (navigator as { deviceMemory?: number }).deviceMemory ?? 4;
     const key = JSON.stringify([this.current, x0, y0, x1, y1]);
     if (small > 0.95 || viewer.scale < 1.15 * small || (x1 - x0) * (y1 - y0) > (memory > 4 ? 6e6 : 3e6) || this.clipping) {
@@ -349,10 +385,21 @@ export class Studio {
     // A newer view is on its way, or the picture has changed.
     if (!bytes || this.wanted !== key || this.end.signal.aborted) return;
     const [width, height] = new Uint32Array(bytes, 0, 2) as unknown as [number, number];
-    [canvas.width, canvas.height] = [width, height];
-    canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(bytes, 8), width), 0, 0);
-    const part = (v: number, size: number, k: 0 | 1) => (v / size - crop[k]) / (crop[k + 2]! - crop[k]);
-    this.lay(canvas, [part(x0, tw, 0), part(y0, th, 1), part(x1, tw, 0), part(y1, th, 1)]);
+    const sharp = new ImageData(new Uint8ClampedArray(bytes, 8), width), c = canvas.getContext("2d")!;
+    const part = (v: number, k: 0 | 1) => (v - crop[k]) / (crop[k + 2]! - crop[k]);
+    if (look.tilt) {
+      const upright = await createImageBitmap(sharp);
+      [canvas.width, canvas.height] = [Math.round((seen[2] - seen[0]) * tw), Math.round((seen[3] - seen[1]) * th)];
+      c.imageSmoothingQuality = "high";
+      c.translate((0.5 - seen[0]) * tw, (0.5 - seen[1]) * th);
+      c.rotate((look.tilt * Math.PI) / 180);
+      c.drawImage(upright, x0 - tw / 2, y0 - th / 2);
+      this.lay(canvas, [part(seen[0], 0), part(seen[1], 1), part(seen[2], 0), part(seen[3], 1)]);
+    } else {
+      [canvas.width, canvas.height] = [width, height];
+      c.putImageData(sharp, 0, 0);
+      this.lay(canvas, [part(x0 / tw, 0), part(y0 / th, 1), part(x1 / tw, 0), part(y1 / th, 1)]);
+    }
     canvas.hidden = false;
   }
 
@@ -407,7 +454,8 @@ export class Studio {
     if (name && name === this.open && !DESK.matches) name = undefined;
     const kind = model.draft && (model.draft.layer.effect as Pass).kind;
     if (kind && kind !== name && model.settle()) say(`${KINDS[kind].label} applied`);
-    if (this.tool !== "pick" || !isPassPanel(name)) this.rest();
+    const goes = isPassPanel(name) ? this.tool === "pick" && !!this.tone : this.works && (name === "layers" || !name);
+    if (!goes) this.rest();
     this.open = name;
     this.stash = undefined;
     $("app").classList.remove("bare");
@@ -432,6 +480,7 @@ export class Studio {
     if (!l) return;
     if (DESK.matches && isPass(l.effect)) return this.openPass(at);
     model.settle();
+    if (at !== model.selected) this.selection = false;
     model.selected = at;
     if (show && !DESK.matches) this.open = "layers";
     this.update();
@@ -530,54 +579,148 @@ export class Studio {
     this.update();
   }
 
-  /** Ends painting, picking and cropping. */
-  private rest() {
-    if (this.tool === "crop") this.model.commit("Crop and turn");
+  /** The tool belongs to one layer. */
+  private get works() {
+    return isPaint(this.tool) || (this.tool === "pick" && !this.tone);
+  }
+
+  /** The panel shows only the layer of the tool. */
+  get closeUp() {
+    const l = this.model.live().layers[this.model.target];
+    return this.works && !DESK.matches && !!l && (isPaint(this.tool) || PICKED.includes(l.effect.kind));
+  }
+
+  /** Nobody painted or changed anything, so the layer that a tool has made goes away again. */
+  private drop(...labels: string[]) {
+    const { model } = this;
+    if (labels.includes(model.steps[model.now]!.label)) model.go(-1);
+  }
+
+  /** Ends painting, picking and cropping. `next` is the tool that follows. */
+  private rest(next: Tool = "hand") {
+    const { model } = this;
+    if (this.tool === "crop") model.commit("Crop");
     if (this.tool !== "hand") this.maskShown = false;
+    if (this.works && !isPaint(next) && next !== "pick") this.drop(PAINTED, PICK);
+    this.ask = undefined;
+    this.selection = false;
     this.cropFrom = undefined;
     this.tool = "hand";
     this.tone = undefined;
   }
 
-  use(tool: Tool, tone?: Tone) {
-    const { model } = this, large = !["hand", "pick"].includes(tool);
-    if (["in", "out", "lasso"].includes(tool) && model.target < 0) return say("Add a layer first. Then paint where it acts");
+  use(tool: Tool, tone?: Tone): void {
+    const { model } = this, paint = isPaint(tool), large = !["hand", "pick"].includes(tool);
+    if (paint && model.target < 0) return this.paintArea();
     const was = this.open ?? this.stash;
     if (tool === "crop" && this.tool !== "crop") model.settle();
-    this.rest();
+    this.rest(tool);
     this.tool = tool;
     this.tone = tone;
-    if (tool === "crop") this.cropFrom = model.look;
-    if (["in", "out", "lasso"].includes(tool)) this.maskShown = true;
+    if (tool === "crop") {
+      this.cropFrom = model.look;
+      this.held = { crop: model.look.crop, tilt: model.look.tilt };
+      // The full picture keeps its shape. A frame of the user stays free.
+      this.ratio = JSON.stringify(model.look.crop) === JSON.stringify(WHOLE) ? "same" : "free";
+      this.viewer.ratio = this.ratio === "same" ? 1 : undefined;
+    }
+    if (paint) {
+      this.maskShown = true;
+      this.brush.lasso = tool === "lasso";
+      if (tool !== "lasso") this.brush.erase = tool === "out";
+    }
     // Small screens give the whole height to the picture while the user paints.
-    if (!DESK.matches) [this.open, this.stash] = large ? [undefined, was] : [was, undefined];
+    if (!DESK.matches) [this.open, this.stash] = paint && (BESIDE.matches || was === "layers") ? ["layers", was] : large ? [undefined, was] : [was, undefined];
     this.update();
   }
 
-  private turn(crop: Look["crop"], turn = this.model.look.turn) {
-    this.model.try({ crop, turn });
+  /** The left tool. It continues a painted layer or a picked colour that is chosen, else it adds a new one on top. */
+  private paintArea(): void {
+    const { model, brush } = this;
+    model.settle();
+    this.drop(PICK);
+    const chosen = model.look.layers[model.selected];
+    [brush.erase, brush.lasso] = [false, false];
+    if (chosen && !isPass(chosen.effect) && (isPainted(chosen.mask) || PICKED.includes(chosen.effect.kind))) return this.use("in");
+    const fresh = layer({ ...KINDS.colour.start(), saturation: 0, vibrance: 0 } as Layer["effect"], PAINTED);
+    fresh.mask.strokes = [NOTHING];
+    model.arrange((ls) => [...ls, fresh], PAINTED, (ls) => ls.length - 1);
+    this.use("in");
+    say(`A new layer "${PAINTED}" was added. Paint where it acts, then move its sliders`);
+  }
+
+  /** The second left tool. A tap makes a layer that changes the colour under the finger. */
+  private async pickAt(x: number, y: number) {
+    const { model } = this;
+    model.settle();
+    this.ask = undefined;
+    this.selection = false;
+    $("busy").textContent = "Reading the colour";
+    const look = JSON.stringify(model.look), found = await this.remote.call("pick", look, ...this.origin(x, y)).catch(() => undefined);
+    if (!this.running) $("busy").textContent = "";
+    // The user has changed something, or has taken another tool.
+    if (!found || this.tool !== "pick" || this.tone || this.end.signal.aborted || look !== JSON.stringify(model.look)) return;
+    if (this.dark) this.wonder("dark", found);
+    else this.check(found);
+  }
+
+  private check(found: Found) {
+    if (found.white) return this.wonder("white", found);
+    if (found.grey) return this.wonder("grey", found);
+    this.take(found);
+  }
+
+  private wonder(why: Ask["why"], found: Found) {
+    this.ask = { why, found };
     this.update();
   }
 
-  /** The largest crop with the chosen shape around the centre. */
+  /** Adds the layer for a tapped colour on top and opens its sliders. */
+  private take({ at, noise, uneven }: Found, effect: Effect = pickedColour(at, noise)) {
+    const { model } = this, neutral = effect.kind === "neutral";
+    this.ask = undefined;
+    this.drop(PICK);
+    model.arrange((ls) => [...ls, layer(effect)], neutral ? "Neutral area" : PICK, (ls) => ls.length - 1);
+    if (!DESK.matches) this.open = "layers";
+    if (uneven) say("This spot has varied brightness. Check the preview.");
+    this.update();
+  }
+
+  private paintWith(change: Partial<{ lasso: boolean; erase: boolean }>) {
+    Object.assign(this.brush, change);
+    this.use(this.brush.lasso ? "lasso" : this.brush.erase ? "out" : "in");
+  }
+
+  /** Width and height of the picture after its quarter turns. */
+  private get across() {
+    const { width, height } = this.file;
+    return this.model.look.turn % 2 ? ([height, width] as const) : ([width, height] as const);
+  }
+
+  /** Shows the frame for the angle and the shape. */
+  private frameIt(tilt = this.model.look.tilt) {
+    this.model.try({ tilt, crop: refit(this.held, tilt, this.viewer.ratio, this.across) });
+    this.update();
+  }
+
+  /** The largest frame with the chosen shape inside the present one. */
   private shape(name: string) {
     this.ratio = name;
-    const { width, height } = this.file, turned = this.model.look.turn % 2;
-    const own = turned ? height / width : width / height;
+    const [w, h] = this.across, own = w / h;
     let to = name === "free" ? undefined : name === "same" ? own : Number(name);
     // An upright picture gets an upright shape.
     if (to && own < 1 && name !== "same") to = 1 / to;
     this.viewer.ratio = to && to / own;
-    if (!to) return this.update();
-    const [w, h] = [Math.min(1, to / own), Math.min(1, own / to)];
-    this.turn([(1 - w) / 2, (1 - h) / 2, (1 + w) / 2, (1 + h) / 2]);
+    // A free frame starts as the last one with a shape.
+    if (!to) this.held = { crop: this.model.look.crop, tilt: this.model.look.tilt };
+    this.frameIt();
   }
 
   /** The bar above the picture with the options of the tool. */
   private options() {
     const { model, tool } = this, box = $("opts");
-    const key = JSON.stringify([tool, this.tone, model.target, DESK.matches, PHONE.matches]);
-    const painting = ["in", "out", "lasso"].includes(tool);
+    const key = JSON.stringify([tool, this.tone, model.target, DESK.matches, PHONE.matches, BESIDE.matches, this.ask]);
+    const painting = isPaint(tool);
     box.hidden = tool === "hand";
     if (key === this.optionsFor) return;
     this.optionsFor = key;
@@ -586,23 +729,43 @@ export class Studio {
     const done = button({ text: "Done", className: "b go", key: "Enter" }, () => this.use("hand"));
     if (tool === "crop") {
       const shapes = segment("Shape of the crop", RATIOS, (to) => this.shape(to));
+      const level = slider("straighten", { label: "Straighten", from: -15, to: 15, step: 0.1, unit: 1 }, (v) => this.frameIt(v));
       const frame = slider("frame", { label: "Border", step: 0.02 }, (v) => model.try({ frame: v }));
       this.sync.push(() => {
         shapes.show(this.ratio);
+        level.show(model.look.tilt);
         frame.show(model.look.frame);
       });
       box.replaceChildren(shapes.box,
-        button({ icon: "turn", text: "Quarter turn", key: "R" }, () => this.quarter()), frame.box,
-        button({ text: "Remove crop" }, () => {
-          this.ratio = "free";
-          this.viewer.ratio = undefined;
-          this.turn([0, 0, 1, 1]);
+        button({ icon: "turn", text: "Quarter turn", key: "R" }, () => this.quarter()), level.box, frame.box,
+        button({ text: "Reset" }, () => {
+          this.ratio = "same";
+          this.viewer.ratio = 1;
+          this.held = { crop: WHOLE, tilt: 0 };
+          model.try({ crop: WHOLE, turn: 0, tilt: 0, frame: 0 });
+          this.update();
         }),
-        row("end", button({ text: "Cancel", key: "Esc" }, () => this.uncrop()), done));
+        row("end", button({ text: "Cancel", key: "Esc" }, () => this.uncrop()), button({ text: "Apply", className: "b go", key: "Enter" }, () => this.use("hand"))),
+        element("p", { className: "dim hint", textContent: "Drag a corner to set the crop. Drag inside to move the frame." }));
     } else if (tool === "sky" || tool === "land") {
       box.replaceChildren(element("span", { textContent: tool === "sky" ? "Paint a line on the sky. Then stack again" : "Paint a line on the landscape. Then stack again" }), row("end", done));
+    } else if (tool === "pick" && this.ask) {
+      const { why, found } = this.ask, again = () => {
+        this.ask = undefined;
+        this.update();
+      };
+      const ways = {
+        dark: [button({ text: "Open Levels", className: "b go" }, () => this.show("levels")), button({ text: "Continue" }, () => this.check(found))],
+        white: [button({ text: "Pick again" }, again)],
+        grey: [
+          button({ text: "Make this area neutral", className: "b go" }, () => this.take(found, neutralArea(found.at))),
+          button({ text: "Keep colour anyway" }, () => this.take(found)), button({ text: "Pick again" }, again),
+        ],
+      }[why];
+      box.replaceChildren(element("p", { className: "ask-text", textContent: ASKS[why] }), ...ways, row("end", button({ text: "Cancel", key: "Esc" }, () => this.use("hand"))));
     } else if (tool === "pick") {
-      const text = this.tone ? { black: "Tap empty sky in the picture", grey: "Tap something that should be grey", white: "Tap something that should be white" }[this.tone] : "Point at the picture for its colour";
+      const own = model.live().layers[model.target]?.effect.kind === "picked" && this.closeUp;
+      const text = this.tone ? { black: "Tap empty sky in the picture", grey: "Tap something that should be grey", white: "Tap something that should be white" }[this.tone] : own ? "Move a slider, or tap another colour" : "Tap a colour in the picture";
       const values = row("val");
       this.sync.push(() => {
         if (this.tone) return;
@@ -612,6 +775,8 @@ export class Studio {
       box.replaceChildren(element("span", { textContent: text }), values, row("end", done));
     } else if (painting) {
       const own = () => model.live().layers[model.target];
+      const kind = segment("Paint with", [["brush", "Brush"], ["lasso", "Lasso"]], (to: string) => this.paintWith({ lasso: to === "lasso" }));
+      const mode = segment("What it does", [["in", "Add"], ["out", "Erase"]], (to: string) => this.paintWith({ erase: to === "out" }));
       const invert = button({ icon: "mono", text: "Invert" }, () => {
         const { mask } = own()!;
         model.setLayer(model.target, { mask: { ...mask, invert: !mask.invert } }, "invert mask");
@@ -619,36 +784,36 @@ export class Studio {
       });
       const seen = button({ icon: "eye", text: "Show mask" }, () => this.showMask(!this.maskShown));
       const clear = button({ icon: "trash", text: "Clear" }, () => {
-        model.setLayer(model.target, { mask: { ...own()!.mask, strokes: [] } }, "clear paint");
+        model.setLayer(model.target, { mask: { ...own()!.mask, invert: false, strokes: own()!.name === PAINTED ? [NOTHING] : [] } }, "clear paint");
         this.update();
       });
-      const mode = segment("Lasso", [["in", "Add"], ["out", "Take away"]], (to: string) => {
-        this.brush.erase = to === "out";
-        this.update();
-      });
+      const sliders = button({ icon: "base", text: "Sliders" }, () => this.show("layers"));
       this.sync.push(() => {
         pressed(invert, !!own()?.mask.invert);
         pressed(seen, this.maskShown);
-        clear.disabled = !own()?.mask.strokes.length;
+        pressed(sliders, this.open === "layers");
+        clear.disabled = !own() || !isPainted(own()!.mask);
+        kind.show(this.brush.lasso ? "lasso" : "brush");
         mode.show(this.brush.erase ? "out" : "in");
       });
       box.replaceChildren(
-        element("span", { className: "wide" }, "Mask of ", element("b", { textContent: own()?.name ?? "" })),
-        ...(tool === "lasso" ? [mode.box] : []), seen, invert, clear, row("end", done));
-      const set = (key: "size" | "strength" | "soft") => (v: number) => {
-        this.brush[key] = v;
-        this.ring();
+        kind.box, mode.box, element("span", { className: "wide" }, "Mask of ", element("b", { textContent: own()?.name ?? "" })),
+        seen, invert, clear, ...(DESK.matches ? [] : [sliders]), row("end", done));
+      const part = (key: "size" | "strength" | "soft" | "feather" | "fill", id: string, range: Range) => {
+        const own = slider(`brush-${id}`, range, (v) => {
+          this.brush[key] = v;
+          this.ring();
+        });
+        own.show(this.brush[key]);
+        return own.box;
       };
-      const size = tool === "lasso"
-        ? slider("brush-soft", { label: "Soft edge", from: 0.002, to: 0.05, step: 0.002, unit: 2000 }, set("soft"))
-        : slider("brush-size", { label: "Size", from: 0.004, to: 0.2, step: 0.004, unit: 500 }, set("size"));
-      const strength = slider("brush-strength", { label: "Strength", from: 0.05, step: 0.05 }, set("strength"));
-      size.show(tool === "lasso" ? this.brush.soft : this.brush.size);
-      strength.show(this.brush.strength);
-      this.brushBox.replaceChildren(size.box, strength.box);
+      const strength = { label: "Strength", from: 0.1, step: 0.05 };
+      this.brushBox.replaceChildren(...(tool === "lasso"
+        ? [part("feather", "feather", { label: "Feather %", from: 0, to: 0.02, step: 0.001 }), part("fill", "strength", strength)]
+        : [part("size", "size", { label: "Size %", from: 0.005, to: 0.15, step: 0.005, unit: 200 }), part("strength", "strength", strength), part("soft", "soft", { label: "Softness", step: 0.05 })]));
       if (DESK.matches) box.firstElementChild!.after(this.brushBox);
-      else if (PHONE.matches) $("stage").after(this.brushBox);
-      else $("tools").firstElementChild!.after(this.brushBox);
+      else if (BESIDE.matches) $("tools").firstElementChild!.after(this.brushBox);
+      else $("stage").after(this.brushBox);
     }
     $("stage").dataset.tool = tool;
     $("ring").hidden = true;
@@ -656,9 +821,12 @@ export class Studio {
 
   private quarter() {
     if (this.tool !== "crop") this.use("crop");
-    this.ratio = "free";
-    this.viewer.ratio = undefined;
-    this.turn([0, 0, 1, 1], (this.model.look.turn + 1) % 4);
+    const { turn, tilt, crop } = this.model.look, to = this.viewer.ratio;
+    this.held = { crop: quarter(this.held.crop), tilt: this.held.tilt };
+    // The shape turns with the picture.
+    this.viewer.ratio = to && 1 / to;
+    this.model.try({ turn: (turn + 1) % 4, tilt, crop: quarter(crop) });
+    this.update();
   }
 
   private uncrop() {
@@ -666,11 +834,11 @@ export class Studio {
     this.use("hand");
   }
 
-  /** Position in the picture before turn and crop, from a position in the shown picture. */
+  /** Position in the picture before its turns and crop, from a position in the shown picture. */
   private origin(x: number, y: number): Point {
-    const { width, height } = $<HTMLCanvasElement>("view"), { edge: border } = this, { turn, crop } = this.shown();
+    const { width, height } = $<HTMLCanvasElement>("view"), { edge: border } = this, { turn, tilt, crop } = this.shown();
     const along = (v: number, size: number, from: number, to: number) => from + clamp((v * size - border) / (size - 2 * border)) * (to - from);
-    const u = along(x, width, crop[0], crop[2]), v = along(y, height, crop[1], crop[3]);
+    const [u, v] = spin([along(x, width, crop[0], crop[2]), along(y, height, crop[1], crop[3])], -tilt, this.across).map((v) => clamp(v)) as Point;
     return ([[u, v], [v, 1 - u], [1 - u, 1 - v], [1 - v, u]] as Point[])[turn % 4]!;
   }
 
@@ -704,6 +872,33 @@ export class Studio {
     Object.assign(ring.style, { left: `${x * 100}%`, top: `${y * 100}%`, width: `${(size / view.width) * 100}%`, height: `${(size / view.height) * 100}%` });
   }
 
+  /** A magnifier above the finger, which covers the place that it picks. */
+  private lens(on: boolean, x: number, y: number) {
+    const lens = $<HTMLCanvasElement>("lens"), view = $<HTMLCanvasElement>("view");
+    lens.hidden = !on;
+    if (!on) return;
+    const SIDE = 96, UP = 4, [all, own] = [$("stage").getBoundingClientRect(), view.getBoundingClientRect()];
+    const [px, py] = [own.left - all.left + x * own.width, own.top - all.top + y * own.height];
+    const top = py - SIDE - 36;
+    Object.assign(lens.style, { left: `${clamp(px - SIDE / 2, 4, all.width - SIDE - 4)}px`, top: `${top > 4 ? top : py + 36}px` });
+    [lens.width, lens.height] = [SIDE * 2, SIDE * 2];
+    const c = lens.getContext("2d")!, n = SIDE / UP, half = Math.max(1, Math.floor(Math.max(this.opened.width, this.opened.height) / 280)) + 0.5;
+    c.imageSmoothingEnabled = false;
+    c.scale(2 * UP, 2 * UP);
+    c.drawImage(view, Math.floor(x * view.width) + 0.5 - n / 2, Math.floor(y * view.height) + 0.5 - n / 2, n, n, 0, 0, n, n);
+    // The square is what the picker reads.
+    for (const [colour, width] of [["#000", 0.6], ["#fff", 0.25]] as const) {
+      [c.strokeStyle, c.lineWidth] = [colour, width];
+      c.strokeRect(n / 2 - half, n / 2 - half, 2 * half, 2 * half);
+      c.beginPath();
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        c.moveTo(n / 2 + dx * (half + 0.5), n / 2 + dy * (half + 0.5));
+        c.lineTo(n / 2 + dx * n, n / 2 + dy * n);
+      }
+      c.stroke();
+    }
+  }
+
   /** Connects touches on the picture with the tool. */
   private connect() {
     const { viewer, model, tool } = this;
@@ -711,6 +906,8 @@ export class Studio {
     if (tool === "pick") {
       viewer.touch = (phase, x, y) => {
         if (phase !== "cancel") this.hover(x, y);
+        this.lens(phase === "start" || phase === "move", x, y);
+        if (phase === "end" && !this.tone && x >= 0 && y >= 0 && x <= 1 && y <= 1) return void this.pickAt(x, y);
         if (phase !== "end" || !this.tone || !model.draft) return;
         const { tone } = this, { at } = model.draft;
         void this.remote.call("sample", JSON.stringify(this.shown()), at, ...this.origin(x, y)).then((colour) => {
@@ -732,13 +929,14 @@ export class Studio {
         this.current = "";
         return void this.render();
       }
-      const erase = tool === "out" || (tool === "lasso" && this.brush.erase), { strength } = this.brush;
+      const { erase, size, strength, soft, feather, fill } = this.brush;
+      if (phase === "start") $("mask").hidden = false;
       const canvas = $<HTMLCanvasElement>("mask"), c = canvas.getContext("2d")!;
-      const r = this.brush.size * Math.max(this.opened.width, this.opened.height);
+      const r = size * Math.max(this.opened.width, this.opened.height);
       const p: Point = [x * canvas.width, y * canvas.height];
       if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > (tool === "lasso" ? 3 : r / 6)) {
         c.globalCompositeOperation = erase && tool !== "lasso" ? "destination-out" : "source-over";
-        c.strokeStyle = tool === "lasso" ? "#fff" : `rgb(255 40 40 / ${0.4 * strength})`;
+        c.strokeStyle = tool === "lasso" ? "#fff" : `rgb(255 214 40 / 0.35)`;
         c.lineCap = "round";
         c.lineWidth = tool === "lasso" ? 2 : 1.4 * r;
         c.beginPath();
@@ -750,11 +948,36 @@ export class Studio {
       }
       const at = model.target, l = model.live().layers[at];
       if (phase !== "end" || !l) return;
-      const stroke: Stroke = { r: tool === "lasso" ? this.brush.soft : this.brush.size, erase, fill: tool === "lasso", strength, points };
+      const stroke: Stroke = { r: tool === "lasso" ? feather : size, erase, fill: tool === "lasso", strength: tool === "lasso" ? fill : strength, ...(tool === "lasso" ? {} : { soft }), points };
       if (tool !== "lasso" || points.length > 2) model.setLayer(at, { mask: { ...l.mask, strokes: [...l.mask.strokes, stroke] } }, tool === "lasso" ? "lasso" : "paint");
       this.current = "";
+      this.maskShown = true;
+      // The sliders of the new layer open after its first paint, where they would cover the picture before.
+      if (!DESK.matches && !this.open && l.name === PAINTED && !isPainted(l.mask)) this.open = "layers";
       this.update();
     };
+  }
+
+  private wants = false;
+  /** While a finger rests on the picture: the picture before the last change, with the same turn and crop. */
+  private async previous(on: boolean) {
+    this.wants = on;
+    const canvas = $<HTMLCanvasElement>("before"), tag = $("tag"), { model } = this;
+    if (!on) {
+      tag.textContent = "As opened";
+      tag.hidden = canvas.hidden = true;
+      return;
+    }
+    const last = model.touched ? model.look : model.steps[model.now - 1]?.look;
+    if (!last) return;
+    const { turn, tilt, crop, frame } = this.shown();
+    const bytes = await this.remote.call("render", JSON.stringify({ ...last, turn, tilt, crop, frame }), undefined).catch(() => undefined);
+    if (!bytes || !this.wants || this.end.signal.aborted) return;
+    const [width, height] = new Uint32Array(bytes, 0, 2) as unknown as [number, number];
+    [canvas.width, canvas.height] = [width, height];
+    canvas.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(bytes, 12 + 24 * BINS), width), 0, 0);
+    tag.textContent = `Before: ${model.undoes}`;
+    tag.hidden = canvas.hidden = false;
   }
 
   /** Shows the picture before editing, with the same turn and crop. */
@@ -762,7 +985,7 @@ export class Studio {
     const canvas = $<HTMLCanvasElement>("before"), view = $<HTMLCanvasElement>("view"), { before } = this.opened;
     $("tag").hidden = canvas.hidden = !on;
     if (!on) return;
-    const { turn, crop } = this.shown(), { width: w, height: h } = before;
+    const { turn, tilt, crop } = this.shown(), { width: w, height: h } = before;
     const [tw, th] = turn % 2 ? [h, w] : [w, h];
     const [cw, ch] = [Math.round((crop[2] - crop[0]) * tw), Math.round((crop[3] - crop[1]) * th)];
     // As much room at the edges as the border of the edited picture.
@@ -775,7 +998,7 @@ export class Studio {
     c.rect(0, 0, cw, ch);
     c.clip();
     c.translate(tw / 2 - crop[0] * tw, th / 2 - crop[1] * th);
-    c.rotate((turn * Math.PI) / 2);
+    c.rotate((turn * Math.PI) / 2 + (tilt * Math.PI) / 180);
     c.drawImage(before, -w / 2, -h / 2);
   }
 
@@ -814,9 +1037,9 @@ export class Studio {
     const canvas = $<HTMLCanvasElement>("starmap"), { on, parts } = this.map, view = $<HTMLCanvasElement>("view");
     canvas.hidden = !on;
     if (!on) return;
-    const { crop, turn } = this.shown();
+    const { crop, turn, tilt } = this.shown();
     this.lay(canvas);
-    starmap.draw(canvas, view.width - 2 * this.edge, view.height - 2 * this.edge, { crop, turn }, parts);
+    starmap.draw(canvas, view.width - 2 * this.edge, view.height - 2 * this.edge, { crop, turn, tilt }, parts);
   }
 
   private mapMenu(from: HTMLElement) {
@@ -845,21 +1068,13 @@ export class Studio {
   private fixed = 0;
 
   private top() {
-    const { file, viewer } = this;
+    const { file } = this;
     const files = button({ icon: "file", text: "File", label: "File" }, () => menu(files,
       menuItem({ icon: "file", text: "Open another picture", key: "Ctrl O" }, () => this.leave(true)),
       menuItem({ icon: "home", text: "Start page" }, () => this.leave(false)),
       element("hr"), ...this.saves(), element("hr"),
       menuItem({ icon: "report", text: "Picture information" }, () => $<HTMLDialogElement>("about").showModal())));
     files.classList.add("bare");
-    const zoom = button({ className: "b bare", text: "100 %", label: "Zoom" }, () => menu(zoom,
-      menuItem({ icon: "fit", text: "Fit the window", key: "0" }, () => viewer.reset()),
-      menuItem({ icon: "full", text: "Fill the window", key: "9" }, () => viewer.fill()),
-      menuItem({ icon: "eye", text: "100 %, one pixel to one", key: "1" }, () => viewer.actual()),
-      menuItem({ icon: "full", text: "Picture only", key: "F" }, () => this.bare()),
-      element("hr"),
-      menuItem({ icon: "mono", text: `${localStorage.getItem("surround") ? "Black" : "Grey"} around the picture` }, () => this.surround(!localStorage.getItem("surround")))));
-    zoom.id = "zoom";
     this.surround(!!localStorage.getItem("surround"));
     const map = button({ icon: "map", text: "Star map", label: "Star map", className: "b bare" }, () => this.mapMenu(map));
     map.id = "map";
@@ -876,22 +1091,48 @@ export class Studio {
     });
     $("top").append(files,
       element("p", { id: "name" }, element("b", { textContent: file.imported ?? "Stacked picture" }), element("span", { textContent: `${file.width} \u00d7 ${file.height} pixels` })),
-      undo, redo,
-      row("zoom", button({ icon: "minus", label: "Zoom out", key: "-", className: "b sq bare" }, () => viewer.by(1 / 1.4)), zoom,
-        button({ icon: "plus", label: "Zoom in", key: "+", className: "b sq bare" }, () => viewer.by(1.4)),
-        button({ text: "Fit", key: "0", className: "b bare wide" }, () => viewer.reset()),
-        button({ text: "Fill", key: "9", className: "b bare wide desk" }, () => viewer.fill()),
-        button({ text: "100 %", key: "1", className: "b bare wide desk" }, () => viewer.actual())),
-      map, clip, button({ icon: "full", label: "Picture only", key: "F", className: "b sq bare wide" }, () => this.bare()), save);
+      undo, redo, map, clip, button({ icon: "full", label: "Picture only", key: "F", className: "b sq bare wide" }, () => this.bare()), save);
+  }
+
+  /** Zoom at the lower right of the picture. Two fingers do the same. */
+  private zooms() {
+    const { viewer } = this;
+    const zoom = button({ className: "b bare", text: "100 %", label: "Zoom" }, () => menu(zoom,
+      menuItem({ icon: "fit", text: "Fit the window", key: "0" }, () => viewer.reset()),
+      menuItem({ icon: "full", text: "Fill the window", key: "9" }, () => viewer.fill()),
+      menuItem({ icon: "eye", text: "100 %, one pixel to one", key: "1" }, () => viewer.actual()),
+      menuItem({ icon: "full", text: "Picture only", key: "F" }, () => this.bare()),
+      element("hr"),
+      menuItem({ icon: "mono", text: `${localStorage.getItem("surround") ? "Black" : "Grey"} around the picture` }, () => this.surround(!localStorage.getItem("surround")))));
+    zoom.id = "zoom";
+    const box = row("zoom", button({ icon: "minus", label: "Zoom out", key: "-", className: "b sq bare" }, () => viewer.by(1 / 1.4)), zoom,
+      button({ icon: "plus", label: "Zoom in", key: "+", className: "b sq bare" }, () => viewer.by(1.4)),
+      button({ text: "Fit / 100 %", key: "0", className: "b bare" }, () => viewer.toggle()));
+    // The picture below takes over every touch that it sees.
+    box.onpointerdown = (e) => e.stopPropagation();
+    $("stage").append(box);
+    if (!matchMedia("(pointer: coarse)").matches || localStorage.getItem("gestures")) return;
+    const once = button({ className: "once" }, () => {
+      localStorage.setItem("gestures", "known");
+      once.remove();
+    });
+    once.append(element("span", { textContent: "Pinch to zoom. Two-finger tap to undo." }), element("b", { textContent: "OK" }));
+    once.onpointerdown = (e) => e.stopPropagation();
+    $("stage").append(once);
   }
 
   private tools() {
-    const tools = TOOLS.map(([tool, sign, label, key]) => {
-      const b = button({ icon: sign, label, key, className: "tool" }, () => this.use(this.tool === tool ? "hand" : tool));
-      this.sync.push(() => pressed(b, this.tool === tool));
+    const tool = (sign: Icon, text: string, key: string, on: () => boolean, start: () => void) => {
+      const b = button({ icon: sign, text, key, className: "tool" }, () => (on() ? this.use("hand") : start()));
+      this.sync.push(() => pressed(b, on()));
       return b;
-    });
-    const hold = button({ icon: "compare", label: "Hold to compare", key: "\\", className: "tool" });
+    };
+    const tools = [
+      tool("crop", "Crop", "K", () => this.tool === "crop", () => this.use("crop")),
+      tool("pick", "Pick colour", "I", () => this.tool === "pick", () => this.use("pick")),
+      tool("paintIn", "Paint area", "B", () => isPaint(this.tool), () => this.paintArea()),
+    ];
+    const hold = button({ icon: "compare", text: "Compare", label: "Compare: hold to see the picture as opened", key: "\\", className: "tool" });
     hold.id = "compare";
     hold.onpointerdown = (e) => {
       hold.setPointerCapture(e.pointerId);
@@ -901,11 +1142,14 @@ export class Studio {
     hold.onkeydown = (e) => (e.key === " " || e.key === "Enter") && this.compare(true);
     hold.onkeyup = () => this.compare(false);
     hold.oncontextmenu = (e) => e.preventDefault();
-    const undo = button({ icon: "undo", label: "Undo", key: "Ctrl Z", className: "tool touch" }, () => this.go(-1));
-    const redo = button({ icon: "redo", label: "Redo", key: "Ctrl Shift Z", className: "tool touch" }, () => this.go(1));
+    const undo = button({ icon: "undo", text: "Undo", label: "Undo", key: "Ctrl Z", className: "tool touch" }, () => this.go(-1));
+    const redo = button({ icon: "redo", text: "Redo", label: "Redo", key: "Ctrl Shift Z", className: "tool touch" }, () => this.go(1));
     this.sync.push(() => {
-      undo.disabled = !this.model.canUndo;
-      redo.disabled = !this.model.canRedo;
+      const { model } = this;
+      for (const [b, word, can, name] of [[undo, "Undo", model.canUndo, model.undoes], [redo, "Redo", model.canRedo, model.redoes]] as const) {
+        b.disabled = !can;
+        b.lastElementChild!.textContent = b.ariaLabel = can && name ? `${word} ${name}` : word;
+      }
     });
     $("tools").append(row("grp", ...tools), row("grp", hold, undo, redo));
     for (const [name, text, key] of RAIL) {
@@ -972,14 +1216,14 @@ export class Studio {
 
   private async saveMap() {
     // The saved picture has its crop and border also while the crop tool shows the complete picture.
-    const { crop, turn, frame } = this.model.live();
+    const { crop, turn, tilt, frame } = this.model.live();
     const file = await this.develop("jpeg");
     if (!file) return;
     const picture = await createImageBitmap(file), out = element("canvas", { width: picture.width, height: picture.height }), over = element("canvas");
     const c = out.getContext("2d")!;
     // The core makes the border this wide, as a part of the short side of the picture inside it.
     const border = 0.12 * frame, edge = Math.round((Math.min(out.width, out.height) * border) / (1 + 2 * border));
-    starmap.draw(over, out.width - 2 * edge, out.height - 2 * edge, { crop, turn }, this.map.parts);
+    starmap.draw(over, out.width - 2 * edge, out.height - 2 * edge, { crop, turn, tilt }, this.map.parts);
     c.drawImage(picture, 0, 0);
     c.drawImage(over, edge, edge);
     out.toBlob((b) => b && this.download(new File([b], file.name.replace(".jpg", "-star-map.jpg"), { type: "image/jpeg" })), "image/jpeg", 0.95);
@@ -1028,8 +1272,9 @@ export class Studio {
       if (this.tool !== "hand") return this.use("hand");
       return this.cancelPass();
     }
-    const tool = TOOLS.find((t) => t[3].toLowerCase() === key), panel = RAIL.find((p) => p[2].toLowerCase() === key);
-    if (tool) this.use(tool[0]);
+    const tool = KEYS[key], panel = RAIL.find((p) => p[2].toLowerCase() === key);
+    if (tool === "in" && !isPaint(this.tool)) this.paintArea();
+    else if (tool) this.use(tool);
     else if (panel && this.rail.has(panel[0])) this.show(panel[0]);
     else if (key === "\\" && !e.repeat) this.compare(true);
     else if (key === "p" && model.draft) {

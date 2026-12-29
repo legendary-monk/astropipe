@@ -153,6 +153,8 @@ async function text(dir: string, name: string): Promise<string | undefined> {
 }
 
 /** Star width now and with the full deblur in pixels, or the reason why the picture cannot be deblurred. */
+/** A place in the picture. `colour` goes from 0 to 1, `at` holds brightness, colour strength and hue in OKLCh. */
+export type Found = { colour: [number, number, number]; at: [number, number, number]; noise: number; grey: boolean; uneven: boolean; white: boolean };
 export type StarShape = { centre: number; goal: number; stars: number } | string;
 
 export type Finished = { master: string; preview: string; width: number; height: number };
@@ -394,6 +396,8 @@ const api = {
     return easel!.detail(look, new Uint32Array(area), planes).buffer as ArrayBuffer;
   },
   sample: (look: string, layer: number, x: number, y: number): number[] => [...easel!.sample(look, layer, x, y)],
+  /** What the finished picture shows at a position in the uncut picture. */
+  pick: (look: string, x: number, y: number): Found | null => JSON.parse(easel!.pick(look, x, y)) as Found | null,
   /** Full-size file. Needs a fresh worker, because the memory of a worker never shrinks. */
   async develop(dir: string, header: string, kind: "jpeg" | "tiff" | "fits" | "tiff32", look: string): Promise<ArrayBuffer> {
     const master = Master.from_header(header);

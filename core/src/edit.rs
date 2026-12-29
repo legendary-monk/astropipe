@@ -15,6 +15,7 @@ use crate::landscape::compose::Field;
 use crate::layers::{self, Area, Dark, Effect, Layer};
 use crate::linear::{Linear, Rect};
 use crate::par;
+use crate::pick::{self, Pick};
 use crate::surface::Surface;
 
 /// Slider positions from 0 to 1. The default is the automatic result.
@@ -59,7 +60,9 @@ pub struct Look {
     pub layers: Vec<Layer>,
     /// Quarter turns to the right.
     pub turn: u8,
-    /// Left, top, right and bottom edge from 0 to 1, after the turn.
+    /// Small turn to the right around the centre, in degrees, after the quarter turns. It makes a horizon level.
+    pub tilt: f32,
+    /// Left, top, right and bottom edge from 0 to 1, after the turns.
     pub crop: [f32; 4],
     /// Width of a black border with a thin line. 0 has no border.
     pub frame: f32,
@@ -87,6 +90,7 @@ impl Default for Look {
             linear: false,
             layers: Vec::new(),
             turn: 0,
+            tilt: 0.0,
             crop: [0.0, 0.0, 1.0, 1.0],
             frame: 0.0,
         }
@@ -1475,8 +1479,12 @@ fn set_levels(rgb: &mut Planes, levels: &[[f32; 3]; 4]) {
 /// The visible part of the picture after turn and crop.
 struct View {
     turn: u8,
+    /// Sine and cosine of the small turn. Nothing when there is none, and then the pixels stay exact.
+    tilt: Option<(f64, f64)>,
     w: usize,
     h: usize,
+    /// Size after the quarter turns.
+    turned: (usize, usize),
     x: (usize, usize),
     y: (usize, usize),
 }
@@ -1484,32 +1492,93 @@ struct View {
 impl View {
     fn new(w: usize, h: usize, look: &Look) -> Self {
         let turn = look.turn % 4;
-        let (tw, th) = if turn % 2 == 1 { (h, w) } else { (w, h) };
+        let turned = if turn % 2 == 1 { (h, w) } else { (w, h) };
         let edge = |from: f32, to: f32, n: usize| {
             let a = ((from.clamp(0.0, 1.0) * n as f32).round() as usize).min(n.saturating_sub(1));
             let b = ((to.clamp(0.0, 1.0) * n as f32).round() as usize).clamp((a + 1).min(n), n);
             (a, b)
         };
-        View { turn, w, h, x: edge(look.crop[0], look.crop[2], tw), y: edge(look.crop[1], look.crop[3], th) }
+        let tilt = if look.tilt.is_finite() { look.tilt.clamp(-45.0, 45.0) as f64 } else { 0.0 };
+        View {
+            turn,
+            tilt: (tilt != 0.0).then(|| tilt.to_radians().sin_cos()),
+            w,
+            h,
+            turned,
+            x: edge(look.crop[0], look.crop[2], turned.0),
+            y: edge(look.crop[1], look.crop[3], turned.1),
+        }
     }
 
     fn size(&self) -> (usize, usize) {
         (self.x.1 - self.x.0, self.y.1 - self.y.0)
     }
 
-    /// Positions of the visible pixels in the planes, in reading order.
-    fn pixels(&self) -> impl Iterator<Item = usize> {
+    /// Positions of the visible pixels in the planes, in reading order. A tilted picture has corners
+    /// without a pixel.
+    fn pixels(&self) -> impl Iterator<Item = Option<usize>> {
         (0..self.size().1).flat_map(move |y| self.row(y))
     }
 
     /// The same for one visible row.
-    fn row(&self, y: usize) -> impl Iterator<Item = usize> {
-        let (w, h, y) = (self.w, self.h, self.y.0 + y);
-        (self.x.0..self.x.1).map(move |x| match self.turn {
+    fn row(&self, y: usize) -> impl Iterator<Item = Option<usize>> {
+        (0..self.size().0).map(move |x| {
+            if self.tilt.is_none() {
+                return Some(self.index(self.x.0 + x, self.y.0 + y));
+            }
+            let (x, y) = self.source(x, y);
+            let (x, y) = ((x + 0.5).floor(), (y + 0.5).floor());
+            let inside = x >= 0.0 && y >= 0.0 && x < self.turned.0 as f64 && y < self.turned.1 as f64;
+            inside.then(|| self.index(x as usize, y as usize))
+        })
+    }
+
+    /// Position in the planes of a pixel of the picture after its quarter turns.
+    fn index(&self, x: usize, y: usize) -> usize {
+        let (w, h) = (self.w, self.h);
+        match self.turn {
             0 => y * w + x,
             1 => (h - 1 - x) * w + y,
             2 => (h - 1 - y) * w + w - 1 - x,
             _ => x * w + w - 1 - y,
+        }
+    }
+
+    /// Where a visible pixel lies before the small turn. Pixel centres have whole numbers.
+    fn source(&self, x: usize, y: usize) -> (f64, f64) {
+        let (sin, cos) = self.tilt.unwrap_or((0.0, 1.0));
+        let (cx, cy) = ((self.turned.0 as f64 - 1.0) / 2.0, (self.turned.1 as f64 - 1.0) / 2.0);
+        let (dx, dy) = ((self.x.0 + x) as f64 - cx, (self.y.0 + y) as f64 - cy);
+        (cx + cos * dx + sin * dy, cy - sin * dx + cos * dy)
+    }
+
+    /// Colour of a visible pixel. A tilted picture takes it from the 16 pixels around the place, and
+    /// is black outside.
+    fn colour(&self, rgb: &Planes, x: usize, y: usize) -> [f32; 3] {
+        if self.tilt.is_none() {
+            let i = self.index(self.x.0 + x, self.y.0 + y);
+            return [rgb[0][i], rgb[1][i], rgb[2][i]];
+        }
+        let (x, y) = self.source(x, y);
+        let (tw, th) = (self.turned.0 as f64, self.turned.1 as f64);
+        if x < -0.5 || y < -0.5 || x > tw - 0.5 || y > th - 0.5 {
+            return [0.0; 3];
+        }
+        let weights = |t: f32| {
+            let near = |d: f32| 1.0 + d * d * (1.5 * d - 2.5);
+            let far = |d: f32| 2.0 + d * (-4.0 + d * (2.5 - 0.5 * d));
+            [far(1.0 + t), near(t), near(1.0 - t), far(2.0 - t)]
+        };
+        let (wx, wy) = (weights((x - x.floor()) as f32), weights((y - y.floor()) as f32));
+        let at = |v: f64, k: usize, n: f64| (v.floor() + k as f64 - 1.0).clamp(0.0, n - 1.0) as usize;
+        let ids: [[usize; 4]; 4] =
+            std::array::from_fn(|j| std::array::from_fn(|i| self.index(at(x, i, tw), at(y, j, th))));
+        [0, 1, 2].map(|c| {
+            let v = ids.map(|row| row.map(|i| rgb[c][i]));
+            let sum: f32 = v.iter().zip(wy).map(|(r, k)| k * r.iter().zip(wx).map(|(v, k)| v * k).sum::<f32>()).sum();
+            // Bright stars get no dark rings.
+            let all = || v.iter().flatten().copied();
+            sum.clamp(all().fold(f32::INFINITY, f32::min), all().fold(f32::NEG_INFINITY, f32::max))
         })
     }
 }
@@ -1527,7 +1596,7 @@ fn average(plane: &[f32], w: usize, k: usize, sw: usize, sh: usize) -> Vec<f32> 
 
 fn histogram(rgb: &Planes, view: &View) -> Vec<u32> {
     let mut out = vec![0u32; 3 * BINS];
-    for i in view.pixels() {
+    for i in view.pixels().flatten() {
         for (c, p) in rgb.iter().enumerate() {
             out[c * BINS + ((p[i].clamp(0.0, 1.0) * BINS as f32) as usize).min(BINS - 1)] += 1;
         }
@@ -1542,8 +1611,8 @@ fn cut(rgb: &Planes, w: usize, h: usize, look: &Look) -> Picture {
     let whole = |v: f32| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
     let border = (0.12 * look.frame.clamp(0.0, 1.0) * pw.min(ph) as f32).round() as usize;
     let fill = |y: usize, row: &mut [u16]| {
-        for (o, i) in row.chunks_mut(3).zip(view.row(y)) {
-            (0..3).for_each(|c| o[c] = whole(rgb[c][i]));
+        for (x, o) in row.chunks_mut(3).enumerate() {
+            o.copy_from_slice(&view.colour(rgb, x, y).map(whole));
         }
     };
     if border == 0 {
@@ -1577,6 +1646,8 @@ pub struct Preview {
     /// From [`Edit::sharpen`], as soon as a look needs it.
     change: Option<Change>,
     below: Option<(Look, Planes)>,
+    /// For the layer in use, when its picture is the one in `below`.
+    ready: Option<layers::Ready>,
 }
 
 /// A preview with its histogram, and the histogram of what the chosen layer receives. A histogram
@@ -1589,13 +1660,13 @@ pub struct Shown {
 
 impl Preview {
     pub fn new(edit: Edit) -> Self {
-        Preview { edit, base: None, change: None, below: None }
+        Preview { edit, base: None, change: None, below: None, ready: None }
     }
 
     /// The parts of a look that decide the picture below layer `n`.
     fn key(look: &Look, n: usize) -> Look {
-        let Look { turn, crop, frame, .. } = Look::default();
-        Look { layers: look.layers[..n].to_vec(), turn, crop, frame, ..look.clone() }
+        let Look { turn, tilt, crop, frame, .. } = Look::default();
+        Look { layers: look.layers[..n].to_vec(), turn, tilt, crop, frame, ..look.clone() }
     }
 
     fn base(&mut self, look: &Look) -> &Planes {
@@ -1626,6 +1697,7 @@ impl Preview {
             let mut planes = self.base(look).clone();
             set_levels(&mut planes, &look.levels);
             layers::apply(&key.layers, &mut planes, self.edit.width, self.edit.height, self.edit.scale);
+            self.ready = None;
             (key, planes)
         });
         &self.below.insert(new).1
@@ -1638,7 +1710,10 @@ impl Preview {
         let n = layer.unwrap_or(look.layers.len()).min(look.layers.len());
         let mut rgb = self.below(look, n).clone();
         let below = histogram(&rgb, &view);
-        layers::apply(&look.layers[n..], &mut rgb, w, h, scale);
+        if self.ready.is_none() {
+            self.ready = look.layers.get(n).and_then(|l| layers::Ready::of(l, &rgb, w, h, scale));
+        }
+        layers::apply_with(&look.layers[n..], &mut rgb, w, h, scale, None, self.ready.as_ref());
         let histogram = if n == look.layers.len() { below.clone() } else { histogram(&rgb, &view) };
         Shown { picture: cut(&rgb, w, h, look), histogram, below }
     }
@@ -1716,6 +1791,8 @@ impl Preview {
                     | Effect::Colour { .. }
                     | Effect::Mixer { .. }
                     | Effect::Mono { .. }
+                    | Effect::Picked(_)
+                    | Effect::Neutral(_)
             );
             if single && layer.mask.area == Area::All {
                 let mut own = layer.clone();
@@ -1729,7 +1806,8 @@ impl Preview {
                 }
                 // A part of the picture does not show how dark the sky is.
                 let sky = own.effect.is_calm().then(|| Dark::of(self.below(look, n)));
-                layers::apply_with(&[own], rgb, around.width, around.height, 1, sky);
+                let whole = layers::Whole { side: wide.max(high), sky };
+                layers::apply_with(&[own], rgb, around.width, around.height, 1, Some(whole), None);
                 continue;
             }
             let below = match small.take() {
@@ -1778,11 +1856,28 @@ impl Preview {
         let Some(l) = look.layers.get(layer) else { return Vec::new() };
         let mask = layers::mask_of(l, self.below(look, layer), w, h, scale);
         let share = |i: usize| mask.as_ref().map_or(255, |m| (m[i] * 255.0).round() as u8);
-        View::new(w, h, look).pixels().map(share).collect()
+        View::new(w, h, look).pixels().map(|i| i.map_or(0, share)).collect()
+    }
+
+    /// The colour of the finished picture at a position, for a new layer that changes it. The position goes
+    /// from 0 to 1 over the picture before turns and crop.
+    pub fn pick(&mut self, look: &Look, x: f32, y: f32) -> Option<Pick> {
+        let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let rgb = self.below(look, look.layers.len());
+        let noise = layers::colour_noise(rgb, w, h, scale);
+        let at = |v: f32, n: usize| ((v.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
+        let (x, y) = (at(x, w), at(y, h));
+        Some(pick::read((w.max(h) / 280).max(1) as isize, noise, |dx, dy| {
+            let (x, y) = (x.checked_add_signed(dx).filter(|x| *x < w)?, y.checked_add_signed(dy).filter(|y| *y < h)?);
+            Some([0, 1, 2].map(|c| rgb[c][y * w + x]))
+        }))
     }
 
     /// Average colour that a layer receives around a position. The position goes from 0 to 1 over
-    /// the picture before turn and crop.
+    /// the picture before turns and crop.
     pub fn sample(&mut self, look: &Look, layer: usize, x: f32, y: f32) -> [f32; 3] {
         let (w, h) = (self.edit.width, self.edit.height);
         if w == 0 || h == 0 {

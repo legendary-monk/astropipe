@@ -59,13 +59,27 @@ A steep stretch makes colours pale. The switch "Keep the colours" holds them, an
 
 Nothing is invented: there is no generative AI. Two tools are decoration and say so: the star spikes layer draws rays, and star glow adds halos.
 
+### Tools on the picture
+
+Three tools stand at the left. Two fingers always move and zoom the picture, and a short tap with two fingers is "Undo".
+
+| Tool | How it works |
+|---|---|
+| Crop | Drag a corner or an edge, or drag inside to move the frame. "Straighten" turns the picture by up to 15 degrees, and the frame gets smaller so that no black corner is left. The crop removes nothing: open the tool again to change it |
+| Pick colour | Tap a colour. Its sliders open at once: saturation, brightness and hue change this colour and colours like it. "Range" and "Soft edge" say how many similar hues change too, and "Show selection" shows them |
+| Paint area | Paint with the brush or draw with the lasso, then move the sliders. Only the painted area changes |
+
+Each picked colour and each painted area is a layer, so you can change or delete it later. A place in the sky with too little colour cannot be told from its neighbours. The app then offers "Make this area neutral", which takes the false colour out of the dim sky and leaves the nebula alone. Stronger colours and more brightness start above the colour noise of the sky, so the sky of a clean picture gets no grain. When the picture is noisy, the app says so: reduce the noise first, then pick the colour again.
+
+The brightness of a picked colour stays the same while you change its saturation or hue. The app measures it as luminance after ITU-R BT.709, and compares colours in OKLCh by Björn Ottosson.
+
 ### Layers
 
 Each pass is a layer. A layer changes the picture below it and stays open to change. It has a strength, a blend mode and a mask. The mask acts on everything, stars, bright stars, nebulae, empty sky or bright areas. You can also paint it with a brush or draw it with the lasso.
 
 | Group | Layers |
 |---|---|
-| Light and colour | Levels, curves, hyperbolic, colour, channel mixer, single colour |
+| Light and colour | Levels, curves, hyperbolic, colour, picked colour, channel mixer, single colour |
 | Clean | Gradient removal, noise and colour blotches, banding, blue halos |
 | Nebula | Nebula (lifts, sharpens and colours it without the stars), bright core |
 | Shape | Sharpen or soften, stars (size, light, colour), star spikes |

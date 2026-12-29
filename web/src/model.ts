@@ -26,6 +26,8 @@ function modern({ levels, ...look }: Partial<Look> & { levels?: Levels[] }): Par
   return { ...look, layers: [layer({ kind: "levels", points: levels, out: [0, 1] }), ...(look.layers ?? [])] };
 }
 
+const short = (label: string) => label.split(":")[0]!;
+
 export class Model {
   look: Look;
   steps: Step[];
@@ -120,6 +122,17 @@ export class Model {
   get canRedo(): boolean {
     const d = this.draft;
     return this.now < this.steps.length - 1 || (!!d && d.pos < d.trail.length - 1);
+  }
+
+  /** Short name of the change that "Undo" takes back. */
+  get undoes(): string {
+    const d = this.draft;
+    return d && d.pos > 0 ? d.layer.name : this.now > 0 ? short(this.steps[this.now]!.label) : "";
+  }
+
+  get redoes(): string {
+    const d = this.draft, next = this.steps[this.now + 1];
+    return d && d.pos < d.trail.length - 1 ? d.layer.name : next ? short(next.label) : "";
   }
 
   /** Goes one step back or forward, first inside the draft. Returns what happened. */

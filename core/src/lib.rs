@@ -22,6 +22,7 @@ pub mod moves;
 pub mod noise;
 mod own;
 mod par;
+pub mod pick;
 pub mod raster;
 pub mod register;
 mod rounding;
