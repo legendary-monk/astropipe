@@ -48,7 +48,7 @@ Where we are not ahead:
 - Milky Way: our stars are 3.29 pixels wide in the centre, those of Sequator 3.14. The step "Sharpen" came later and is not measured on these photos.
 - M13: Siril is equal when it gets the same 37 photos. Our lead comes from the automatic choice of photos.
 - Finishing takes 10 to 15 seconds of the first three times. It is faster now with synthetic photos, and not measured again on these.
-- The settings for landscapes were tuned on the first two scenes. There is no real phone session.
+- The settings for landscapes were tuned on the first two scenes. Landscapes have no real phone session.
 
 ### Telescope photos
 
@@ -63,17 +63,38 @@ Raw photos of a Celestron Origin (Tom Davenport, CC BY 4.0): [M42](https://doi.o
 
 The app follows places of the sky through up to 40 photos and measures which share of the round shape stays with the sensor.
 
-| Share | Action |
+| Share after two times its error is subtracted | Action |
 |---|---|
-| At least 0.7, also after two times its error is subtracted | Correct the shading |
+| At least 0.7, or 0.6 with a wide lens (focal length below 1.5 picture widths) | Correct the shading |
 | Lower | No correction |
-| Error above 0.15, so the movement is too small to tell | Correct only wide lenses (focal length below 1.5 picture widths, movement above 1 % of the width) |
+| Error above 0.15, so the movement is too small to tell | Correct only a wide lens with shading above 20 %, when the sky moved more than 1 % of the width |
 
-Shading alone gives 0.81 to 1.03 in synthetic scenes. M42 and M27 give -0.05 to 0.04. Glow above the core of M42 against the right edge, in percent of the sky: -17.2 before, +0.5 after, Siril +0.7.
+The test starts at 20 % of the sky level, and at 4 % with a wide lens. Phones correct most of the shading with a map in the DNG file, but 15 to 25 % can stay. After the stretch, this rest was a bright disc in the middle of the picture.
+
+A wide lens uses the measured rings, because a smooth shape left rings of its own. A telescope uses a smooth shape, which leaves a nebula in the centre.
+
+Shading alone gives 0.81 to 1.03 in synthetic scenes and 0.71 to 1.10 on real phone photos. M42 and M27 give -0.05 to 0.04. Glow above the core of M42 against the right edge, in percent of the sky: -17.2 before, +0.5 after, Siril +0.7.
+
+Real phone photos on a tripod: Shantanu Parmar, [MobilTelesco](https://zenodo.org/records/15846941), CC BY 4.0, 25 photos of 20 or 30 seconds in each session. "Rings" is the largest difference between rings of sky around the centre of the finished picture, in steps of 255. "Uneven" is the part of the sky that is more than 12 steps away from its typical value.
+
+| Session | Rings before | Rings after | Uneven before | Uneven after |
+|---|---|---|---|---|
+| 4 January | 87 | **3** | 35 % | **0 %** |
+| 17 January | 73 | **2** | 41 % | **6 %** |
+| 27 February | 54 | **12** | 49 % | **16 %** |
+| 3 March, lamp in the picture | 24 | **10** | 30 % | **18 %** |
+| 4 March, lamp at the edge | 7 | **5** | 30 % | **18 %** |
+| 10 March | 19 | **4** | 2 % | 2 % |
+| 16 March, lamp at the edge | **13** | 21 | 24 % | **21 %** |
+
+The stacks of M42 (130 photos) and M13 (45 photos) are the same as before, byte for byte.
 
 Limits:
 
-- **Not tested on real wide-lens photos.** The three tripod sessions above were measured before this change.
+- The phone photos come from one phone and show no bright Milky Way. The limits 0.04 and 0.6 were chosen with these photos.
+- Light from a lamp at the edge of the picture stays. In the session of 16 March, the rings differ more than before for this reason.
+- With only 5 photos, a disc can stay.
+- The linear stack (FITS) keeps a part of the dark corners. The movement cannot separate it from sky glow, and the background removal of the editor takes it away.
 - A telescope that follows the sky exactly, without flats, keeps its dark corners. Flats correct this.
 - Strong shading together with a large nebula gets no correction. Flats correct this too.
 
