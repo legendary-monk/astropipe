@@ -383,6 +383,41 @@ fn town_light_goes_and_the_milky_way_stays() {
     }
 }
 
+/// A phone records a dark sky as few whole numbers with little noise between them. The shading and the light of a town
+/// must go all the same.
+#[test]
+fn coarse_values_of_a_phone_give_an_even_sky() {
+    for noise in [0.35, 0.8, 1.1] {
+        let mut scene = Scene::phone(1200, 900, 1000, 53);
+        (scene.exposure_s, scene.interval_s, scene.satellite_rate, scene.gradient) = (20.0, 62.0, 0.0, 0.1);
+        (scene.sky, scene.town, scene.shading) = ([9.0, 19.0, 12.0], [9.0, 7.0, 2.5], [0.4, 0.36, 0.33]);
+        (scene.gain, scene.read_noise, scene.fixed_pattern) = (0.012 * noise, 0.85 * noise, 0.05);
+        let s = stack(&scene, 25, Options::default());
+        assert_eq!(s.plan.accepted(), 25);
+        let p = astro_core::edit::Edit::new(s.linear).develop(&Default::default());
+        // Typical value of blocks of 60 pixels, as in a picture of 8 bits.
+        let mut far = Vec::new();
+        for c in 0..3 {
+            let block = |x0: usize, y0: usize| {
+                let mut v: Vec<u16> =
+                    (0..3600).map(|i| p.rgb[((y0 + i / 60) * p.width + x0 + i % 60) * 3 + c]).collect();
+                v.sort();
+                v[1440] as f32 / 257.0
+            };
+            let places = (0..p.height / 60).flat_map(|y| (0..p.width / 60).map(move |x| (x * 60, y * 60)));
+            let blocks: Vec<f32> = places.map(|(x, y)| block(x, y)).collect();
+            let mut sorted = blocks.clone();
+            sorted.sort_by(f32::total_cmp);
+            far.extend(blocks.iter().map(|v| (v - sorted[sorted.len() / 2]).abs()));
+        }
+        far.sort_by(f32::total_cmp);
+        let (most, worst) = (far[far.len() * 95 / 100], far[far.len() - 1]);
+        println!("noise {noise}: 95 % of the blocks within {most:.1} steps, worst {worst:.1}");
+        // Before, with a noise of 0.35: 19 and 124.
+        assert!(most < 12.0 && worst < 25.0);
+    }
+}
+
 /// Typical distance of the stack from the exact scene, in sensor units, for some pixels.
 fn error(scene: &Scene, s: &Session, truth: &[f32], wanted: impl Fn(usize, usize) -> bool) -> f32 {
     let (l, w) = (&s.linear, scene.width);

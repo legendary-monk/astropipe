@@ -10,7 +10,7 @@ use crate::geometry::*;
 use crate::landscape::{ground, still};
 use crate::noise::Noise;
 use crate::raster::Raster;
-use crate::rounding::Rounding;
+use crate::rounding::{Rounding, local_step};
 use crate::session::Size;
 use crate::skymap::{SkyMap, camera_background, certainty};
 use crate::stack::CLIP;
@@ -112,8 +112,18 @@ impl Plan {
 
     /// The photos have little noise between their whole numbers, as smoothed photos of a phone do.
     pub fn rounded(&self) -> bool {
-        let step = self.source.meta.step();
-        self.frames[self.standard].as_ref().is_ok_and(|p| p.noise.iter().any(|n| *n < 1.5 * step))
+        /// In sensor steps. With more noise, the average of many photos has less than 1.2 % of a step of rounding error.
+        /// This noise holds that of the rounding itself, 0.29 steps.
+        const ROUNDED: f64 = 0.5;
+        // The gain for the lens shading stretches the steps too. The noise is that of a typical place in the photo.
+        const PLACES: usize = 12;
+        let at = |i: usize| (i as f64 + 0.5) / PLACES as f64 * 2.0 - 1.0;
+        let step = |c: usize| {
+            let steps = (0..PLACES * PLACES)
+                .map(|i| local_step(&self.source, c, at(i % PLACES), at(i / PLACES), self.width, self.height) as f32);
+            median(&mut steps.collect::<Vec<_>>()) as f64
+        };
+        self.frames[self.standard].as_ref().is_ok_and(|p| (0..3).any(|c| (p.noise[c] as f64) < ROUNDED * step(c)))
     }
 
     pub fn accepted(&self) -> usize {
@@ -344,7 +354,7 @@ impl Plan {
             map
         };
         let strength = (0..3).map(strength).fold(0.0, f32::max);
-        let wide = !self.rounded() && self.camera.f < vignette::WIDE * w as f64;
+        let wide = self.camera.f < vignette::WIDE * w as f64;
         /// More frames make the result no better, only slower.
         const ENOUGH: usize = 40;
         let mut frames: Vec<(&Placement, &SkyMap)> =
@@ -366,17 +376,33 @@ impl Plan {
             // Rounding makes weak rings, and those do belong to the camera.
             camera_sky = nothing(camera_sky);
         }
+        // The rounding error depends on the level, and the level on the rounding error.
+        let fit = |camera_sky: &SkyMap, p: &Placement, map: &SkyMap| {
+            let mut gradient = map.gradient(camera_sky, w, h, p.noise);
+            for _ in 0..2 {
+                let fixed = rounding.background(camera_sky, &gradient, &self.source, w, h);
+                gradient = map.gradient(&fixed, w, h, p.noise);
+            }
+            gradient
+        };
         if glow && wide {
-            camera_sky = session.glow(&camera_sky).unwrap_or(camera_sky);
+            // The rounding error stays with the sensor too, but it changes with the level of each photo.
+            let exact = |(p, map): &(&Placement, &SkyMap)| {
+                let fixed = rounding.background(&camera_sky, &fit(&camera_sky, p, map), &self.source, w, h);
+                let mut out = (*map).clone();
+                for (c, layer) in out.layers.iter_mut().enumerate() {
+                    let error = fixed.layers[c].iter().zip(&camera_sky.layers[c]).map(|(a, b)| a - b);
+                    layer.iter_mut().zip(error).for_each(|(v, e)| *v -= e);
+                }
+                out
+            };
+            let exact: Vec<SkyMap> = session.frames.iter().map(exact).collect();
+            let frames = session.frames.iter().map(|f| f.0).zip(&exact).collect();
+            camera_sky = vignette::Session { frames, ..session }.glow(&camera_sky).unwrap_or(camera_sky);
         }
         for (p, map) in self.frames.iter_mut().zip(maps) {
             if let (Ok(p), Some(map)) = (p, map) {
-                // The rounding error depends on the level, and the level on the rounding error.
-                p.gradient = map.gradient(&camera_sky, w, h, p.noise);
-                for _ in 0..2 {
-                    let fixed = rounding.background(&camera_sky, &p.gradient, &self.source, w, h);
-                    p.gradient = map.gradient(&fixed, w, h, p.noise);
-                }
+                p.gradient = fit(&camera_sky, p, map);
             }
         }
         (self.camera_sky, self.rounding) = (camera_sky, rounding);

@@ -48,7 +48,7 @@ impl Session<'_> {
         let found = on_sensor(&seen, 3 * self.frames.len(), &part, 0.0, true).map(|([share], [error])| (share, error));
         let w = self.width as f64;
         let wide = self.camera.f < WIDE * w;
-        let least = if wide && !self.rounded { WIDE_LENS } else { LENS };
+        let least = if wide { WIDE_LENS } else { LENS };
         match found.filter(|f| f.1 < UNSURE) {
             None => (self.strong && wide && self.drift as f64 > ENOUGH * w).then(|| round.clone()),
             Some((share, error)) if share - 2.0 * error < least => None,
