@@ -148,6 +148,24 @@ struct Lens {
 
 impl Lens {
     fn fit(v: &[f32], places: &[(f64, f64)], w: usize, h: usize, noise: f64) -> Self {
+        /// Under a dark sky, strong lens shading leaves 0.2 to 0.7 of the error that the plain sum leaves. Light of a
+        /// town or a weak rest of the shading gives 0.9 to 1.4, and there the shaded model would follow that light.
+        const CLEAR: f64 = 0.8;
+        // Lens shading multiplies the gradient. This needs a sky clearly above black.
+        let level = median(&mut v.to_vec()) as f64 / noise;
+        if level > 10.0 {
+            return Self::fit_with(true, v, places, w, h, noise);
+        }
+        let plain = Self::fit_with(false, v, places, w, h, noise);
+        if level <= 6.0 {
+            return plain;
+        }
+        let shaded = Self::fit_with(true, v, places, w, h, noise);
+        let left = |lens: &Lens| v.iter().zip(&lens.total).map(|(v, t)| (*v as f64 - t).abs()).sum::<f64>();
+        if left(&shaded) < CLEAR * left(&plain) { shaded } else { plain }
+    }
+
+    fn fit_with(shaded: bool, v: &[f32], places: &[(f64, f64)], w: usize, h: usize, noise: f64) -> Self {
         let radius = |i: usize| (places[i].0 * w as f64).hypot(places[i].1 * h as f64) / (w as f64).hypot(h as f64);
         let fit = |level: &dyn Fn(usize) -> f64| {
             let tiles: Vec<_> = places.iter().enumerate().map(|(i, p)| (p.0, p.1, level(i))).collect();
@@ -155,9 +173,8 @@ impl Lens {
         };
         let mut fixed = vec![0f64; v.len()];
 
-        // Lens shading multiplies the gradient. This needs a sky clearly above black.
-        let floor = 0.1 * median(&mut v.to_vec()) as f64;
-        if floor > noise {
+        if shaded {
+            let floor = 0.1 * median(&mut v.to_vec()) as f64;
             let mut pass = vec![1f64; v.len()];
             for _ in 0..6 {
                 let sky = fit(&|i| v[i] as f64 / pass[i]);
