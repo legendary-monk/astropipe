@@ -79,15 +79,32 @@ struct Mesh {
 /// Below this many sensor steps, the median distance of whole numbers is too coarse for the noise.
 const COARSE: f32 = 5.0;
 
-/// Noise from the distances of whole numbers to their median. A plain median of the distances is a whole number too: the
-/// noise would jump from 0 to 1.5 steps. So each number counts as spread evenly over its step.
-fn whole_spread(distances: &[f32], step: f32) -> Option<f32> {
-    if step <= 0.0 || distances.is_empty() {
+/// Noise of whole numbers around their median `mid`. A plain median of the distances is a whole number too: the noise
+/// would jump from 0 to 1.5 steps. So each number counts as spread evenly over its step.
+fn whole_spread(values: &[f32], mid: f32, step: f32) -> Option<f32> {
+    /// Share of the values in two neighbours that tells the noise directly.
+    const TWO: f32 = 0.9;
+    if step <= 0.0 || values.is_empty() {
         return None;
     }
-    let mut count = [0usize; 16];
-    distances.iter().for_each(|d| count[((d / step).round() as usize).min(15)] += 1);
-    let half = distances.len() as f32 / 2.0;
+    let all = values.len() as f32;
+    let (mut count, mut beside) = ([0usize; 16], [0usize; 2]);
+    for v in values {
+        let d = ((v - mid) / step).round();
+        count[(d.abs() as usize).min(15)] += 1;
+        if d.abs() == 1.0 {
+            beside[(d > 0.0) as usize] += 1;
+        }
+    }
+    // With little noise, nearly all values are one of two numbers. Their variance shows the noise, also when the level
+    // is halfway between them.
+    let [same, down, up] = [count[0], beside[0], beside[1]].map(|n| n as f32);
+    if same + down.max(up) > TWO * all {
+        let near = same + down + up;
+        let mean = (up - down) / near;
+        return Some(((up + down) / near - mean * mean).sqrt() * step);
+    }
+    let half = all / 2.0;
     let mut below = 0.0;
     for (k, n) in count.iter().enumerate() {
         let n = *n as f32;
@@ -147,7 +164,7 @@ impl Mesh {
                     }
                     mesh.sky[c].push(if n > 0.0 { (sum / n) as f32 } else { mid });
                     // Rounding alone gives this noise, even when the values are all equal.
-                    let noise = match whole_spread(&spare, step) {
+                    let noise = match whole_spread(b, mid, step) {
                         Some(s) if spread < COARSE * step => s.max(step / 12f32.sqrt()),
                         _ => (spread * spread + step * step / 12.0).sqrt(),
                     };
@@ -401,7 +418,7 @@ mod tests {
 
     #[test]
     fn measures_the_noise_of_whole_numbers() {
-        for noise in [0.8, 1.0, 1.3, 2.0, 4.0] {
+        for noise in [0.35, 0.4, 0.5, 0.6, 0.8, 1.0, 1.3, 2.0, 4.0] {
             for level in [7.0, 7.25, 7.5] {
                 // Even steps through the normal distribution.
                 let share = |v: f64| 1.0 / (1.0 + (-1.5976 * v - 0.07056 * v.powi(3)).exp());
@@ -413,8 +430,7 @@ mod tests {
                     values.push((level + noise * at).round() as f32);
                 }
                 let mid = median(&mut values.clone());
-                let distances: Vec<f32> = values.iter().map(|v| (v - mid).abs()).collect();
-                let (found, real) = (whole_spread(&distances, 1.0).unwrap(), (noise * noise + 1.0 / 12.0).sqrt());
+                let (found, real) = (whole_spread(&values, mid, 1.0).unwrap(), (noise * noise + 1.0 / 12.0).sqrt());
                 println!("noise {noise}, level {level}: {found:.2}, with rounding {real:.2}");
                 // Worst halfway between two numbers: 25 % too high at 0.8. A plain median gives 1.48 there, 74 % too high.
                 assert!((found / real as f32 - 1.0).abs() < 0.3);

@@ -140,7 +140,7 @@ Limits:
 
 A phone records a dark sky as few whole numbers. In 10 bit files, the noise is often only about one sensor step. Three rules did not work there, so stacks without flats kept a dark centre, a bright ring and coloured patches:
 
-1. **Noise.** The app takes the noise from the median distance to the typical value. This distance is a whole number too, so a noise of 0.8 steps was measured as 0.3 or 1.5. Each number now counts as spread evenly over its step (`whole_spread` in `core/src/analyse.rs`). This applies below 5 steps of noise.
+1. **Noise.** The app takes the noise from the median distance to the typical value. This distance is a whole number too, so a noise of 0.8 steps was measured as 0.3 or 1.5. Each number now counts as spread evenly over its step (`whole_spread` in `core/src/analyse.rs`). When nearly all values are one of two numbers, their variance gives the noise. This applies below 5 steps of noise.
 2. **Rounded photos.** With little noise, the average of many photos stays near the closest whole number. Such photos did not get the shading rule for wide lenses, nor the step for the light of a town. They get both now. The rounding error is subtracted before the light of the town is measured, because it stays with the sensor too.
 3. **Dark sky.** The model "the lens multiplies the sky" needs a sky clearly above black. Between 6 and 10 times the noise, the app now uses it only when it leaves less than 0.8 of the error of a plain sum.
 
@@ -149,15 +149,15 @@ The first 13 photos of eight phone sessions, without flats. "Coarser" means that
 | Session | 1.5 times coarser, before | After | 3 times coarser, before | After |
 |---|---|---|---|---|
 | 4 January | 0.1 % | 0.0 % | 0.0 % | 0.0 % |
-| 15 January | 1.5 % | **0.4 %** | 4.3 % | **0.0 %** |
+| 15 January | 1.5 % | **0.5 %** | 4.3 % | **0.0 %** |
 | 17 January | 5.1 % | **0.0 %** | 0.0 % | 0.0 % |
 | 22 January | 9.9 % | **0.2 %** | 0.6 % | **0.0 %** |
-| 27 February | 9.0 % | **0.4 %** | 40.2 % | **0.1 %** |
-| 4 March, lamp at the edge | 21.9 % | **8.6 %** | 10.0 % | **2.4 %** |
+| 27 February | 9.0 % | **0.3 %** | 40.2 % | **0.1 %** |
+| 4 March, lamp at the edge | 21.9 % | **9.1 %** | 10.0 % | **1.4 %** |
 | 10 March | 3.5 % | **0.0 %** | 0.4 % | **0.0 %** |
-| 16 March, lamp at the edge | 35.7 % | **8.9 %** | 34.6 % | **1.0 %** |
+| 16 March, lamp at the edge | 35.7 % | **9.4 %** | 34.6 % | **1.1 %** |
 
-The original files of this phone, 25 photos: six sessions change by less than 1 %. The four sessions with a lamp, the Moon or cloud become slightly worse: 4 March 1.1 to 2.7 %, 16 March 2.1 to 3.8 %, 17 March 7.6 to 9.7 %, 3 March 7.5 to 11.3 %. In the last one, a pink patch below the Moon is stronger. Stars have the same length. M42 and M13 are the same as before, byte for byte.
+The original files of this phone, 25 photos: six sessions change by less than 1 %. The four sessions with a lamp, the Moon or cloud become slightly worse: 4 March 1.1 to 2.7 %, 16 March 2.1 to 3.8 %, 17 March 7.6 to 9.7 %, 3 March 7.5 to 11.2 %. In the last one, a pink patch below the Moon is stronger. Stars have the same length. M42 and M13 are the same as before, byte for byte.
 
 Limits: all photos come from one phone, and the coarser values are a copy of the effect, not another phone.
 
