@@ -15,6 +15,8 @@ use crate::geometry::{Camera, V3, dot, unit};
 pub struct Hints {
     /// Focal length as a part of the picture diagonal.
     pub focal: Option<f64>,
+    /// Focal length in millimetres, for a real lens with a known aperture. Phones often give only this.
+    pub lens: Option<f64>,
     /// Right ascension and declination of the middle in degrees.
     pub near: Option<[f64; 2]>,
     /// Capture time, as the file writes it.
@@ -223,7 +225,10 @@ fn exif(b: &[u8]) -> Option<Hints> {
         Some(focal * dots / w.hypot(h)).filter(positive)
     };
     let time = tiff.text(more, 0x9003).or_else(|| tiff.text(first, 0x0132));
-    Some(Hints { focal: film.or_else(sensor), time, ..Hints::default() })
+    // A camera without a lens, such as one on a telescope, can write a focal length, but no aperture.
+    let open = tiff.number(more, 0x829d).filter(positive);
+    let lens = open.and_then(|_| tiff.number(more, 0x920a).or_else(|| tiff.number(more, 0xa405))).filter(positive);
+    Some(Hints { focal: film.or_else(sensor), lens, time, ..Hints::default() })
 }
 
 // ------------------------------------------------------------------------------------ FITS
@@ -260,6 +265,7 @@ fn fits(b: &[u8]) -> Hints {
     let near = solved.as_ref().map(|s| (s.ra, s.dec)).or(near);
     Hints {
         focal: focal.map(|(f, p)| f * 1000.0 / p / w.hypot(h)),
+        lens: number("FOCALLEN").filter(|f| *f > 0.0),
         near: near.filter(|n| (0.0..=360.0).contains(&n.0) && n.1.abs() <= 90.0).map(|(a, d)| [a, d]),
         time: cards.get("DATE-OBS").cloned(),
         solved,
@@ -335,7 +341,27 @@ mod tests {
         assert!((ra - 83.822).abs() < 0.001 && (dec + 5.3911).abs() < 0.001);
         assert!((h.focal.unwrap() - 132_978.7 / 3605.55).abs() < 0.01);
         assert_eq!(h.time.as_deref(), Some("2024-01-10T20:00:00"));
-        assert_eq!(h.solved, None);
+        assert_eq!((h.solved, h.lens), (None, Some(500.0)));
+    }
+
+    #[test]
+    fn a_focal_length_without_an_aperture_is_no_lens() {
+        // Two numbers in the EXIF part: the aperture, and the focal length of a phone.
+        let photo = |aperture: u32| {
+            let mut b = b"II*\0".to_vec();
+            let long = |b: &mut Vec<u8>, v: &[u32]| v.iter().for_each(|v| b.extend(v.to_le_bytes()));
+            long(&mut b, &[8]);
+            b.extend(2u16.to_le_bytes());
+            for (tag, place) in [(0x829d_u16, 38), (0x920a, 46)] {
+                b.extend(tag.to_le_bytes());
+                b.extend(5u16.to_le_bytes());
+                long(&mut b, &[1, place]);
+            }
+            long(&mut b, &[0, aperture, 10, 484, 100]);
+            Hints::read(&b)
+        };
+        assert_eq!(photo(18).lens, Some(4.84));
+        assert_eq!(photo(0).lens, None);
     }
 
     #[test]
