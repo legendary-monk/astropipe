@@ -80,6 +80,21 @@ fn a_central_nebula_is_not_a_lens() {
     assert!(!Edit::new(raw).trusts_flat());
 }
 
+/// A small nebula in the light of a real lens. The correction would cut a hole into it.
+#[test]
+fn a_small_nebula_is_not_a_lens() {
+    let mut raw = import::open(frame_dng(&dark_corners(), 0)).unwrap();
+    let (w, h) = (raw.width, raw.height);
+    let far = (w as f32).hypot(h as f32) / 2.0;
+    for p in raw.rgb.iter_mut() {
+        for (i, v) in p.iter_mut().enumerate() {
+            let r = ((i % w) as f32 - w as f32 / 2.0).hypot((i / w) as f32 - h as f32 / 2.0) / far;
+            *v = (0.05 + 0.02 * (-(r / 0.2).powi(2)).exp()) * (1.0 - 0.3 * r * r) + (i * 7919 % 101) as f32 * 1e-6;
+        }
+    }
+    assert!(!Edit::new(raw).trusts_flat());
+}
+
 /// A stack of this app has its sky near zero. The share of light that the lens takes is gone with it.
 #[test]
 fn a_stack_without_sky_level_has_no_corner_repair() {

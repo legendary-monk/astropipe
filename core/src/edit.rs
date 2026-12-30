@@ -1197,11 +1197,19 @@ fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32 + Sync, w: usize, h: u
     // Places behind a landscape have no noise.
     let mut typical: Vec<f32> = (0..w * h).step_by(17).map(&noise).filter(|v| *v > 0.0).collect();
     let typical = median(&mut typical).max(1e-12);
+    let (mut finer, mut fall) = (0f32, 0f32);
     for scale in 0..SCALES {
         blur(&smooth, &mut next, &mut line, w, h, 1 << scale);
         // Measured noise of this scale. Covers any correlation between pixels.
         let sample = |i: usize| (noise(i * 13) > 0.0).then(|| (smooth[i * 13] - next[i * 13]).abs());
-        let level = median_of((w * h).div_ceil(13), sample) * 1.4826 / typical;
+        let mut level = median_of((w * h).div_ceil(13), sample) * 1.4826 / typical;
+        // Grain falls to half from scale to scale. Wide spots of grain fall more slowly at first, but the
+        // fall never slows down again. What stands above it is the light of nebulae.
+        if scale > 1 {
+            level = level.min(finer * fall.max(0.5));
+        }
+        fall = level / finer.max(1e-12);
+        finer = level;
         let mut power = Vec::new();
         if scale < 2 {
             let mut own = vec![0f32; w * h];
@@ -2063,6 +2071,22 @@ mod tests {
         let points = [0.1, 0.25, 0.9];
         assert_eq!((level(0.05, points), level(0.95, points)), (0.0, 1.0));
         assert!((level(0.1 + 0.25 * 0.8, points) - 0.5).abs() < 1e-5);
+    }
+
+    /// In a picture full of nebulae, their light must not count as noise.
+    #[test]
+    fn noise_reduction_keeps_wide_nebulae() {
+        let (w, h) = (512usize, 512usize);
+        let mut rng = astro_synth::rng::Rng::new(3);
+        let wave = |x: usize, y: usize| 0.6 * ((x as f32 / 9.0).sin() + (y as f32 / 9.0).sin());
+        let light: Vec<f32> = (0..w * h).map(|i| wave(i % w, i / w)).collect();
+        let mut plane: Vec<f32> = light.iter().map(|l| l + rng.normal() as f32).collect();
+        shrink(&mut plane, |_| 1.0, w, h, 2.25, 0.65);
+        let mean = |f: &dyn Fn(usize) -> f32| (0..w * h).map(f).sum::<f32>() / (w * h) as f32;
+        let kept = mean(&|i| plane[i] * light[i]) / mean(&|i| light[i] * light[i]);
+        let left = mean(&|i| (plane[i] - light[i]).powi(2)).sqrt();
+        println!("light kept {kept:.3}, error {left:.3} of the noise");
+        assert!(kept > 0.7 && left < 0.25);
     }
 
     #[test]

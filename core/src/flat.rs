@@ -51,11 +51,12 @@ impl Flat {
 
     /// The loss looks like that of a lens. A lens loses more and more light up to the corners. Next
     /// to a large nebula in the centre, the outer half is even instead. And no lens loses almost all
-    /// light: then the light in the centre is a nebula, and the sky was removed before.
+    /// light: then the light in the centre is a nebula, and the sky was removed before. Near the centre a lens
+    /// loses little: a step there is a small nebula, which the correction would remove.
     pub fn is_lens(&self) -> bool {
         (0..3).all(|c| {
             let loss = |r: f64| 1.0 - self.0[c].at(r) / self.1[c];
-            (0.03..0.88).contains(&loss(0.95)) && loss(0.5) < 0.82 * loss(0.95)
+            (0.03..0.88).contains(&loss(0.95)) && loss(0.5) < 0.82 * loss(0.95) && loss(0.3) < 0.4 * loss(0.95)
         })
     }
 
