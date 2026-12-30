@@ -139,7 +139,8 @@ impl Session<'_> {
                     continue;
                 }
                 let at = [2.0 * x / w - 1.0, 2.0 * y / h - 1.0];
-                let scale = p.scale as f64 * p.veil.at(at[0], at[1]).exp();
+                // Not the cloud of a part: it dims the stars, but the sky behind the lens stays about as bright.
+                let scale = p.scale as f64;
                 for (n, c) in colours.clone().enumerate() {
                     let unit = self.noise[c].max(1e-9) as f64;
                     seen.push(Seen {
@@ -206,5 +207,68 @@ impl Session<'_> {
 
     fn typical(&self, c: usize, i: usize) -> f32 {
         crate::analyse::median(&mut self.frames.iter().map(|f| f.1.layers[c][i]).collect::<Vec<_>>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::{Pose, rotation};
+
+    /// Cloud takes the light of the stars, but the sky stays as bright. The shading of the lens must not count as a
+    /// part of the sky because of this. That left a red disc in a real session with cloud on one side.
+    #[test]
+    fn cloud_hides_no_shading_and_gets_no_extreme_weight() {
+        const FRAMES: usize = 25;
+        let (width, height, cell) = (4096, 3072, 128);
+        let camera = Camera { f: 3072.0, cx: 2047.5, cy: 1535.5, k1: 0.0, k2: 0.0, k3: 0.0, k4: 0.0, k5: 0.0 };
+        let (cols, rows) = (width / cell, height / cell);
+        let empty = SkyMap { cell, cols, rows, layers: [0; 3].map(|_| vec![0.0; cols * rows]) };
+        let map = |level: &dyn Fn(f64, f64) -> f64| {
+            let mut map = empty.clone();
+            for i in 0..cols * rows {
+                let (x, y) = empty.centre(i, width, height);
+                map.layers.iter_mut().for_each(|l| l[i] = level(x, y) as f32);
+            }
+            map
+        };
+        let round = |x: f64, y: f64| -0.01 * (0.64 * x * x + 0.36 * y * y).powi(2);
+        let frame = |k: usize| {
+            let t = k as f64;
+            // Cloud that moves slowly from the edges to the centre.
+            let side = ((t - 12.0) / 6.0).tanh();
+            let cloud = |x: f64, y: f64| side * (x * x + y * y - 0.5);
+            let grid = (0..25).map(|i| ((i % 5) as f64 / 2.0 - 1.0, (i / 5) as f64 / 2.0 - 1.0));
+            let points: Vec<_> = grid.map(|(x, y)| (x, y, cloud(x, y))).collect();
+            let place = Placement {
+                pose: Pose { r: rotation([0.0, 0.0045 * (t - 12.0), 0.001 * (t - 12.0)]), shift: [0.0; 2] },
+                scale: 1.0,
+                weight: 1.0,
+                error: 0.2,
+                noise: [1e-3; 3],
+                gradient: Default::default(),
+                veil: Surface::fit_points(&points, 1e-3),
+                grain: Default::default(),
+                exposure: 1.0,
+            };
+            (place, map(&|x, y| 0.03 + 0.002 * x * (0.3 * t).cos() + round(x, y)))
+        };
+        let frames: Vec<_> = (0..FRAMES).map(frame).collect();
+        let session = Session {
+            width,
+            height,
+            camera: &camera,
+            drift: 330.0,
+            rounded: false,
+            frames: frames.iter().map(|f| (&f.0, &f.1)).collect(),
+            noise: [1e-3; 3],
+            strong: false,
+        };
+        assert!(session.shading(&map(&round)).is_some());
+        // Behind thick cloud there are no stars, so the fit is free there. One corner must not get all the weight, or
+        // the stack is cut to it.
+        let mut place = frames[0].0.clone();
+        place.veil = Surface::fit_points(&[(-1.0, 0.0, 0.0), (0.0, 0.0, -1.5), (0.5, 0.0, -2.2)], 1e-3);
+        assert!(place.veil.at(1.0, 0.0) < -2.0 && place.cloud(1.0, 0.0) > 0.36);
     }
 }

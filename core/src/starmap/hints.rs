@@ -113,6 +113,9 @@ impl Solved {
             cy: self.at[1] * w - 0.5,
             k1: 0.0,
             k2: 0.0,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
         };
         let [matched, tested] = self.checked;
         Solution {
