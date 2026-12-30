@@ -281,7 +281,16 @@ pub struct Solver<'a> {
 impl Solver<'_> {
     pub fn run(&self, known: &Known) -> Outcome {
         let mut tried = 0;
-        let lens = Camera { f: 1.0, cx: self.size[0] / 2.0 - 0.5, cy: self.size[1] / 2.0 - 0.5, k1: 0.0, k2: 0.0 };
+        let lens = Camera {
+            f: 1.0,
+            cx: self.size[0] / 2.0 - 0.5,
+            cy: self.size[1] / 2.0 - 0.5,
+            k1: 0.0,
+            k2: 0.0,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+        };
         if let Some(c) = known.camera {
             let found = self.scan(&[c], known, true, DEEPER, 2, &mut tried);
             if let Some(fit) = found {
@@ -319,7 +328,16 @@ impl Solver<'_> {
     /// when there is no answer.
     pub fn quick(&self) -> Option<Fit> {
         let diagonal = self.size[0].hypot(self.size[1]);
-        let lens = Camera { f: 1.0, cx: self.size[0] / 2.0 - 0.5, cy: self.size[1] / 2.0 - 0.5, k1: 0.0, k2: 0.0 };
+        let lens = Camera {
+            f: 1.0,
+            cx: self.size[0] / 2.0 - 0.5,
+            cy: self.size[1] / 2.0 - 0.5,
+            k1: 0.0,
+            k2: 0.0,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+        };
         // The normal lens of a phone comes first, then its neighbours in both directions.
         let first = 0.62 * diagonal;
         let mut lenses: Vec<Camera> = (-24..=60).map(|k| Camera { f: first * STEP.powi(k), ..lens }).collect();
@@ -601,6 +619,7 @@ impl Draft {
                 k2: c.k2 + x[5],
                 cx: c.cx + x[6] * scale,
                 cy: c.cy + x[7] * scale,
+                ..*c
             },
             ..*self
         }
@@ -610,7 +629,16 @@ impl Draft {
     fn fit(&mut self, pairs: &[(V3, [f64; 2])], size: [f64; 2], exact: Option<&Camera>, whole: bool) -> Option<f64> {
         let scale = (size[0] * size[1]).sqrt();
         // What is normal for a lens. Few stars cannot tell a distortion or a moved centre from a turn.
-        let start = Camera { f: self.camera.f, cx: size[0] / 2.0 - 0.5, cy: size[1] / 2.0 - 0.5, k1: 0.0, k2: 0.0 };
+        let start = Camera {
+            f: self.camera.f,
+            cx: size[0] / 2.0 - 0.5,
+            cy: size[1] / 2.0 - 0.5,
+            k1: 0.0,
+            k2: 0.0,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+        };
         let [bend, centre] = if whole && pairs.len() >= 25 { [1.0, 0.05] } else { [0.3, 0.003] };
         let mut rms = f64::INFINITY;
         let square = |c: &Camera| (size[0] * size[0] + size[1] * size[1]) / (4.0 * c.f * c.f);

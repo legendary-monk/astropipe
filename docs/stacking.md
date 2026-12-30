@@ -136,6 +136,33 @@ Limits:
 - A weak rest of the light can stay at the edge next to a lamp.
 - Landscapes keep the light above the horizon. Phone photos with smoothed (rounded) RAW data do not get this step.
 
+## Corner stars of a phone
+
+The lens of a phone bends the picture in waves: from the middle to the corner the scale falls, rises and falls again. A model with two distortion terms follows the inner part, where most stars are, and misses the corners by many pixels. Corner stars became lines.
+
+A wide lens (focal length below 1.5 picture widths) now gets five terms, but only when they lower the misfit by more than 10 %. With little movement or a simple lens, the model keeps two terms.
+
+Median length of the stars in the outer quarter of the picture, 25 photos per session, same phone photos as above. The stars of one photo have a length too, because the sky moves during the exposure.
+
+| Session | Before | After | Stars found before | Stars found after |
+|---|---|---|---|---|
+| 15 January 2024 | 8.8 px | **5.1 px** | 181 | **494** |
+| 17 January | 8.5 px | **5.4 px** | 62 | **138** |
+| 22 January | 6.5 px | **5.7 px** | 236 | **375** |
+
+A second measure with other detection limits, in nine sessions, gives stars that are at most 0.45 px longer than in one photo (before: up to 8.6 px).
+
+Limits: one phone model. The app finds the movement right, but the angle of the corner can still be 2.5 degrees wrong (41.8 instead of 39.3 on 17 January). Some corner stars of that session stay short lines.
+
+## Cloud over a part of the picture
+
+In the session of 17 March, cloud hid the stars on one side. Two faults followed:
+
+- **Cut to a strip.** The app measures cloud with the stars. Where it sees none, the fitted surface is free, and one edge got more than 100 times the weight of the rest. The stack was cut to 352 x 1168 pixels. The factor now has the limits 1/e and e, and the stack has 3984 x 3016 pixels.
+- **Red disc in the centre.** The test for lens shading scaled the sky light by the measured cloud. But cloud dims the stars, and the sky stays about as bright (it changed by less than 20 %). The test then saw no shading (share -0.07) and corrected nothing. Without the cloud factor the share is 0.77.
+
+Weak coloured patches stay at the top edge of this picture, because the cloud itself has light (8 % of the sky is uneven). Seven other sessions did not get worse.
+
 ## What we tested
 
 Depth is the total light of the faintest star that a perfect detector finds at 5 sigma. **Lower is better.** Scenes are synthetic with known truth: `cargo run --release -p astro-lab --example score`.
