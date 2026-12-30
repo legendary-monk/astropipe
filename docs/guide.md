@@ -49,7 +49,7 @@ A steep stretch makes colours pale. The switch "Keep the colours" holds them, an
 |---|---|
 | Light pollution removal | Fits the sky glow and ignores nebulae |
 | Dark corner repair | Learns the lens loss from the sky, without flat frames. It is on by itself only for a photo from a lens of 60 mm or shorter |
-| Colour | Balanced on the average star, not on grey objects |
+| Colour | Balanced on the stars, not on grey objects. In a wide picture the app finds the place on the sky and compares about 200 stars with their known colours. In a small field, or when the place stays unknown, the average star counts as white |
 | Faint detail | Curve that lifts nebulae and keeps star colours |
 | Histogram | Black point, midtone and white point per colour, on 32-bit values, with zoom into the shadows |
 | Nebula contrast, bright cores | Work between the stars, so stars get no dark rings |

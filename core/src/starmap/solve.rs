@@ -35,6 +35,8 @@ const TRIANGLES: usize = 600;
 /// refinement of a wide field stopped at stars next to the true ones, so other triangles get a chance.
 const FIRM: f64 = 0.0006;
 const AGAIN: usize = 12;
+/// Smallest field of [`Solver::quick`] in degrees.
+const WIDE: f64 = 12.0;
 /// Largest logarithm of the number of wrong answers that chance would give.
 const CERTAIN: f64 = -6.0;
 
@@ -290,7 +292,7 @@ impl Solver<'_> {
             k5: 0.0,
         };
         if let Some(c) = known.camera {
-            let found = self.scan(&[c], known, true, DEEPER, &mut tried);
+            let found = self.scan(&[c], known, true, DEEPER, 2, &mut tried);
             if let Some(fit) = found {
                 return Outcome::Found(Box::new(fit));
             }
@@ -311,10 +313,10 @@ impl Solver<'_> {
             // The main catalogue has about one star in a square degree.
             lenses.retain(|c| field(c, self.size).to_degrees() > 6.0);
         }
-        let mut fit = self.scan(&lenses, known, false, 1.0, &mut tried);
+        let mut fit = self.scan(&lenses, known, false, 1.0, 2, &mut tried);
         if fit.is_none() && known.focal.is_some() {
             lenses.retain(|c| (c.f / first).ln().abs() < 0.12);
-            fit = self.scan(&lenses, known, false, DEEPER, &mut tried);
+            fit = self.scan(&lenses, known, false, DEEPER, 2, &mut tried);
         }
         match fit {
             Some(fit) => Outcome::Found(Box::new(fit)),
@@ -322,13 +324,45 @@ impl Solver<'_> {
         }
     }
 
-    /// Tries all cameras. The exact camera of a session allows small tolerances.
-    fn scan(&self, cameras: &[Camera], known: &Known, exact: bool, depth: f64, tried: &mut usize) -> Option<Fit> {
+    /// Only for wide fields, and only the most probable triangles. This takes a small part of a second, also
+    /// when there is no answer.
+    pub fn quick(&self) -> Option<Fit> {
+        let diagonal = self.size[0].hypot(self.size[1]);
+        let lens = Camera {
+            f: 1.0,
+            cx: self.size[0] / 2.0 - 0.5,
+            cy: self.size[1] / 2.0 - 0.5,
+            k1: 0.0,
+            k2: 0.0,
+            k3: 0.0,
+            k4: 0.0,
+            k5: 0.0,
+        };
+        // The normal lens of a phone comes first, then its neighbours in both directions.
+        let first = 0.62 * diagonal;
+        let mut lenses: Vec<Camera> = (-24..=60).map(|k| Camera { f: first * STEP.powi(k), ..lens }).collect();
+        lenses.retain(|c| field(c, self.size).to_degrees() > WIDE);
+        lenses.sort_by(|a, b| (a.f / first).ln().abs().total_cmp(&(b.f / first).ln().abs()));
+        self.scan(&lenses, &Known::default(), false, 1.0, 1, &mut 0)
+    }
+
+    /// Tries all cameras. The exact camera of a session allows small tolerances. `parts` is 1 for the most
+    /// probable triangles only, and 2 for all.
+    #[allow(clippy::too_many_arguments)]
+    fn scan(
+        &self,
+        cameras: &[Camera],
+        known: &Known,
+        exact: bool,
+        depth: f64,
+        parts: usize,
+        tried: &mut usize,
+    ) -> Option<Fit> {
         let mut tables: std::collections::HashMap<i32, Table> = Default::default();
         let mut best: Option<Fit> = None;
         let mut again = 0;
         // The brightest triangles of all cameras come first, because they are the most probable ones.
-        for part in [0..TRIANGLES / 5, TRIANGLES / 5..TRIANGLES] {
+        for part in [0..TRIANGLES / 5, TRIANGLES / 5..TRIANGLES].into_iter().take(parts) {
             for camera in cameras {
                 let size = field(camera, self.size);
                 let band = (size.ln() / BAND.ln()).round();

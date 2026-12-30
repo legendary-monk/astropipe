@@ -7,6 +7,7 @@ use std::time::Instant;
 use astro_core::frame::Source;
 use astro_core::linear::{Linear, Rect};
 use astro_core::starmap::catalogue::{self, Light};
+use astro_core::starmap::colour;
 use astro_core::starmap::detect::Plate;
 use astro_core::starmap::hints::{Hints, Solved};
 use astro_core::starmap::solve::{Known, Outcome, Solver, Spot};
@@ -294,6 +295,62 @@ fn orion(view: &View, truth: &Truth, sky: &Sky, rng: &mut Rng) -> Linear {
         }
     }
     out
+}
+
+/// Winter sky with coloured stars. Without the camera factors, a star like the average spiral galaxy is grey.
+fn coloured(view: &View, [red, blue]: [f64; 2]) -> Linear {
+    let (w, h) = (view.size[0] as usize, view.size[1] as usize);
+    let mut rng = Rng::new(11);
+    let half = view.size[0].hypot(view.size[1]) / 2.0;
+    let focal = half / (view.diagonal / 2.0).to_radians().tan();
+    let truth = Truth { ra: 1.35, dec: 0.2, angle: 0.3, focal };
+    let mut rgb = [0; 3].map(|_| (0..w * h).map(|_| 0.0004 * rng.normal() as f32).collect::<Vec<f32>>());
+    for (star, colour) in catalogue::coloured() {
+        let [ra, dec] = catalogue::position(star.at()).map(f64::to_radians);
+        let Some([x, y]) = view.place(&truth, ra, dec) else { continue };
+        if x < 9.0 || y < 9.0 || x > view.size[0] - 9.0 || y > view.size[1] - 9.0 {
+            continue;
+        }
+        let peak = 0.01 * 10f64.powf(-0.4 * (star.mag as f64 - 7.0));
+        let off = colour as f64 - 0.735 + 0.05 * rng.normal();
+        let light = [peak * (0.4 * off).exp() / red, peak, peak * (-0.4 * off).exp() / blue];
+        for j in y as usize - 8..=y as usize + 8 {
+            for i in x as usize - 8..=x as usize + 8 {
+                let d2 = (i as f64 - x).powi(2) + (j as f64 - y).powi(2);
+                (0..3).for_each(|c| rgb[c][j * w + i] += (light[c] * (-d2 / 2.9).exp()).min(1.0) as f32);
+            }
+        }
+    }
+    let variance = [0; 3].map(|_| vec![0.0004f32.powi(2); w * h]);
+    let source = Source { wb: [1.7, 1.0, 1.7], ..Default::default() };
+    Linear { width: w, height: h, rgb, variance, frames: 20, source, ..Default::default() }
+}
+
+#[test]
+fn finds_white_from_known_star_colours() {
+    let view = View { size: [2000.0, 1500.0], ..PHONE };
+    let picture = coloured(&view, [2.0, 1.6]);
+    let white = colour::white(&picture).unwrap();
+    println!("{white:?}");
+    assert!((white.gain[0] / 2.0 - 1.0).abs() < 0.02 && (white.gain[2] / 1.6 - 1.0).abs() < 0.02);
+    assert!(white.stars > 100 && white.error[0] < 0.02);
+    // A finished picture has its white already, and lines have no place.
+    assert!(colour::white(&Linear { finished: true, ..picture.clone() }).is_none());
+    assert!(colour::white(&Linear { trails: true, ..picture.clone() }).is_none());
+    // The mirrored sky of a telescope works too.
+    let mirrored = colour::white(&coloured(&View { mirrored: true, ..view.clone() }, [2.0, 1.6])).unwrap();
+    assert!((mirrored.gain[0] / 2.0 - 1.0).abs() < 0.02);
+    // Stars at places that no catalogue has give no answer.
+    let mut other = picture;
+    for plane in &mut other.rgb {
+        let copy = plane.clone();
+        for (y, row) in plane.chunks_mut(2000).enumerate() {
+            // Each block of rows moves by its own distance.
+            row.copy_from_slice(&copy[y * 2000..][..2000]);
+            row.rotate_left(y / 100 * 337 % 2000);
+        }
+    }
+    assert!(colour::white(&other).is_none());
 }
 
 #[test]

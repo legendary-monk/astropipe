@@ -7,7 +7,7 @@
 //
 // Star files: 16-bit number of magnitude steps, 16-bit number of stars in each step of 0.05 from
 // -1.5, then right ascension and declination of each star as 24-bit parts of a turn. All numbers are
-// little-endian. Sources and licence: core/src/starmap/data/NOTICE.md
+// little-endian. `colours.bin` holds one byte per star of `stars.bin`. Sources and licence: core/src/starmap/data/NOTICE.md
 import { readFileSync, writeFileSync } from "node:fs";
 
 const [from, open] = process.argv.slice(2);
@@ -21,7 +21,7 @@ const round = (v) => +v.toFixed(3);
 /** The browser loads fainter stars only for small fields. */
 const SPLIT = 8;
 const FIRST = -1.5, STEP = 0.05;
-const stars = read("stars.14").features.map(({ id, properties: { mag }, geometry: { coordinates: [ra, dec] } }) => ({ id: String(id), mag, ra: turn(ra), dec }));
+const stars = read("stars.14").features.map(({ id, properties: { mag, bv }, geometry: { coordinates: [ra, dec] } }) => ({ id: String(id), mag, bv: parseFloat(bv), ra: turn(ra), dec }));
 stars.sort((a, b) => a.mag - b.mag);
 
 function pack(list) {
@@ -39,6 +39,8 @@ function pack(list) {
   return out;
 }
 writeFileSync(new URL("stars.bin", to), pack(stars.filter((s) => s.mag < SPLIT)));
+// B-V colour of the same stars in the same order: one byte each, 0.01 per step from -0.5. Zero is unknown.
+writeFileSync(new URL("colours.bin", to), Buffer.from(stars.filter((s) => s.mag < SPLIT).map(({ bv }) => (Number.isFinite(bv) ? Math.min(255, Math.max(1, Math.round((bv + 0.5) * 100) + 1)) : 0))));
 writeFileSync(new URL("deep.bin", to), pack(stars.filter((s) => s.mag >= SPLIT)));
 
 // ------------------------------------------------------------------------------ constellations
