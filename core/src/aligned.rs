@@ -254,7 +254,7 @@ impl Aligner {
                 land.map_or(1.0, |l| (l.mask.distance(x - shift[0], y - shift[1]) / l.blend + 0.5).clamp(0.0, 1.0));
             let unit = |v: f64, n: usize| (2.0 * v / n as f64 - 1.0).clamp(-1.0, 1.0);
             // Cloud takes star light, but not the light of the ground.
-            let stars = place.scale * place.veil.at(unit(x, w), unit(y, h)).exp() as f32;
+            let stars = place.scale * place.cloud(unit(x, w), unit(y, h)) as f32;
             [sky, if still { place.exposure + sky * (stars - place.exposure) } else { place.exposure }]
         };
         let cells = w.div_ceil(BLOCK) + 1;

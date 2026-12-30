@@ -53,6 +53,16 @@ pub struct Placement {
     pub exposure: f32,
 }
 
+impl Placement {
+    /// Brightness factor of thin cloud at a place in the frame, from -1 to 1 on both axes.
+    ///
+    /// Behind thick cloud there are no stars, and the surface is free there. Without a limit, such a corner
+    /// gets a hundred times the weight of the rest, and the stack is cut to this corner.
+    pub fn cloud(&self, x: f64, y: f64) -> f64 {
+        self.veil.at(x, y).clamp(-1.0, 1.0).exp()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Plan {
     /// Size of the frames.
@@ -438,7 +448,16 @@ type Shared = (usize, usize, Vec<(usize, usize)>);
 fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize), known: Option<&Camera>) -> Camera {
     let w = size.0 as f64;
     let (cx, cy) = ((size.0 as f64 - 1.0) / 2.0, (size.1 as f64 - 1.0) / 2.0);
-    let build = |p: &[f64; 5]| Camera { f: w * p[0].exp(), k1: p[1], k2: p[2], cx: cx + p[3] * w, cy: cy + p[4] * w };
+    let build = |p: &[f64; 5]| Camera {
+        f: w * p[0].exp(),
+        k1: p[1],
+        k2: p[2],
+        k3: 0.0,
+        k4: 0.0,
+        k5: 0.0,
+        cx: cx + p[3] * w,
+        cy: cy + p[4] * w,
+    };
 
     let count = good.len().min(14);
     let keys: Vec<usize> = (0..count).map(|k| good[k * (good.len() - 1) / (count - 1).max(1)]).collect();
@@ -492,6 +511,9 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize),
 
     if let Some(c) = known {
         let start = [(c.f / w).ln(), c.k1, c.k2, (c.cx - cx) / w, (c.cy - cy) / w];
+        if [c.k3, c.k4, c.k5] != [0.0; 3] {
+            return bend(c, &keys, &pairs, sightings, size);
+        }
         return build(&nelder_mead(&cost, start, [0.02, 0.01, 0.01, 0.001, 0.001], 400));
     }
     let start = [0.45, 0.6, 0.72, 0.9, 1.3, 2.0, 4.0, 10.0, 30.0]
@@ -504,7 +526,120 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize),
     for _ in 0..3 {
         best = nelder_mead(&cost, best, [0.1, 0.03, 0.03, 0.003, 0.003], 400);
     }
-    build(&best)
+    let camera = build(&best);
+    if camera.f > vignette::WIDE * w {
+        return camera;
+    }
+    // With little movement the additional terms only follow the errors of the stars. That gains 3 % at most. A lens
+    // that needs them gains 10 % in three photos and more than 60 % in a long session.
+    const GAIN: f64 = 0.9;
+    let bent = bend(&camera, &keys, &pairs, sightings, size);
+    let [plain, more] = [&camera, &bent].map(|c| misfit(c, &keys, &pairs, sightings));
+    if more < GAIN * plain { bent } else { camera }
+}
+
+/// Difference in pixels between the two directions of each star of each pair, after the best rotation.
+fn differences(
+    c: &Camera,
+    keys: &[usize],
+    pairs: &[Shared],
+    sightings: &[Vec<Sighting>],
+    weights: &[Vec<f64>],
+) -> Vec<Vec<V3>> {
+    let rays: Vec<Vec<V3>> = keys.iter().map(|&k| sightings[k].iter().map(|s| c.ray(s.p)).collect()).collect();
+    let one = |((first, second, shared), weights): (&Shared, &Vec<f64>)| {
+        let stars = || shared.iter().map(|&(a, b)| (rays[*first][a], rays[*second][b]));
+        let r = fit_rotation(stars().zip(weights).map(|((a, b), w)| (a, b, *w)));
+        let error = |(a, b): (V3, V3)| {
+            let q = apply(&r, a);
+            [0, 1, 2].map(|i| (q[i] - b[i]) * c.f)
+        };
+        stars().map(error).collect()
+    };
+    pairs.iter().zip(weights).map(one).collect()
+}
+
+/// Mean of the logarithm of the errors, as in [`fit_camera`].
+fn misfit(camera: &Camera, keys: &[usize], pairs: &[Shared], sightings: &[Vec<Sighting>]) -> f64 {
+    let ones: Vec<Vec<f64>> = pairs.iter().map(|p| vec![1.0; p.2.len()]).collect();
+    let errors = differences(camera, keys, pairs, sightings, &ones);
+    let n = pairs.iter().map(|p| p.2.len()).sum::<usize>() as f64;
+    errors.iter().flatten().map(|e| dot(*e, *e).ln_1p()).sum::<f64>() / n
+}
+
+/// Fits a wide lens again with all terms of the distortion (Gauss-Newton).
+///
+/// The lens of a phone bends the picture in waves: from the middle to the corner the scale falls, rises and falls
+/// again. Two terms follow the inner part, where most stars are, and miss the corners by many pixels.
+fn bend(start: &Camera, keys: &[usize], pairs: &[Shared], sightings: &[Vec<Sighting>], size: (usize, usize)) -> Camera {
+    const FREE: usize = 8;
+    const TINY: f64 = 1e-5;
+    /// Usual shift of the centre in picture widths, and usual size of each term in the corner. Weak limits for
+    /// a session that cannot decide.
+    const USUAL: [f64; FREE] = [f64::INFINITY, 0.01, 0.01, 0.7, 0.7, 0.7, 0.7, 0.7];
+    /// Errors in pixels above which a star loses its weight. At first, stars far from their places must pull too.
+    const REACH: [f64; 12] = [4.0, 4.0, 4.0, 4.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let w = size.0 as f64;
+    let middle = [(size.0 as f64 - 1.0) / 2.0, (size.1 as f64 - 1.0) / 2.0];
+    // Square of the radius of the corner. In these units all terms have the same order.
+    let corner = (size.0.pow(2) + size.1.pow(2)) as f64 / (4.0 * start.f * start.f);
+    let unit = |i: i32| corner.powi(i);
+    let changed = |c: &Camera, x: &[f64; FREE]| Camera {
+        f: c.f * x[0].exp(),
+        cx: c.cx + x[1] * w,
+        cy: c.cy + x[2] * w,
+        k1: c.k1 + x[3] / unit(1),
+        k2: c.k2 + x[4] / unit(2),
+        k3: c.k3 + x[5] / unit(3),
+        k4: c.k4 + x[6] / unit(4),
+        k5: c.k5 + x[7] / unit(5),
+    };
+    let mut camera = *start;
+    let mut weights: Vec<Vec<f64>> = pairs.iter().map(|p| vec![1.0; p.2.len()]).collect();
+    for reach in REACH {
+        let errors = |c: &Camera| differences(c, keys, pairs, sightings, &weights);
+        let now = errors(&camera);
+        let moved: [Vec<Vec<V3>>; FREE] = std::array::from_fn(|i| {
+            let mut x = [0.0; FREE];
+            x[i] = TINY;
+            errors(&changed(&camera, &x))
+        });
+        weights = now.iter().map(|l| l.iter().map(|e| 1.0 / (1.0 + dot(*e, *e) / (reach * reach))).collect()).collect();
+        let (mut a, mut b) = ([[0.0; FREE]; FREE], [0.0; FREE]);
+        for (p, now) in now.iter().enumerate() {
+            for (s, e) in now.iter().enumerate() {
+                let slope: [V3; FREE] = std::array::from_fn(|i| [0, 1, 2].map(|k| (moved[i][p][s][k] - e[k]) / TINY));
+                for i in 0..FREE {
+                    for j in 0..FREE {
+                        a[i][j] += weights[p][s] * dot(slope[i], slope[j]);
+                    }
+                    b[i] -= weights[p][s] * dot(slope[i], *e);
+                }
+            }
+        }
+        let c = &camera;
+        let away = [
+            0.0,
+            (c.cx - middle[0]) / w,
+            (c.cy - middle[1]) / w,
+            c.k1 * unit(1),
+            c.k2 * unit(2),
+            c.k3 * unit(3),
+            c.k4 * unit(4),
+            c.k5 * unit(5),
+        ];
+        let stars = pairs.iter().map(|p| p.2.len()).sum::<usize>() as f64;
+        for i in 0..FREE {
+            let hold = 1e-3 * stars / (USUAL[i] * USUAL[i]);
+            a[i][i] += hold;
+            b[i] -= hold * away[i];
+        }
+        match solve(a, b).map(|x| changed(&camera, &x)) {
+            Some(c) if c.f > SHORTEST * w && c.f < 2.0 * start.f => camera = c,
+            _ => return *start,
+        }
+    }
+    camera
 }
 
 /// Downhill simplex search.
@@ -943,4 +1078,57 @@ fn veils(sightings: &[Vec<Sighting>], scales: &[f32], reject: &[Option<Reject>],
     };
     let rms = (used.iter().map(|&i| spread(&out[i])).sum::<f64>() / used.len().max(1) as f64).sqrt();
     if rms < UNEVEN { vec![Surface::default(); sightings.len()] } else { out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lens of a real phone, measured with catalogue stars. Two terms of distortion put its corners 10 pixels off.
+    #[test]
+    fn follows_the_lens_of_a_phone_into_the_corners() {
+        let (w, h) = (4096usize, 3072usize);
+        let lens = Camera {
+            f: 0.7539 * w as f64,
+            cx: 2018.0,
+            cy: 1531.0,
+            k1: -0.2375,
+            k2: 1.127,
+            k3: -2.26,
+            k4: 2.199,
+            k5: -0.921,
+        };
+        // Even numbers over the field, without a source of randomness.
+        let part = |i: usize, step: f64| (i as f64 * step).fract();
+        let sky: Vec<V3> = (0..500)
+            .map(|i| {
+                lens.ray([(1.3 * part(i, 0.754_877_67) - 0.15) * 4096.0, (1.3 * part(i, 0.569_840_29) - 0.15) * 3072.0])
+            })
+            .collect();
+        let turns: Vec<M3> = (0..12).map(|k| rotation([0.002, 0.008, 0.003].map(|v| v * (k as f64 - 6.0)))).collect();
+        let see = |(k, turn): (usize, &M3)| -> Vec<Sighting> {
+            let star = |(i, v): (usize, &V3)| {
+                let p = lens.pixel(apply(turn, *v))?;
+                let p = [p[0] + part(i + 31 * k, 0.618) - 0.5, p[1] + part(i + 17 * k, 0.414_2) - 0.5];
+                let inside = p[0] > 0.0 && p[1] > 0.0 && p[0] < 4095.0 && p[1] < 3071.0;
+                inside.then_some(Sighting { track: i as u32, p, flux: 1.0 })
+            };
+            sky.iter().enumerate().filter_map(star).collect()
+        };
+        let sightings: Vec<Vec<Sighting>> = turns.iter().enumerate().map(see).collect();
+        let good: Vec<usize> = (0..12).collect();
+        let camera = fit_camera(&sightings, &good, (w, h), None);
+        let poses = fit_poses(&sightings, &good, 6, &camera);
+        let mut worst = 0f64;
+        for (k, turn) in turns.iter().enumerate() {
+            for p in [[60.0, 60.0], [4035.0, 60.0], [60.0, 3011.0], [4035.0, 3011.0], [2048.0, 1536.0]] {
+                let truth = lens.pixel(apply(turn, apply_inverse(&turns[6], lens.ray(p)))).unwrap();
+                let found = poses[&k].0.map(&camera, p).unwrap();
+                if truth[0] > 0.0 && truth[1] > 0.0 && truth[0] < 4095.0 && truth[1] < 3071.0 {
+                    worst = worst.max((truth[0] - found[0]).hypot(truth[1] - found[1]));
+                }
+            }
+        }
+        assert!(worst < 1.5, "{worst:.2} px, {camera:?}");
+    }
 }

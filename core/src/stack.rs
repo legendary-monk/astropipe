@@ -569,7 +569,7 @@ impl Corner {
         };
         let (here, there) = (unit(at), unit(p));
         // Cloud can cover a part of the frame.
-        let veil = place.veil.at(there.0.clamp(-1.0, 1.0), there.1.clamp(-1.0, 1.0)).exp() as f32;
+        let veil = place.cloud(there.0.clamp(-1.0, 1.0), there.1.clamp(-1.0, 1.0)) as f32;
         let scale = place.scale * veil;
         let level = [0, 1, 2].map(|c| place.gradient[c].at(there.0, there.1) + camera_sky.at(c, p[0], p[1]));
         let sky = |c: usize| (level[c] * scale as f64 - plan.gradient[c].at(here.0, here.1)) as f32;

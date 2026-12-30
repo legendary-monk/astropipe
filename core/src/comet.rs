@@ -506,7 +506,7 @@ impl Stars {
                 .map(|k| {
                     let p = pose.map(&plan.camera, position(origin, zoom, (k * BLOCK) as f64, y as f64))?;
                     let unit = |v: f64, n: i64| (2.0 * v / n as f64 - 1.0).clamp(-1.0, 1.0);
-                    let veil = place.veil.at(unit(p[0], w), unit(p[1], h)).exp() as f32;
+                    let veil = place.cloud(unit(p[0], w), unit(p[1], h)) as f32;
                     Some([p[0] as f32, p[1] as f32, 1.0 / (place.scale * veil)])
                 })
                 .collect()
