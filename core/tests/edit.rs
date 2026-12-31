@@ -1,10 +1,10 @@
 use std::io::Cursor;
 
-use astro_core::edit::{Edit, Look, Picture};
+use astro_core::edit::{Edit, Look, Picture, Preview};
 use astro_core::export;
 use astro_core::frame::Source;
 use astro_core::landscape::compose::Field;
-use astro_core::linear::Linear;
+use astro_core::linear::{Linear, Rect};
 use astro_synth::rng::Rng;
 use image::{ImageDecoder, ImageReader};
 
@@ -391,30 +391,59 @@ fn a_tilt_turns_around_the_centre() {
     }
 }
 
-/// A burnt star is white without the brightness curve too, although the white balance has other factors for
-/// red and blue. A red star that is burnt in red only stays red.
-#[test]
-fn a_burnt_star_is_white_in_the_light_as_recorded() {
+/// Burnt stars at x = 400 (white) and x = 200 (red, burnt in red only), recorded with the colours of a phone
+/// camera. `glow` is sky light on the right side that the stack does not contain. Returns the colours of both
+/// stars in the full picture and in the zoomed view, in the light as recorded.
+fn burnt_stars(glow: f32) -> [[[f32; 3]; 2]; 2] {
     let mut linear = stack(0.0, 0.0);
-    // The colours of a phone camera.
     linear.source.to_srgb = Some([[1.65, -0.6, -0.05], [-0.13, 1.37, -0.24], [0.02, -0.5, 1.48]]);
+    let light = |x: usize| if x > 280 { glow } else { 0.0 };
     for y in 0..H {
         for x in 0..W {
             let near = |cx: f32| (x as f32 - cx).hypot(y as f32 - 200.0) < 7.0;
             for (c, p) in linear.rgb.iter_mut().enumerate() {
-                if near(200.0) {
-                    p[y * W + x] = [0.97, 0.99, 0.96][c];
-                } else if near(400.0) {
+                if near(400.0) {
+                    p[y * W + x] = [0.97, 0.99, 0.96][c] - light(x);
+                } else if near(200.0) {
                     p[y * W + x] = [0.97, 0.3, 0.1][c];
                 }
             }
         }
     }
-    let p = Edit::new(linear).render(&Look { linear: true, levels: half(), ..Look::default() });
-    let (white, red) = (patch(&p, 195, 195), patch(&p, 395, 195));
-    println!("white {white:?}, red {red:?}");
-    assert!(white.iter().all(|v| (v - white[1]).abs() < 0.02), "{white:?}");
-    assert!(red[1] < 0.5 * red[0] && red[2] < red[1], "{red:?}");
+    if glow > 0.0 {
+        let v = (0..W / 16 * (H / 16)).map(|i| light(i % (W / 16) * 16 + 8)).collect();
+        let field = Field::new(16, W / 16, v);
+        linear.light = Some([field.clone(), field.clone(), field]);
+    }
+    let look = Look { linear: true, levels: half(), ..Look::default() };
+    let edit = Edit::new(linear.clone());
+    let p = edit.render(&look);
+    let mut preview = Preview::new(edit.reduced(2));
+    let zoomed = [400, 200].map(|x| {
+        let area = Rect { x: x - 20, y: 180, width: 40, height: 40 };
+        let around = preview.detail_area(area);
+        let cut = |p: &Vec<f32>| {
+            let rows = p.chunks(W).skip(around.y).take(around.height);
+            rows.flat_map(|r| &r[around.x..around.x + around.width]).copied().collect()
+        };
+        let planes = linear.rgb.iter().chain(&linear.variance).map(cut).collect();
+        patch(&preview.detail(&look, area, planes).expect("the planes fit"), 15, 15)
+    });
+    [[395, 195].map(|x| patch(&p, x, 195)), zoomed]
+}
+
+/// A burnt star is white without the brightness curve too, although the white balance has other factors for
+/// red and blue. A red star that is burnt in red only stays red. The zoomed view shows the same colours.
+#[test]
+fn a_burnt_star_is_white_in_the_light_as_recorded() {
+    for [white, red] in burnt_stars(0.0) {
+        println!("white {white:?}, red {red:?}");
+        assert!(white.iter().all(|v| (v - white[1]).abs() < 0.02), "{white:?}");
+        assert!(red[1] < 0.5 * red[0] && red[2] < red[1], "{red:?}");
+    }
+    let [full, zoomed] = burnt_stars(0.4);
+    println!("with sky light: {full:?}, zoomed {zoomed:?}");
+    assert!(full.as_flattened().iter().zip(zoomed.as_flattened()).all(|(a, b)| (a - b).abs() < 0.05));
 }
 
 /// Output below white, so that differences show.

@@ -308,9 +308,7 @@ impl Edit {
             }
             out.lamps = lamps;
         }
-        if !finished {
-            out.whiten();
-        }
+        out.whiten();
         out
     }
 
@@ -318,16 +316,20 @@ impl Edit {
     /// give the centre of a bright star a pink colour, because green has the smallest factor. So such a colour
     /// becomes as strong as the strongest one. The other colours are true and stay.
     fn whiten(&mut self) {
+        if self.finished.is_some() {
+            return;
+        }
+        let [left, top, ..] = self.place();
         let Edit { width, gain, light, planes, .. } = self;
         par::pixels(planes, |i, p| {
             if (0..3).all(|c| p[c] < 0.4 * gain[c]) {
                 return p;
             }
-            let (x, y) = ((i % *width) as f32, (i / *width) as f32);
+            let (x, y) = ((left + i % *width) as f32, (top + i / *width) as f32);
             let sky = light.as_ref().map_or([0.0; 3], |l| [0, 1, 2].map(|c| l[c].read(x, y)));
             let all: [f32; 3] = std::array::from_fn(|c| p[c] + sky[c]);
-            let top = all[0].max(all[1]).max(all[2]);
-            std::array::from_fn(|c| p[c] + smooth(0.8, 0.93, all[c] / gain[c]) * (top - all[c]))
+            let most = all[0].max(all[1]).max(all[2]);
+            std::array::from_fn(|c| p[c] + smooth(0.8, 0.93, all[c] / gain[c]) * (most - all[c]))
         });
     }
 
@@ -1809,6 +1811,7 @@ impl Preview {
             part: Some([around.x, around.y]),
             ..*old
         };
+        part.whiten();
         if let Some(change) = (look.deblur > 0.0).then(|| part.sharpen()).flatten() {
             change.apply(&mut part.planes, look.deblur);
         }
