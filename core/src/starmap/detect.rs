@@ -137,11 +137,17 @@ impl Plate {
     /// The same, and the typical width of a star in pixels.
     pub fn measured(self) -> (Vec<Spot>, Option<Ground>, f64) {
         let (w, h, f) = (self.width as f64, self.height as f64, self.factor as f64);
-        let stars = analyse(&self.frame).0.stars;
         let full = |v: f32| (v as f64 + 0.5) * f - 0.5;
-        let spots = stars.iter().map(|s| [full(s.x), full(s.y), s.flux as f64]);
-        let sky = |s: &Spot| self.ground.as_ref().is_none_or(|g| !g.hides(s[0] / w, s[1] / h));
-        let width = median(&mut stars.iter().map(|s| s.fwhm).collect::<Vec<_>>()) as f64 * f;
-        (spots.filter(sky).collect(), self.ground, width)
+        let sky = |x: f64, y: f64| self.ground.as_ref().is_none_or(|g| !g.hides(x / w, y / h));
+        let (mut spots, mut widths) = (Vec::new(), Vec::new());
+        for s in analyse(&self.frame).0.stars {
+            let (x, y) = (full(s.x), full(s.y));
+            // Lights on the ground are no stars, and their width says nothing about the lens.
+            if sky(x, y) {
+                spots.push([x, y, s.flux as f64]);
+                widths.push(s.fwhm);
+            }
+        }
+        (spots, self.ground, median(&mut widths) as f64 * f)
     }
 }

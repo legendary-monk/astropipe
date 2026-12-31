@@ -349,6 +349,18 @@ fn finds_white_from_known_star_colours() {
     let fringed = colour::white(&wide).unwrap();
     println!("{fringed:?}");
     assert!((fringed.gain[0] / 2.0 - 1.0).abs() < 0.03 && (fringed.gain[2] / 1.6 - 1.0).abs() < 0.03);
+    // Many sharp lamps on a large landscape must not make the circle smaller.
+    let mut lamps = wide;
+    lamps.land = (0..2000 * 1500).map(|i| if i / 2000 >= 600 { 1.0 } else { 0.0 }).collect();
+    for (x, y) in (620..1480).step_by(30).flat_map(|y| (20..1980).step_by(30).map(move |x| (x, y))) {
+        for (i, j) in (0..25).map(|k| (k % 5, k / 5)) {
+            let d2 = (i as f32 - 2.0).powi(2) + (j as f32 - 2.0).powi(2);
+            lamps.rgb.iter_mut().for_each(|p| p[(y + j) * 2000 + x + i] += 0.8 * (-d2 / 1.9).exp());
+        }
+    }
+    let town = colour::white(&lamps).unwrap();
+    println!("{town:?}");
+    assert!((town.gain[0] / 2.0 - 1.0).abs() < 0.03 && (town.gain[2] / 1.6 - 1.0).abs() < 0.03);
     // Stars at places that no catalogue has give no answer.
     let mut other = picture;
     for plane in &mut other.rgb {
