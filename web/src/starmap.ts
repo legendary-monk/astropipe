@@ -6,7 +6,7 @@ import { Remote } from "./rpc";
 /** Where a picture points. The app saves it as `sky.json` next to the picture. */
 export type SkySolution = {
   width: number; height: number;
-  camera: { f: number; cx: number; cy: number; k1: number; k2: number; k3?: number; k4?: number; k5?: number };
+  camera: { f: number; cx: number; cy: number; k1: number; k2: number; k3?: number; k4?: number; k5?: number; k6?: number };
   rotation: [number, number, number][];
   mirrored: boolean;
   /** Right ascension and declination of the middle, then width and height, all in degrees. */

@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::analyse::{Analysis, median};
+use crate::analyse::{Analysis, Star, median};
 use crate::frame::Source;
 use crate::geometry::*;
 use crate::landscape::{ground, still};
+use crate::lens;
 use crate::noise::Noise;
 use crate::raster::Raster;
 use crate::rounding::{Rounding, local_step};
@@ -222,6 +223,23 @@ fn plan_in_order(frames: &[Analysis], base: Option<usize>) -> Result<Plan, Strin
             break;
         }
         links = now;
+    }
+    // The movement shows the lens only where many stars pass. The places of the stars on the sky show it everywhere.
+    if camera.f <= vignette::WIDE * size.0 as f64 {
+        let stars: Vec<&[Star]> = frames.iter().map(|f| f.stars.as_slice()).collect();
+        if let Some(lens) = lens::from_catalogue(&stars, &poses, reference, &camera, size) {
+            let mut seen = sightings.clone();
+            let mut better = poses.clone();
+            for _ in 0..2 {
+                relink(&mut seen, frames, &used, reference, &lens, &mut better);
+                better = fit_poses(&seen, &keys(&better), reference, &lens);
+            }
+            let error = |p: &BTreeMap<usize, (Pose, f64)>| p.values().map(|p| p.1).sum::<f64>() / p.len() as f64;
+            // A wrong lens gives larger errors. A few percent more is the luck of a lens that follows the errors.
+            if better.len() >= poses.len() && error(&better) < 1.05 * error(&poses) {
+                (camera, poses, sightings) = (lens, better, seen);
+            }
+        }
     }
     for &i in &used {
         reject[i] = if poses.contains_key(&i) { None } else { Some(Reject::NoMatch) };
@@ -481,6 +499,7 @@ fn fit_camera(sightings: &[Vec<Sighting>], good: &[usize], size: (usize, usize),
         k3: 0.0,
         k4: 0.0,
         k5: 0.0,
+        k6: 0.0,
         cx: cx + p[3] * w,
         cy: cy + p[4] * w,
     };
@@ -619,6 +638,7 @@ fn bend(start: &Camera, keys: &[usize], pairs: &[Shared], sightings: &[Vec<Sight
         k3: c.k3 + x[5] / unit(3),
         k4: c.k4 + x[6] / unit(4),
         k5: c.k5 + x[7] / unit(5),
+        ..*c
     };
     let mut camera = *start;
     let mut weights: Vec<Vec<f64>> = pairs.iter().map(|p| vec![1.0; p.2.len()]).collect();
@@ -1123,6 +1143,7 @@ mod tests {
             k3: -2.26,
             k4: 2.199,
             k5: -0.921,
+            k6: 0.0,
         };
         // Even numbers over the field, without a source of randomness.
         let part = |i: usize, step: f64| (i as f64 * step).fract();

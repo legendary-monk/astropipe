@@ -221,7 +221,7 @@ mod tests {
     fn cloud_hides_no_shading_and_gets_no_extreme_weight() {
         const FRAMES: usize = 25;
         let (width, height, cell) = (4096, 3072, 128);
-        let camera = Camera { f: 3072.0, cx: 2047.5, cy: 1535.5, k1: 0.0, k2: 0.0, k3: 0.0, k4: 0.0, k5: 0.0 };
+        let camera = Camera { f: 3072.0, cx: 2047.5, cy: 1535.5, k1: 0.0, k2: 0.0, k3: 0.0, k4: 0.0, k5: 0.0, k6: 0.0 };
         let (cols, rows) = (width / cell, height / cell);
         let empty = SkyMap { cell, cols, rows, layers: [0; 3].map(|_| vec![0.0; cols * rows]) };
         let map = |level: &dyn Fn(f64, f64) -> f64| {

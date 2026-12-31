@@ -290,6 +290,7 @@ impl Solver<'_> {
             k3: 0.0,
             k4: 0.0,
             k5: 0.0,
+            k6: 0.0,
         };
         if let Some(c) = known.camera {
             let found = self.scan(&[c], known, true, DEEPER, 2, &mut tried);
@@ -337,6 +338,7 @@ impl Solver<'_> {
             k3: 0.0,
             k4: 0.0,
             k5: 0.0,
+            k6: 0.0,
         };
         // The normal lens of a phone comes first, then its neighbours in both directions.
         let first = 0.62 * diagonal;
@@ -638,6 +640,7 @@ impl Draft {
             k3: 0.0,
             k4: 0.0,
             k5: 0.0,
+            k6: 0.0,
         };
         let [bend, centre] = if whole && pairs.len() >= 25 { [1.0, 0.05] } else { [0.3, 0.003] };
         let mut rms = f64::INFINITY;

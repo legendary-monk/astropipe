@@ -17,9 +17,13 @@ const LEAST: usize = 40;
 const CERTAIN: f64 = 0.05;
 /// Shorter side of the smallest picture that can hold enough stars, in pixels.
 const SMALLEST: usize = 200;
-/// Radius that holds the light of a star, and the ring that shows the sky around it, in pixels.
-const APERTURE: usize = 4;
-const RING: [usize; 2] = [8, 11];
+/// Radius that holds the light of a star, in star widths. A lens draws the colours with different widths, so a
+/// small circle loses more light of one colour than of another.
+const APERTURE: f64 = 1.5;
+/// The same in pixels, smallest and largest.
+const LIMITS: [f64; 2] = [3.0, 11.0];
+/// The ring that shows the sky around a star, in pixels from the edge of the circle.
+const RING: [f64; 2] = [4.0, 7.0];
 
 /// White balance, and how sure it is.
 #[derive(Debug, Clone, Copy)]
@@ -37,7 +41,7 @@ pub fn white(l: &Linear) -> Option<White> {
     if l.finished || l.trails || l.width.min(l.height) < SMALLEST {
         return None;
     }
-    let (spots, ground) = Plate::of(l).stars();
+    let (spots, ground, width) = Plate::of(l).measured();
     if spots.len() < FEWEST {
         return None;
     }
@@ -46,11 +50,13 @@ pub fn white(l: &Linear) -> Option<White> {
     let fit = Solver { stars: &stars, deep: false, size: size.map(|v| v as f64), spots: &spots }.quick()?;
     let mut place = Solution::new(size, fit.camera, fit.rotation, fit.mirrored);
     place.ground = ground;
-    from_place(l, &spots, &place, 3.0 * fit.rms.max(1.0))
+    let radius = (APERTURE * width).clamp(LIMITS[0], LIMITS[1]);
+    from_place(l, &spots, &place, 3.0 * fit.rms.max(1.0), radius)
 }
 
-/// `near` is the largest distance in pixels between a star and its place in the catalogue.
-fn from_place(l: &Linear, spots: &[Spot], place: &Solution, near: f64) -> Option<White> {
+/// `near` is the largest distance in pixels between a star and its place in the catalogue, `radius` holds the light
+/// of a star.
+fn from_place(l: &Linear, spots: &[Spot], place: &Solution, near: f64, radius: f64) -> Option<White> {
     let middle = place.sky([l.width as f64 / 2.0, l.height as f64 / 2.0]);
     let mut taken = vec![false; spots.len()];
     // B-V colour, and the logarithms of green to red and green to blue.
@@ -69,7 +75,7 @@ fn from_place(l: &Linear, spots: &[Spot], place: &Solution, near: f64) -> Option
         if distance(&spots[i]) > near || std::mem::replace(&mut taken[i], true) {
             continue;
         }
-        if let Some([r, g, b]) = light(l, spots[i][0], spots[i][1]) {
+        if let Some([r, g, b]) = light(l, spots[i][0], spots[i][1], radius) {
             found.push([colour as f64, (g / r).ln(), (g / b).ln()]);
         }
     }
@@ -85,22 +91,23 @@ fn from_place(l: &Linear, spots: &[Spot], place: &Solution, near: f64) -> Option
 }
 
 /// Light of a star in each colour. Nothing near the border, for a burnt-out star, and for a faint one.
-fn light(l: &Linear, x: f64, y: f64) -> Option<[f64; 3]> {
-    const R: usize = RING[1];
+fn light(l: &Linear, x: f64, y: f64, radius: f64) -> Option<[f64; 3]> {
+    let ring_at = RING.map(|v| (radius + v).powi(2));
+    let r = (radius + RING[1]).ceil() as usize;
     let (x, y) = (x.round().max(0.0) as usize, y.round().max(0.0) as usize);
-    if x < R || y < R || x + R >= l.width || y + R >= l.height {
+    if x < r || y < r || x + r >= l.width || y + r >= l.height {
         return None;
     }
     let mut out = [0f64; 3];
     for (plane, out) in l.rgb.iter().zip(&mut out) {
         let (mut star, mut ring) = (Vec::new(), Vec::new());
-        for j in 0..=2 * R {
-            for i in 0..=2 * R {
-                let far = i.abs_diff(R).pow(2) + j.abs_diff(R).pow(2);
-                let v = plane[(y + j - R) * l.width + x + i - R];
-                if far <= APERTURE * APERTURE {
+        for j in 0..=2 * r {
+            for i in 0..=2 * r {
+                let far = (i.abs_diff(r).pow(2) + j.abs_diff(r).pow(2)) as f64;
+                let v = plane[(y + j - r) * l.width + x + i - r];
+                if far <= radius * radius {
                     star.push(v);
-                } else if (RING[0] * RING[0]..=R * R).contains(&far) {
+                } else if (ring_at[0]..=ring_at[1]).contains(&far) {
                     ring.push(v);
                 }
             }
