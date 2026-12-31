@@ -43,7 +43,7 @@ export type Tool = { key: Slider; label: string; help: string; middle?: boolean;
 export const GROUPS: { label: string; tools: Tool[] }[] = [
   { label: "Sky", tools: [
     { key: "background", label: "Light pollution removal", help: "Makes an uneven glow level." },
-    { key: "haze", label: "Milky Way haze", help: "Removes grey and coloured patches around the Milky Way. The star map tells the app where the Milky Way is." },
+    { key: "haze", label: "Haze removal", help: "Takes away the grey and coloured patches that the lens and town light leave. The star map protects the Milky Way." },
     { key: "corners", label: "Dark corner repair", help: "Replaces flat frames. The app offers it only when the darkness looks like that of a lens." },
     { key: "sky", label: "Sky darkness", help: "Deepens the background. Too much hides faint nebulae.", middle: true },
     { key: "noise", label: "Noise reduction", help: "Cleans the sky and leaves the stars sharp. The middle is enough for most pictures." },

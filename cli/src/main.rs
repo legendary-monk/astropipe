@@ -326,7 +326,7 @@ fn start() -> Result<(), String> {
         || {
             let mut edit = Edit::new(session.linear);
             if place.as_ref().is_some_and(|map| edit.locate(map).is_some()) {
-                eprintln!("Milky Way haze: removed, --haze 0 keeps it");
+                eprintln!("Haze: removed beside the Milky Way, --haze 0 keeps it");
             }
             if let Some(why) = edit.star_shape().err().filter(|_| look.deblur > 0.0) {
                 eprintln!("No deblurring: {why}");

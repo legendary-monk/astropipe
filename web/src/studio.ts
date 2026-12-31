@@ -160,7 +160,7 @@ export class Studio {
     this.has.haze = true;
     this.current = "";
     this.update();
-    if (this.model.look.haze) say("Haze around the Milky Way removed. Base has the slider");
+    if (this.model.look.haze) say("Haze removed. Base has the slider");
   }
 
   /** Saves the edits, and a small copy of the picture for the start page. */
