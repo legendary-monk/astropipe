@@ -116,6 +116,7 @@ impl Solved {
             k3: 0.0,
             k4: 0.0,
             k5: 0.0,
+            k6: 0.0,
         };
         let [matched, tested] = self.checked;
         Solution {

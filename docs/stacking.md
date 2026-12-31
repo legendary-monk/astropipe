@@ -159,7 +159,12 @@ The first 13 photos of eight phone sessions, without flats. "Coarser" means that
 
 The original files of this phone, 25 photos: six sessions change by less than 1 %. The four sessions with a lamp, the Moon or cloud become slightly worse: 4 March 1.1 to 2.7 %, 16 March 2.1 to 3.8 %, 17 March 7.6 to 9.7 %, 3 March 7.5 to 11.2 %. In the last one, a pink patch below the Moon is stronger. Stars have the same length. M42 and M13 are the same as before, byte for byte.
 
-Limits: all photos come from one phone, and the coarser values are a copy of the effect, not another phone.
+This price comes mostly from the stretch and not from the sky background. The default look stretches by the noise, and the noise is now measured lower (red 1.2 instead of 1.7 steps). The picture gets more contrast, so old uneven light is easier to see. In the linear stacks, the uneven light is nearly equal (3 March 0.64 steps in both versions). Four simple rules against this price were tested, and none kept the gain on coarser files.
+
+Limits:
+
+- All photos come from one phone, and the coarser values are a copy of the effect, not another phone.
+- **A weak Milky Way through the centre of the picture loses about half of its light** (a band with 5 % of the sky brightness, added to real photos: 46 to 47 % stays in one run of photos, 23 to 29 % with an hour between the photos). This was so before this change too. Bands of 25 % and more mostly stay in a session of up to 25 minutes (82 to 113 %), but then the disc of the lens stays as well. Flats correct this.
 
 ## Corner stars of a phone
 
@@ -177,7 +182,18 @@ Median length of the stars in the outer quarter of the picture, 25 photos per se
 
 A second measure with other detection limits, in nine sessions, gives stars that are at most 0.45 px longer than in one photo (before: up to 8.6 px).
 
-Limits: one phone model. The app finds the movement right, but the angle of the corner can still be 2.5 degrees wrong (41.8 instead of 39.3 on 17 January). Some corner stars of that session stay short lines.
+The movement of the stars shows the lens only where many stars pass, so the last corners stayed uncertain. The angle of the corner was 38.8 to 41.4 degrees in ten sessions of the same phone. Now the app also finds the photo on the sky and fits the lens with the known places of the stars, with six terms, from the middle outwards (`core/src/lens.rs`). It keeps the old lens when it does not recognise the sky or when the misfit grows by more than 5 %. The angle is now 39.2 to 39.4 degrees in all ten sessions.
+
+| Session, 25 photos | Spread of one place of the sky beyond 0.9 of the corner distance, before | After |
+|---|---|---|
+| 17 January | 38 px | **0.8 px** |
+| 18 January | 22 px | **0.4 px** |
+| 10 March | 5.6 px | **0.6 px** |
+| The seven others | 1.4 to 2.8 px | **0.3 to 1.0 px** |
+
+The stack of 17 January has 206 stars in the outer quarter instead of 136. In the other sessions the typical star length changes by less than 0.1 px. The time is the same. Lenses longer than 1.5 picture widths do not use this step.
+
+Limits: one phone model. No real session with a landscape was tested.
 
 ## Cloud over a part of the picture
 

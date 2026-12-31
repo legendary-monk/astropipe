@@ -134,13 +134,15 @@ pub struct Camera {
     pub k4: f64,
     #[serde(default)]
     pub k5: f64,
+    #[serde(default)]
+    pub k6: f64,
 }
 
 impl Camera {
     pub fn ray(&self, p: [f64; 2]) -> V3 {
         let (x, y) = ((p[0] - self.cx) / self.f, (p[1] - self.cy) / self.f);
         let r2 = x * x + y * y;
-        let d = 1.0 + r2 * (self.k1 + r2 * (self.k2 + r2 * (self.k3 + r2 * (self.k4 + r2 * self.k5))));
+        let d = 1.0 + r2 * (self.k1 + r2 * (self.k2 + r2 * (self.k3 + r2 * (self.k4 + r2 * (self.k5 + r2 * self.k6)))));
         unit([x * d, y * d, 1.0])
     }
 
@@ -153,11 +155,15 @@ impl Camera {
         let mut r = ideal;
         for _ in 0..8 {
             let r2 = r * r;
-            let value =
-                r * (1.0 + r2 * (self.k1 + r2 * (self.k2 + r2 * (self.k3 + r2 * (self.k4 + r2 * self.k5))))) - ideal;
+            let value = r
+                * (1.0
+                    + r2 * (self.k1
+                        + r2 * (self.k2 + r2 * (self.k3 + r2 * (self.k4 + r2 * (self.k5 + r2 * self.k6))))))
+                - ideal;
             let slope = 1.0
                 + r2 * (3.0 * self.k1
-                    + r2 * (5.0 * self.k2 + r2 * (7.0 * self.k3 + r2 * (9.0 * self.k4 + r2 * 11.0 * self.k5))));
+                    + r2 * (5.0 * self.k2
+                        + r2 * (7.0 * self.k3 + r2 * (9.0 * self.k4 + r2 * (11.0 * self.k5 + r2 * 13.0 * self.k6)))));
             if slope < 0.1 {
                 return None;
             }
@@ -230,7 +236,7 @@ mod tests {
 
     #[test]
     fn camera_round_trip() {
-        let c = Camera { f: 2900.0, cx: 2050.0, cy: 1530.0, k1: -0.04, k2: 0.02, k3: 0.0, k4: 0.0, k5: 0.0 };
+        let c = Camera { f: 2900.0, cx: 2050.0, cy: 1530.0, k1: -0.04, k2: 0.02, k3: 0.0, k4: 0.0, k5: 0.0, k6: 0.0 };
         for p in [[0.0, 0.0], [4095.0, 3071.0], [2050.0, 1530.0], [100.0, 2900.0]] {
             let q = c.pixel(c.ray(p)).unwrap();
             assert!((p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6, "{p:?} {q:?}");

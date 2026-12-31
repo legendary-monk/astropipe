@@ -17,6 +17,7 @@ mod icc;
 pub mod import;
 pub mod landscape;
 pub mod layers;
+mod lens;
 pub mod linear;
 pub mod moves;
 pub mod noise;
