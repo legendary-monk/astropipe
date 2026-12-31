@@ -190,7 +190,7 @@ export class Studio {
   }
 
   private recorded() {
-    this.model.change({ linear: true, layers: [] }, "As recorded");
+    this.model.change({ linear: true }, "As recorded");
     this.open = undefined;
     this.show("curves");
   }

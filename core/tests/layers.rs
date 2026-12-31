@@ -1015,7 +1015,6 @@ fn band(low: usize, high: usize) -> Edit {
 #[test]
 fn the_stars_show_where_the_milky_way_is() {
     let mut view = Preview::new(band(5000, 700));
-    assert!(view.shows_milky_way());
     let layer = masked(Area::MilkyWay, lift());
     let mean = |m: &[u8], x: usize, y: usize| {
         (0..1600).map(|i| m[(y + i / 40) * W + x + i % 40] as f32 / 255.0).sum::<f32>() / 1600.0
@@ -1028,6 +1027,8 @@ fn the_stars_show_where_the_milky_way_is() {
         assert!(inside > 0.9 && haze < 0.05, "{inside} {haze}");
     }
     // The same number of stars everywhere is no band, and a few stars are none either.
-    assert!(!Preview::new(band(3000, 3000)).shows_milky_way());
-    assert!(!Preview::new(plain(1)).shows_milky_way());
+    for edit in [band(3000, 3000), plain(1)] {
+        let mask = Preview::new(edit).mask(&with(vec![masked(Area::MilkyWay, lift())]), 0);
+        assert!(mask.iter().all(|v| *v == 0));
+    }
 }

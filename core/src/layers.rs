@@ -1022,16 +1022,6 @@ impl Crowd {
     }
 }
 
-/// The stars show clearly where the Milky Way is, and where it is not.
-pub(crate) fn shows_milky_way(rgb: &Planes, w: usize, h: usize, scale: usize) -> bool {
-    let g = Grid::new(w, h, scale);
-    if g.too_small() {
-        return false;
-    }
-    let Crowd { stars, low, high, .. } = Crowd::count(&g.light(rgb), &g);
-    stars >= 3000 && high >= 2.2 * low
-}
-
 /// Brightness of the empty sky, and how uneven it is.
 fn sky_level(calm: &[f32]) -> (f32, f32) {
     let mut sample: Vec<f32> = calm.iter().step_by((calm.len() / 50_000).max(1)).copied().collect();

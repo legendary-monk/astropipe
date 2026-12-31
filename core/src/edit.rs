@@ -1905,15 +1905,6 @@ impl Preview {
         }
     }
 
-    /// The automatic picture shows the Milky Way and darker sky beside it.
-    pub fn shows_milky_way(&mut self) -> bool {
-        if self.edit.has_land() || self.edit.trails || self.edit.finished.is_some() {
-            return false;
-        }
-        let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
-        layers::shows_milky_way(self.base(&Look::default()), w, h, scale)
-    }
-
     /// Small pictures: before the layers, then after each layer. Without the border.
     pub fn stages(&mut self, look: &Look) -> Vec<Picture> {
         let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);

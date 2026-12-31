@@ -374,8 +374,7 @@ const api = {
       shape: JSON.parse(room.star_shape()) as StarShape,
     };
     easel = room.preview();
-    // Wide lenses show the Milky Way as a band. In a narrower picture, a faint nebula beside it can matter more.
-    return { ...facts, milky: !!lens && lens <= 24 && easel.shows_milky_way() };
+    return facts;
   },
   render: (look: string, layer?: number): ArrayBuffer => easel!.render(look, layer).buffer as ArrayBuffer,
   stages: (look: string): ArrayBuffer => easel!.stages(look).buffer as ArrayBuffer,
