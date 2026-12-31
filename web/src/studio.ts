@@ -160,7 +160,8 @@ export class Studio {
     this.has.haze = true;
     this.current = "";
     this.update();
-    if (this.model.look.haze) say("Haze removed. Base has the slider");
+    // The search for the star map waits for this function, and its message has to stay.
+    if (this.model.look.haze && !this.map.searching) say("Haze removed. Base has the slider");
   }
 
   /** Saves the edits, and a small copy of the picture for the start page. */
