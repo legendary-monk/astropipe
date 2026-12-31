@@ -142,6 +142,9 @@ async function join(dir: string, job: string, area: string, parts: Part[]): Prom
 /** A piece of a finished stack and its start in the full plane. */
 export type Part = { piece: number; start: number };
 /** A small text file, or nothing when it does not exist. */
+/** Content of `haze.json` for a picture without a haze that can be measured. */
+const NONE = "null";
+
 async function text(dir: string, name: string): Promise<string | undefined> {
   try {
     const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir);
@@ -162,6 +165,45 @@ export type Finished = { master: string; preview: string; width: number; height:
 function count(prune: boolean) {
   if (prune !== pruning) [visits, pruning] = [0, prune];
   visits++;
+}
+
+/** The work of `findSky`. `complete` is false when the faint stars were missing, because the device is offline. */
+async function searchSky(dir: string, header: string, measured?: string): Promise<{ solution?: SkySolution; reason?: string; complete: boolean }> {
+  const old = await text(dir, "sky.json");
+  if (old) return { solution: JSON.parse(old) as SkySolution, complete: true };
+  const { width, height, planes = 6, trails } = JSON.parse(header) as { width: number; height: number; planes?: number; trails?: boolean };
+  const plan = await text(dir, "plan.json");
+  const job = plan ? (JSON.parse(plan) as { plan: { width: number; camera: object; reference: number; out?: { zoom: number } } }).plan : undefined;
+  const finder = new SkyFinder(header);
+  const file = await open(dir, "master.bin");
+  try {
+    for (const i of [0, 1, 2, 6].filter((i) => i < planes)) {
+      const plane = view(finder.plane());
+      if (file.read(plane, { at: i * width * height * 4 }) !== plane.length) throw new Error("A saved file is incomplete.");
+      finder.add(i);
+    }
+  } finally {
+    file.close();
+  }
+  const list = trails && job && measured ? await text(measured, "analyses.json") : undefined;
+  finder.detect(list && JSON.stringify((JSON.parse(list) as unknown[])[job!.reference]));
+  const hints = (await text(dir, "hints.json")) ?? "{}";
+  const find = (deep?: Uint8Array) =>
+    JSON.parse(finder.find(job && JSON.stringify(job.camera), job?.out?.zoom ?? 1, hints, job?.width, deep)) as { solution?: SkySolution; problem?: string; text?: string };
+  let found = find();
+  let complete = true;
+  if (found.problem === "needs_deep") {
+    const more = await fetch(new URL("./pkg/stars-deep.bin", import.meta.url)).then((r) => (r.ok ? r.arrayBuffer() : undefined)).catch(() => undefined);
+    complete = !!more;
+    // Without the faint stars, an empty list says so. The position that the file names still gives a map.
+    found = find(new Uint8Array(more ?? new ArrayBuffer(0)));
+  }
+  finder.free();
+  // The next search can do better when the device is online again.
+  if (!found.solution || !complete) return { solution: found.solution, reason: found.text, complete };
+  const bytes = new TextEncoder().encode(JSON.stringify(found.solution));
+  await save(dir, "sky.json", 1, () => bytes);
+  return { solution: found.solution, complete };
 }
 
 const api = {
@@ -373,8 +415,37 @@ const api = {
       land: room.has_land(), trails: room.has_trails(), lamps: room.has_lamps(),
       shape: JSON.parse(room.star_shape()) as StarShape,
     };
+    const haze = await text(dir, "haze.json");
+    if (haze && haze !== NONE) room.set_haze(haze);
     easel = room.preview();
-    return facts;
+    return { ...facts, haze: !!haze && haze !== NONE };
+  },
+  /** Measures the haze around the Milky Way and saves the answer next to the picture. `header` belongs to the
+   *  full picture, `preview` to the small copy. Needs a fresh worker, because it reads the full picture. */
+  async findHaze(dir: string, header: string, preview: string, measured?: string): Promise<boolean> {
+    const old = await text(dir, "haze.json");
+    if (old) return old !== NONE;
+    const finish = async (found: string) => {
+      await save(dir, "haze.json", 1, () => new TextEncoder().encode(found));
+      return found !== NONE;
+    };
+    const { lens, focal } = JSON.parse((await text(dir, "hints.json")) ?? "{}") as { lens?: number | null; focal?: number | null };
+    const { plan } = JSON.parse((await text(dir, "plan.json")) ?? "{}") as { plan?: { width: number; camera: { f: number } } };
+    // A long lens shows too little sky, and the search would only cost time.
+    if ((lens ?? 0) > 60 || (focal ?? 0) > 1.6 || (plan && plan.camera.f > 1.9 * plan.width)) return finish(NONE);
+    const room = Darkroom.from_header(preview);
+    if (room.has_land() || room.has_trails()) return finish(NONE);
+    const { solution, complete } = await searchSky(dir, header, measured);
+    // Without the faint stars the answer is open. The next search can do better when the device is online again.
+    if (!solution) return complete ? finish(NONE) : false;
+    await restore(dir, "preview.bin", room.count(), (i) => view(room.plane(i)));
+    const found = room.preview().locate(JSON.stringify(solution));
+    return found || complete ? finish(found ?? NONE) : false;
+  },
+  /** Shows the answer of `findHaze` in the open preview. */
+  async useHaze(dir: string) {
+    const haze = await text(dir, "haze.json");
+    if (haze && haze !== NONE) easel!.set_haze(haze);
   },
   render: (look: string, layer?: number): ArrayBuffer => easel!.render(look, layer).buffer as ArrayBuffer,
   stages: (look: string): ArrayBuffer => easel!.stages(look).buffer as ArrayBuffer,
@@ -406,8 +477,10 @@ const api = {
   async develop(dir: string, header: string, kind: "jpeg" | "tiff" | "fits" | "tiff32", look: string): Promise<ArrayBuffer> {
     const master = Master.from_header(header);
     await restore(dir, "master.bin", master.count(), (i) => view(master.plane(i)));
-    const bytes = kind === "fits" || kind === "tiff32" ? master[kind]() : master.edit()[kind](look);
-    return bytes.buffer as ArrayBuffer;
+    if (kind === "fits" || kind === "tiff32") return master[kind]().buffer as ArrayBuffer;
+    const room = master.edit(), haze = await text(dir, "haze.json");
+    if (haze && haze !== NONE) room.set_haze(haze);
+    return room[kind](look).buffer as ArrayBuffer;
   },
 
   // ------------------------------------------------------------------- star map
@@ -415,42 +488,9 @@ const api = {
    *  master header. `measured` is the folder of the measurement, for star trails. Needs a fresh worker,
    *  because it reads the full picture. */
   async findSky(dir: string, header: string, measured?: string): Promise<SkySolution> {
-    const old = await text(dir, "sky.json");
-    if (old) return JSON.parse(old) as SkySolution;
-    const { width, height, planes = 6, trails } = JSON.parse(header) as { width: number; height: number; planes?: number; trails?: boolean };
-    const plan = await text(dir, "plan.json");
-    const job = plan ? (JSON.parse(plan) as { plan: { width: number; camera: object; reference: number; out?: { zoom: number } } }).plan : undefined;
-    const finder = new SkyFinder(header);
-    const file = await open(dir, "master.bin");
-    try {
-      for (const i of [0, 1, 2, 6].filter((i) => i < planes)) {
-        const plane = view(finder.plane());
-        if (file.read(plane, { at: i * width * height * 4 }) !== plane.length) throw new Error("A saved file is incomplete.");
-        finder.add(i);
-      }
-    } finally {
-      file.close();
-    }
-    const list = trails && job && measured ? await text(measured, "analyses.json") : undefined;
-    finder.detect(list && JSON.stringify((JSON.parse(list) as unknown[])[job!.reference]));
-    const hints = (await text(dir, "hints.json")) ?? "{}";
-    const find = (deep?: Uint8Array) =>
-      JSON.parse(finder.find(job && JSON.stringify(job.camera), job?.out?.zoom ?? 1, hints, job?.width, deep)) as { solution?: SkySolution; problem?: string; text?: string };
-    let found = find();
-    let complete = true;
-    if (found.problem === "needs_deep") {
-      const more = await fetch(new URL("./pkg/stars-deep.bin", import.meta.url)).then((r) => (r.ok ? r.arrayBuffer() : undefined)).catch(() => undefined);
-      complete = !!more;
-      // Without the faint stars, an empty list says so. The position that the file names still gives a map.
-      found = find(new Uint8Array(more ?? new ArrayBuffer(0)));
-    }
-    finder.free();
-    if (!found.solution) throw new Error(found.text);
-    // The next search can do better when the device is online again.
-    if (!complete) return found.solution;
-    const bytes = new TextEncoder().encode(JSON.stringify(found.solution));
-    await save(dir, "sky.json", 1, () => bytes);
-    return found.solution;
+    const { solution, reason } = await searchSky(dir, header, measured);
+    if (!solution) throw new Error(reason);
+    return solution;
   },
   /** Everything that the star map draws. */
   skyChart: (solution: SkySolution): SkyChart => JSON.parse(sky_chart(JSON.stringify(solution))) as SkyChart,

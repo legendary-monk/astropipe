@@ -640,6 +640,12 @@ impl Darkroom {
         self.0.has_flat()
     }
 
+    /// Takes the answer of [`Easel::locate`].
+    pub fn set_haze(&mut self, haze: &str) -> Outcome<()> {
+        self.0.set_haze(parse(haze)?);
+        Ok(())
+    }
+
     pub fn trusts_flat(&self) -> bool {
         self.0.trusts_flat()
     }
@@ -669,6 +675,18 @@ impl Easel {
         out.extend(numbers.iter().chain(&shown.histogram).chain(&shown.below).flat_map(|v| v.to_le_bytes()));
         out.extend(p.rgba8());
         Ok(out)
+    }
+
+    /// Measures the haze around the Milky Way. `solution` is the answer of [`SkyFinder::find`]. Returns the
+    /// measurement as JSON, or nothing when it cannot be done in this picture.
+    pub fn locate(&mut self, solution: &str) -> Outcome<Option<String>> {
+        self.0.locate(&parse::<Solution>(solution)?).map(json).transpose()
+    }
+
+    /// Takes the answer of [`Self::locate`] for the same picture.
+    pub fn set_haze(&mut self, haze: &str) -> Outcome<()> {
+        self.0.set_haze(parse(haze)?);
+        Ok(())
     }
 
     /// Small pictures before the layers and after each one. As 32-bit numbers: width, height. Then

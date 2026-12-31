@@ -4,6 +4,7 @@ import type { Counts } from "./charts";
 import { $, button, clamp, closeMenu, element, menu, menuItem, pressed, row, say, segment, slider, toggle } from "./dom";
 import type { Range } from "./dom";
 import { develop, download } from "./files";
+import { findHaze } from "./haze";
 import type { FileKind } from "./files";
 import { WHOLE, fits, quarter, refit, spin } from "./frame";
 import type { Icon } from "./icons";
@@ -53,7 +54,7 @@ const PHONE = matchMedia("(max-width: 640px)");
 /** A panel stands beside the picture, so it takes no height. */
 const BESIDE = matchMedia("(min-width: 1020px) and (min-aspect-ratio: 1/1)");
 
-export type Opened = { width: number; height: number; corners: boolean; land: boolean; trails: boolean; lamps: boolean; shape: StarShape; before: HTMLCanvasElement };
+export type Opened = { width: number; height: number; corners: boolean; haze: boolean; land: boolean; trails: boolean; lamps: boolean; shape: StarShape; before: HTMLCanvasElement };
 /** The photos of this stack. The browser forgets them when the page closes. */
 export type Source = {
   /** The photos by their number, or nothing when the user must select them first. */
@@ -78,7 +79,7 @@ export class Studio {
   /** Colour under the pointer, and its position in the file. */
   point: { x: number; y: number; colour: number[] } | undefined;
   /** Sliders that only some pictures have. */
-  readonly has: { corners: boolean; land: boolean; stars: boolean; starlight: boolean; deblur: boolean; glow: boolean };
+  readonly has: { corners: boolean; haze: boolean; land: boolean; stars: boolean; starlight: boolean; deblur: boolean; glow: boolean };
   /** What the deblur slider can do, or why it cannot. */
   readonly starShape: StarShape;
   /** Lines that correct the border between sky and landscape. */
@@ -105,8 +106,8 @@ export class Studio {
   private brushBox = element("div", { id: "brush" });
 
   constructor(readonly model: Model, private remote: Remote, readonly file: Result, private opened: Opened, private leave: (open: boolean) => void, readonly source: Source) {
-    const { corners, land, trails, lamps, shape } = opened;
-    this.has = { corners, land, stars: !trails, starlight: !trails, deblur: typeof shape !== "string", glow: lamps && !trails };
+    const { corners, haze, land, trails, lamps, shape } = opened;
+    this.has = { corners, haze, land, stars: !trails, starlight: !trails, deblur: typeof shape !== "string", glow: lamps && !trails };
     this.starShape = shape;
     const page = $<HTMLTemplateElement>("workspace").content.cloneNode(true);
     $("result").replaceChildren(page);
@@ -144,6 +145,23 @@ export class Studio {
     addEventListener("resize", () => this.draw(), { signal });
     if (model.untouched) this.welcome();
     this.update();
+    if (!haze) this.clearing = this.clear().catch(() => {});
+  }
+
+  /** Ends with the search for haze. The star map waits for it, because both save the place in the sky. */
+  private clearing: Promise<void> | undefined;
+
+  /** Finds the haze around the Milky Way. The picture is ready before, and changes when the answer is there. */
+  private async clear() {
+    const found = await findHaze(this.file, this.end.signal);
+    if (!found || this.end.signal.aborted) return;
+    await this.remote.call("useHaze", this.file.dir);
+    if (this.end.signal.aborted) return;
+    this.has.haze = true;
+    this.current = "";
+    this.update();
+    // The search for the star map waits for this function, and its message has to stay.
+    if (this.model.look.haze && !this.map.searching) say("Haze removed. Base has the slider");
   }
 
   /** Saves the edits, and a small copy of the picture for the start page. */
@@ -1164,6 +1182,7 @@ export class Studio {
       if (map.searching) return;
       map.searching = true;
       try {
+        await this.clearing;
         await starmap.solve(file.dir, file.master, file.measured?.dir, signal);
       } catch (e) {
         if (signal.aborted) return;

@@ -2,6 +2,7 @@
 //! network. The steps: [`detect::Plate`] finds the stars of a finished picture, [`find`] compares them
 //! with the catalogue, and [`Solution::chart`] lists everything that a map can draw.
 
+pub mod band;
 pub mod catalogue;
 pub mod chart;
 pub mod colour;

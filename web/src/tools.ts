@@ -4,7 +4,10 @@ import type { Layer } from "./layers";
 /** Black point, midtone, white point. */
 export type Levels = [number, number, number];
 export type Look = {
-  stretch: number; background: number; colour: number; noise: number; stars: number; starlight: number;
+  stretch: number; background: number;
+  /** Closer measurement of the glow around the Milky Way. */
+  haze: number;
+  colour: number; noise: number; stars: number; starlight: number;
   corners: number; sky: number; cores: number; detail: number; warmth: number; green: number;
   /** Brightness of the landscape. */
   land: number;
@@ -27,7 +30,7 @@ export type Look = {
 export type Slider = Exclude<keyof Look, "turn" | "tilt" | "crop" | "linear" | "layers">;
 
 export const AUTO: Look = {
-  stretch: 0.5, background: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1.5, corners: 0, sky: 0.5,
+  stretch: 0.5, background: 1, haze: 1, colour: 0.5, noise: 0.5, stars: 0.5, starlight: 1.5, corners: 0, sky: 0.5,
   cores: 0, detail: 0, warmth: 0.5, green: 0.8, land: 0.5, deblur: 0, glow: 0, linear: false, layers: [], turn: 0, tilt: 0, crop: [0, 0, 1, 1], frame: 0,
 };
 
@@ -40,6 +43,7 @@ export type Tool = { key: Slider; label: string; help: string; middle?: boolean;
 export const GROUPS: { label: string; tools: Tool[] }[] = [
   { label: "Sky", tools: [
     { key: "background", label: "Light pollution removal", help: "Makes an uneven glow level." },
+    { key: "haze", label: "Haze removal", help: "Takes away the grey and coloured patches that the lens and town light leave. The star map protects the Milky Way." },
     { key: "corners", label: "Dark corner repair", help: "Replaces flat frames. The app offers it only when the darkness looks like that of a lens." },
     { key: "sky", label: "Sky darkness", help: "Deepens the background. Too much hides faint nebulae.", middle: true },
     { key: "noise", label: "Noise reduction", help: "Cleans the sky and leaves the stars sharp. The middle is enough for most pictures." },

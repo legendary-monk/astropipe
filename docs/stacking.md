@@ -166,6 +166,38 @@ Limits:
 - All photos come from one phone, and the coarser values are a copy of the effect, not another phone.
 - **A weak Milky Way through the centre of the picture loses about half of its light** (a band with 5 % of the sky brightness, added to real photos: 46 to 47 % stays in one run of photos, 23 to 29 % with an hour between the photos). This was so before this change too. Bands of 25 % and more mostly stay in a session of up to 25 minutes (82 to 113 %), but then the disc of the lens stays as well. Flats correct this.
 
+## Haze around the Milky Way
+
+A smooth surface cannot tell a ring of the lens from the Milky Way, so the light pollution removal of the editor is stiff, and patches stay. The star map knows where the Milky Way is. With it, the editor measures the haze more closely (`core/src/even.rs`):
+
+1. Measure the level of the sky between the stars in 64 x 48 cells.
+2. Fit three things at the same time: rings around the middle of the lens, a smooth surface, and the typical light of the Milky Way. The Milky Way has the same strength in all colours. Coloured light with its shape is haze.
+3. Follow what is left closely where the sky is dark. Inside the Milky Way, correct only the colour, because clouds of stars and dark lanes are real.
+4. Subtract all but the light of the Milky Way.
+
+The rule only subtracts smooth light. It draws no Milky Way: only light that the photos recorded stays. It runs for fields of 30 degrees and more without a landscape, when at least 30 % of the picture is outside of the Milky Way.
+
+Eight phone sessions, 25 photos each, with values three times coarser than in the files of the phone. Uneven sky more than 20 degrees from the Milky Way, in steps of the finished JPEG (0 to 255):
+
+| Session | Before | After | Coloured, before | Coloured, after |
+|---|---|---|---|---|
+| 4 January | 11 | **10** | 2 | **1** |
+| 15 January | 8 | 8 | 2 | **1** |
+| 17 January | 13 | **11** | 3 | **2** |
+| 22 January | 17 | **9** | 11 | **2** |
+| 27 February | 23 | **16** | 4 | **1** |
+| 4 March, lamp at the edge | 47 | **17** | 16 | **5** |
+| 10 March | 9 | **8** | 2 | **1** |
+| 16 March, lamp at the edge | 27 | **11** | 5 | **2** |
+
+These photos show no bright Milky Way. So one was added to four of the stacks, with 3 % and with 10 % of the sky light and with a shape that differs from the one in the rule. Before, 12 to 64 % of its light stayed. Now 87 to 111 % stay. M42, M8 and M13 are the same as before, byte for byte.
+
+Limits:
+
+- Haze that lies over the Milky Way and has its shape cannot be told apart from it. In a synthetic scene without a Milky Way, 17 % of the haze strength stayed in its place.
+- Weak wide light outside of the Milky Way goes away too, such as the zodiacal light or large faint nebulae. The Magellanic Clouds, Andromeda and the nebulae of the star map are protected when they are larger than one degree.
+- No real session with a bright Milky Way was tested in full quality, only a screenshot of one.
+
 ## Corner stars of a phone
 
 The lens of a phone bends the picture in waves: from the middle to the corner the scale falls, rises and falls again. A model with two distortion terms follows the inner part, where most stars are, and misses the corners by many pixels. Corner stars became lines.
