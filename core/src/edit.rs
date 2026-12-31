@@ -308,7 +308,27 @@ impl Edit {
             }
             out.lamps = lamps;
         }
+        if !finished {
+            out.whiten();
+        }
         out
+    }
+
+    /// A colour that has reached the limit of the sensor is brighter than its value. The white balance would then
+    /// give the centre of a bright star a pink colour, because green has the smallest factor. So such a colour
+    /// becomes as strong as the strongest one. The other colours are true and stay.
+    fn whiten(&mut self) {
+        let Edit { width, gain, light, planes, .. } = self;
+        par::pixels(planes, |i, p| {
+            if (0..3).all(|c| p[c] < 0.4 * gain[c]) {
+                return p;
+            }
+            let (x, y) = ((i % *width) as f32, (i / *width) as f32);
+            let sky = light.as_ref().map_or([0.0; 3], |l| [0, 1, 2].map(|c| l[c].read(x, y)));
+            let all: [f32; 3] = std::array::from_fn(|c| p[c] + sky[c]);
+            let top = all[0].max(all[1]).max(all[2]);
+            std::array::from_fn(|c| p[c] + smooth(0.8, 0.93, all[c] / gain[c]) * (top - all[c]))
+        });
     }
 
     /// Tells which pixels are too bright for the sensor.
@@ -1005,6 +1025,9 @@ const SCENE_LIFT: f32 = 0.1;
 const SCALES: usize = 5;
 /// Smallest reliable colour difference of the sky, in sensor steps.
 const COLOUR_FLOOR: f32 = 0.25;
+/// The sky has no small dark spots, so those are mostly noise. In a dense star field, they are gaps between the
+/// remains of the stars, and more contrast would make black holes of them.
+const DARK: [f32; SCALES] = [2.0, 2.0, 4.0, 2.0, 1.0];
 
 /// Wavelet noise reduction. The stack knows the noise of every pixel, so the threshold
 /// follows the real noise instead of a guess. Colour noise is reduced more than brightness
@@ -1070,8 +1093,8 @@ fn denoise(
         par::each(plane, |i, p| *p -= kept[i]);
         light = if c == 0 { std::mem::take(&mut level) } else { light };
         level = Vec::new();
-        let (strength, near) = if c == 0 { (4.5, 0.65) } else { (7.0, 0.75) };
-        shrink(plane, |i| noise[i], w, h, amount * strength, near);
+        let (strength, near, dark) = if c == 0 { (4.5, 0.65, DARK) } else { (7.0, 0.75, [2.0, 2.0, 1.0, 1.0, 1.0]) };
+        shrink(plane, |i| noise[i], (w, h), amount * strength, near, dark);
         if c > 0 {
             // Wide colour differences far below one sensor step come from rounding.
             let measured = || median(&mut plane.iter().step_by(17).copied().collect::<Vec<_>>());
@@ -1188,8 +1211,16 @@ pub(crate) fn local_level(plane: &[f32], w: usize, h: usize) -> Vec<f32> {
 
 /// Takes the noise out of each scale. In the two finest scales a pixel is judged together with its
 /// neighbours, because light covers several pixels and grain does not. A mean varies less than one pixel,
-/// so `near` lowers the limit there.
-fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32 + Sync, w: usize, h: usize, strength: f32, near: f32) {
+/// so `near` lowers the limit there. `dark` raises the limit of each scale for places darker than their
+/// surroundings.
+fn shrink(
+    plane: &mut [f32],
+    noise: impl Fn(usize) -> f32 + Sync,
+    (w, h): (usize, usize),
+    strength: f32,
+    near: f32,
+    dark: [f32; SCALES],
+) {
     let mut smooth = plane.to_vec();
     let mut next = vec![0f32; w * h];
     let mut line = Vec::new();
@@ -1198,7 +1229,7 @@ fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32 + Sync, w: usize, h: u
     let mut typical: Vec<f32> = (0..w * h).step_by(17).map(&noise).filter(|v| *v > 0.0).collect();
     let typical = median(&mut typical).max(1e-12);
     let (mut finer, mut fall) = (0f32, 0f32);
-    for scale in 0..SCALES {
+    for (scale, under) in dark.into_iter().enumerate() {
         blur(&smooth, &mut next, &mut line, w, h, 1 << scale);
         // Measured noise of this scale. Covers any correlation between pixels.
         let sample = |i: usize| (noise(i * 13) > 0.0).then(|| (smooth[i * 13] - next[i * 13]).abs());
@@ -1220,7 +1251,6 @@ fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32 + Sync, w: usize, h: u
         let strength = if scale < 2 { near * strength } else { strength };
         // Blocks without calls inside, so the compiler can use vector instructions.
         const SIDE: usize = 256;
-        let under = if scale < 2 { 2.0 } else { 1.0 };
         par::rows(plane, SIDE, |k, plane| {
             let at = k * SIDE;
             let mut grain = [0f32; SIDE];
@@ -1233,7 +1263,6 @@ fn shrink(plane: &mut [f32], noise: impl Fn(usize) -> f32 + Sync, w: usize, h: u
             }
             for ((((p, s), n), g), d2) in plane.iter_mut().zip(smooth).zip(next).zip(&grain).zip(&strong) {
                 let d = s - n;
-                // The sky has no small dark spots, so those are always noise.
                 let t = strength * level * g * if d < 0.0 { under } else { 1.0 };
                 // Keeps strong detail unchanged and fades weak detail smoothly.
                 let share = 1.0 - t * t / d2.max(1e-20);
@@ -1850,7 +1879,7 @@ impl Preview {
             };
             if layer.effect == Effect::Away {
                 // The preview finds the stars, and each pixel gives away its own light.
-                let share = layers::mask_of(layer, &below, w, h, k);
+                let share = layers::mask_of(layer, &below, w, h, k, &stars);
                 if let Some(cover) = Cover::grown(&below, w, h, k) {
                     let mut i = 0;
                     each_pixel(rgb, |p| {
@@ -1871,6 +1900,15 @@ impl Preview {
             }
             small = Some((n + 1, above, left));
         }
+    }
+
+    /// The automatic picture shows the Milky Way and darker sky beside it.
+    pub fn shows_milky_way(&mut self) -> bool {
+        if self.edit.has_land() || self.edit.trails || self.edit.finished.is_some() {
+            return false;
+        }
+        let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
+        layers::shows_milky_way(self.base(&Look::default()), w, h, scale)
     }
 
     /// Small pictures: before the layers, then after each layer. Without the border.
@@ -1894,7 +1932,8 @@ impl Preview {
     pub fn mask(&mut self, look: &Look, layer: usize) -> Vec<u8> {
         let (w, h, scale) = (self.edit.width, self.edit.height, self.edit.scale);
         let Some(l) = look.layers.get(layer) else { return Vec::new() };
-        let mask = layers::mask_of(l, self.below(look, layer), w, h, scale);
+        let (_, rgb, kept) = self.under(look, layer);
+        let mask = layers::mask_of(l, rgb, w, h, scale, kept);
         let share = |i: usize| mask.as_ref().map_or(255, |m| (m[i] * 255.0).round() as u8);
         View::new(w, h, look).pixels().map(|i| i.map_or(0, share)).collect()
     }
@@ -2081,7 +2120,7 @@ mod tests {
         let wave = |x: usize, y: usize| 0.6 * ((x as f32 / 9.0).sin() + (y as f32 / 9.0).sin());
         let light: Vec<f32> = (0..w * h).map(|i| wave(i % w, i / w)).collect();
         let mut plane: Vec<f32> = light.iter().map(|l| l + rng.normal() as f32).collect();
-        shrink(&mut plane, |_| 1.0, w, h, 2.25, 0.65);
+        shrink(&mut plane, |_| 1.0, (w, h), 2.25, 0.65, DARK);
         let mean = |f: &dyn Fn(usize) -> f32| (0..w * h).map(f).sum::<f32>() / (w * h) as f32;
         let kept = mean(&|i| plane[i] * light[i]) / mean(&|i| light[i] * light[i]);
         let left = mean(&|i| (plane[i] - light[i]).powi(2)).sqrt();

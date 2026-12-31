@@ -31,6 +31,9 @@ export const AUTO: Look = {
   cores: 0, detail: 0, warmth: 0.5, green: 0.8, land: 0.5, deblur: 0, glow: 0, linear: false, layers: [], turn: 0, tilt: 0, crop: [0, 0, 1, 1], frame: 0,
 };
 
+/** Brightness that the automatic curve gives to the empty sky. */
+export const AUTO_SKY = 0.11;
+
 /** These tools need the automatic brightness curve. */
 export const NEED_CURVE: Slider[] = ["stretch", "cores", "detail", "sky", "colour", "stars", "starlight", "land"];
 

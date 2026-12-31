@@ -390,3 +390,68 @@ fn a_tilt_turns_around_the_centre() {
         assert_eq!(edit.render(&look(15.0, turn)).rgb[..3], [0; 3]);
     }
 }
+
+/// A burnt star is white without the brightness curve too, although the white balance has other factors for
+/// red and blue. A red star that is burnt in red only stays red.
+#[test]
+fn a_burnt_star_is_white_in_the_light_as_recorded() {
+    let mut linear = stack(0.0, 0.0);
+    // The colours of a phone camera.
+    linear.source.to_srgb = Some([[1.65, -0.6, -0.05], [-0.13, 1.37, -0.24], [0.02, -0.5, 1.48]]);
+    for y in 0..H {
+        for x in 0..W {
+            let near = |cx: f32| (x as f32 - cx).hypot(y as f32 - 200.0) < 7.0;
+            for (c, p) in linear.rgb.iter_mut().enumerate() {
+                if near(200.0) {
+                    p[y * W + x] = [0.97, 0.99, 0.96][c];
+                } else if near(400.0) {
+                    p[y * W + x] = [0.97, 0.3, 0.1][c];
+                }
+            }
+        }
+    }
+    let p = Edit::new(linear).render(&Look { linear: true, levels: half(), ..Look::default() });
+    let (white, red) = (patch(&p, 195, 195), patch(&p, 395, 195));
+    println!("white {white:?}, red {red:?}");
+    assert!(white.iter().all(|v| (v - white[1]).abs() < 0.02), "{white:?}");
+    assert!(red[1] < 0.5 * red[0] && red[2] < red[1], "{red:?}");
+}
+
+/// Output below white, so that differences show.
+fn half() -> [[f32; 3]; 4] {
+    [[0.0, 0.7, 1.0], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0]]
+}
+
+/// Between the stars of a dense field, the noise reduction leaves no black holes.
+#[test]
+fn a_dense_star_field_gets_no_dark_spots() {
+    let mut rng = Rng::new(11);
+    let mut linear = stack(0.0, 0.0);
+    for n in 0..3000 {
+        let (x, y) = (4.0 + rng.uniform() as f32 * (W - 9) as f32, 4.0 + rng.uniform() as f32 * (H - 9) as f32);
+        let peak = 0.0008 * (n as f32 / 3000.0 + 0.002).powf(-0.95);
+        for i in 0..81 {
+            let (px, py) = (x as usize + i % 9 - 4, y as usize + i / 9 - 4);
+            let d2 = (px as f32 - x).powi(2) + (py as f32 - y).powi(2);
+            linear.rgb.iter_mut().for_each(|p| p[py * W + px] += peak * (-d2 / 3.6).exp());
+        }
+    }
+    // More contrast than usual, as a person adds it.
+    let strong = [[0.08, 0.4, 0.9], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0]];
+    let p = Edit::new(linear).render(&Look { levels: strong, ..Look::default() });
+    let light: Vec<f32> = p.rgb.chunks(3).map(|v| v.iter().map(|v| *v as f32).sum::<f32>() / 3.0 / 65535.0).collect();
+    // A small place that has less than half of the light around it.
+    let mean = |x: usize, y: usize| (0..9).map(|i| light[(y + i / 3 - 1) * W + x + i % 3 - 1]).sum::<f32>() / 9.0;
+    let (mut holes, mut all) = (0, 0);
+    for y in (20..H - 20).step_by(2) {
+        for x in (20..W - 20).step_by(2) {
+            let mut near: Vec<f32> = (0..225).map(|i| light[(y + i / 15 * 2 - 14) * W + x + i % 15 * 2 - 14]).collect();
+            near.sort_by(f32::total_cmp);
+            holes += usize::from(mean(x, y) < 0.5 * near[112]);
+            all += 1;
+        }
+    }
+    let holes = holes as f32 / all as f32;
+    println!("holes {:.2} %", 100.0 * holes);
+    assert!(holes < 0.005, "{holes}");
+}

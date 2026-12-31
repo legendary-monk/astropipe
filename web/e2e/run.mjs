@@ -1079,6 +1079,9 @@ async function starsApart(file) {
   assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Curves", "3. Curves", "4. Stars back", "5. Star spikes"]);
   while (await page.getByRole("button", { name: /^Undo ./ }).isEnabled().catch(() => false)) await e.go("Undo");
   await e.show("actions");
+  await e.tap("Isolate the Milky Way");
+  assert.deepEqual(await e.passes(), ["Automatic base", "1. Stars away", "2. Haze beside the Milky Way", "3. Grey sky beside it", "4. Milky Way contrast", "5. Stars back"]);
+  await e.go("Undo");
   await e.tap("Deep nebula, stars apart");
   await e.fits();
   assert.equal((await e.passes()).length, 7);

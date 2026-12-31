@@ -9,7 +9,8 @@ import { Options } from "./stacking";
 import { $, button, element, tooltips } from "./dom";
 import { Model } from "./model";
 import { Studio } from "./studio";
-import { AUTO } from "./tools";
+import { milkyWay } from "./layers";
+import { AUTO, AUTO_SKY } from "./tools";
 import { example } from "./example";
 import { LiveView, listRejected } from "./live";
 import { Landing } from "./landing";
@@ -416,8 +417,8 @@ async function openResult(r: Result) {
   const remote = new Remote();
   let mine = ++visit;
   try {
-    const { lens, ...facts } = await remote.call("openPreview", r.dir, r.preview);
-    let auto = { ...AUTO, corners: lens && r.imported ? 1 : 0 };
+    const { lens, milky, ...facts } = await remote.call("openPreview", r.dir, r.preview);
+    let auto = { ...AUTO, corners: lens && r.imported ? 1 : 0, layers: milky ? milkyWay(AUTO_SKY) : [] };
     // A finished picture already has contrast and colour. The full strength would double them.
     if ((JSON.parse(r.master) as { finished?: boolean }).finished) auto = { ...auto, stretch: 0.4, colour: 0.4 };
     const before = await firstPicture(r);

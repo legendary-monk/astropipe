@@ -988,3 +988,46 @@ fn the_heart_of_a_nebula_is_no_star() {
         assert!(b > 0.9 * a);
     }
 }
+
+/// Faint stars, close together in the lower half, and a wide haze in the upper half.
+fn band(low: usize, high: usize) -> Edit {
+    let mut rng = Rng::new(9);
+    let mut light = vec![0f32; W * H];
+    let mut add = |n: usize, from: usize, to: usize| {
+        for _ in 0..n {
+            let x = 3 + (rng.uniform() * (W - 7) as f64) as usize;
+            let y = from.max(3) + (rng.uniform() * (to - from - 7) as f64) as usize;
+            let peak = 0.006 + 0.02 * rng.uniform() as f32;
+            for j in 0..25 {
+                let d2 = ((j % 5) as f32 - 2.0).powi(2) + ((j / 5) as f32 - 2.0).powi(2);
+                light[(y + j / 5 - 2) * W + x + j % 5 - 2] += peak * (-d2 / 1.5).exp();
+            }
+        }
+    };
+    add(high, 0, H / 2);
+    add(low, H / 2, H);
+    scene(1, |c, x, y| {
+        let far = ((x as f32 - 200.0).powi(2) + (y as f32 - 120.0).powi(2)) / (2.0 * 70f32.powi(2));
+        light[y * W + x] + 0.004 * [1.2, 1.0, 0.8][c] * (-far).exp()
+    })
+}
+
+#[test]
+fn the_stars_show_where_the_milky_way_is() {
+    let mut view = Preview::new(band(5000, 700));
+    assert!(view.shows_milky_way());
+    let layer = masked(Area::MilkyWay, lift());
+    let mean = |m: &[u8], x: usize, y: usize| {
+        (0..1600).map(|i| m[(y + i / 40) * W + x + i % 40] as f32 / 255.0).sum::<f32>() / 1600.0
+    };
+    // The area stays the same while a layer below holds the stars.
+    for (look, n) in [(with(vec![layer.clone()]), 0), (with(vec![Layer::new(Effect::Away), layer]), 1)] {
+        let mask = view.mask(&look, n);
+        let (inside, haze) = (mean(&mask, 480, 480), mean(&mask, 180, 100));
+        println!("Milky Way {inside:.2}, haze {haze:.2}");
+        assert!(inside > 0.9 && haze < 0.05, "{inside} {haze}");
+    }
+    // The same number of stars everywhere is no band, and a few stars are none either.
+    assert!(!Preview::new(band(3000, 3000)).shows_milky_way());
+    assert!(!Preview::new(plain(1)).shows_milky_way());
+}

@@ -681,6 +681,10 @@ impl Easel {
         Ok(out)
     }
 
+    pub fn shows_milky_way(&mut self) -> bool {
+        self.0.shows_milky_way()
+    }
+
     /// Share of a layer at each visible pixel, from 0 to 255.
     pub fn mask(&mut self, look: &str, layer: usize) -> Outcome<Vec<u8>> {
         Ok(self.0.mask(&parse::<Look>(look)?, layer))
