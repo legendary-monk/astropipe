@@ -90,6 +90,9 @@ pub enum Area {
     Sky,
     /// Everything bright, such as the core of a nebula.
     Bright,
+    /// Where the faint stars stand close together. Haze and the glow of towns are bright too, but they bring
+    /// no stars.
+    MilkyWay,
 }
 
 fn usual_edge() -> f32 {
@@ -252,7 +255,7 @@ pub(crate) fn apply_with(
         let ready = ready.filter(|_| i == 0);
         let opacity = layer.opacity.clamp(0.0, 1.0);
         let nebula = layer.marked(&grid);
-        let mask = if nebula.is_some() { None } else { mask(&layer.mask, rgb, &grid) };
+        let mask = if nebula.is_some() { None } else { mask(&layer.mask, rgb, &grid, kept) };
         let weight = |i: usize| opacity * mask.as_ref().map_or(1.0, |m| m[i]);
         match layer.effect {
             Effect::Away => {
@@ -296,11 +299,11 @@ pub(crate) fn apply_with(
 }
 
 /// Share of the layer at each pixel. `None` stands for everywhere.
-pub(crate) fn mask_of(layer: &Layer, rgb: &Planes, w: usize, h: usize, scale: usize) -> Option<Vec<f32>> {
+pub(crate) fn mask_of(layer: &Layer, rgb: &Planes, w: usize, h: usize, scale: usize, kept: &Kept) -> Option<Vec<f32>> {
     let grid = Grid::new(w, h, scale);
     match layer.marked(&grid) {
         Some(nebula) => Some(grid.grow(&nebula)),
-        None => mask(&layer.mask, rgb, &grid),
+        None => mask(&layer.mask, rgb, &grid, kept),
     }
 }
 
@@ -864,6 +867,17 @@ impl Kept {
         rest
     }
 
+    /// Adds the brightness of the stars to a grid plane.
+    fn add_to(&self, light: &mut [f32], rgb: &Planes, g: &Grid) {
+        for &(i, star) in &self.0 {
+            let (x, y) = (i as usize % g.w / g.k, i as usize / g.w / g.k);
+            if x < g.sw && y < g.sh {
+                let added = std::array::from_fn(|c| (1.0 - rgb[c][i as usize]) * star[c]);
+                light[y * g.sw + x] += luminance(added) / (g.k * g.k) as f32;
+            }
+        }
+    }
+
     /// Adds the stars to the picture. `join` gets the pixel without and with its star.
     fn put(
         &mut self,
@@ -889,8 +903,8 @@ impl Kept {
 
 // --------------------------------------------------------------------------------- masks
 
-fn mask(m: &Mask, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
-    let mut out = area(m.area, rgb, g);
+fn mask(m: &Mask, rgb: &Planes, g: &Grid, kept: &Kept) -> Option<Vec<f32>> {
+    let mut out = area(m.area, rgb, g, kept);
     // Without another area, the painted one turns around.
     let turned = m.invert && m.area == Area::All && !m.strokes.is_empty();
     if m.invert && !turned {
@@ -915,12 +929,15 @@ fn painted(strokes: &[Stroke], g: &Grid) -> Option<Vec<f32>> {
     Some(out)
 }
 
-fn area(area: Area, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
+fn area(area: Area, rgb: &Planes, g: &Grid, kept: &Kept) -> Option<Vec<f32>> {
     if area == Area::All {
         return None;
     }
     let mut light = g.light(rgb);
     let mut glow = g.glow(rgb);
+    if area == Area::MilkyWay {
+        kept.add_to(&mut light, rgb, g);
+    }
     if let Some(lift) = Lift::of(&light) {
         light.iter_mut().chain(&mut glow).for_each(|v| *v = lift.up(*v));
     }
@@ -933,6 +950,9 @@ fn area(area: Area, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
     }
     if g.too_small() {
         return Some(vec![0.0; g.cells()]);
+    }
+    if area == Area::MilkyWay {
+        return Some(Crowd::count(&light, g).band());
     }
     let stars = Stars::find(&light, &glow, g);
     if area == Area::Stars {
@@ -960,6 +980,46 @@ fn area(area: Area, rgb: &Planes, g: &Grid) -> Option<Vec<f32>> {
             })
             .collect(),
     )
+}
+
+/// How many stars stand around each place.
+struct Crowd {
+    stars: usize,
+    /// The plane holds the stars per cell, `low` is typical for the emptier sky and `high` for the fullest part.
+    around: Vec<f32>,
+    low: f32,
+    high: f32,
+}
+
+impl Crowd {
+    fn count(light: &[f32], g: &Grid) -> Self {
+        let open = Stars::open(light, g, SMALL);
+        let near: Vec<f32> = light.iter().zip(open).map(|(l, o)| l - o).collect();
+        let side = g.sw.max(g.sh) as f32 / GRID;
+        let gaps = |all: &[f32]| all.iter().map(|v| ((v * side).round() as usize).max(1)).collect::<Vec<_>>();
+        // At the edges of a stack, fewer photos give more grain, and its peaks are no stars.
+        let mut grain = local_level(&near, g.sw, g.sh);
+        g.blur(&mut grain, &gaps(&[8.0, 16.0]));
+        let peak = g.highest(&near, 1);
+        // Each star counts once, so a few bright ones do not make a crowd.
+        let star = |i: usize| near[i] >= peak[i] && near[i] > (5.0 * grain[i]).max(0.03);
+        let mut around: Vec<f32> = (0..near.len()).map(|i| f32::from(star(i))).collect();
+        let stars = around.iter().sum::<f32>() as usize;
+        g.blur(&mut around, &gaps(&[1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 32.0]));
+        let mut sorted: Vec<f32> = around.iter().step_by((around.len() / 50_000).max(1)).copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let at = |q: f32| sorted[((sorted.len() - 1) as f32 * q) as usize];
+        Crowd { stars, low: at(0.2), high: at(0.9), around }
+    }
+
+    /// Share of the Milky Way at each place. Nothing when the picture has too few stars, or about the same
+    /// number everywhere.
+    fn band(self) -> Vec<f32> {
+        let Crowd { stars, around, low, high } = self;
+        let found = stars >= 600 && high >= 1.8 * low;
+        let step = |k: f32| low + k * (high - low);
+        around.iter().map(|v| if found { smooth(step(0.2), step(0.75), *v) } else { 0.0 }).collect()
+    }
 }
 
 /// Brightness of the empty sky, and how uneven it is.
