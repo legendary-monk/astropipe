@@ -298,7 +298,8 @@ fn orion(view: &View, truth: &Truth, sky: &Sky, rng: &mut Rng) -> Linear {
 }
 
 /// Winter sky with coloured stars. Without the camera factors, a star like the average spiral galaxy is grey.
-fn coloured(view: &View, [red, blue]: [f64; 2]) -> Linear {
+/// `wide` is the width of a star in each colour, 1 for 2.8 pixels.
+fn coloured(view: &View, [red, blue]: [f64; 2], wide: [f64; 3]) -> Linear {
     let (w, h) = (view.size[0] as usize, view.size[1] as usize);
     let mut rng = Rng::new(11);
     let half = view.size[0].hypot(view.size[1]) / 2.0;
@@ -317,7 +318,10 @@ fn coloured(view: &View, [red, blue]: [f64; 2]) -> Linear {
         for j in y as usize - 8..=y as usize + 8 {
             for i in x as usize - 8..=x as usize + 8 {
                 let d2 = (i as f64 - x).powi(2) + (j as f64 - y).powi(2);
-                (0..3).for_each(|c| rgb[c][j * w + i] += (light[c] * (-d2 / 2.9).exp()).min(1.0) as f32);
+                for c in 0..3 {
+                    let area = wide[c].powi(2);
+                    rgb[c][j * w + i] += (light[c] / area * (-d2 / 2.9 / area).exp()).min(1.0) as f32;
+                }
             }
         }
     }
@@ -329,7 +333,7 @@ fn coloured(view: &View, [red, blue]: [f64; 2]) -> Linear {
 #[test]
 fn finds_white_from_known_star_colours() {
     let view = View { size: [2000.0, 1500.0], ..PHONE };
-    let picture = coloured(&view, [2.0, 1.6]);
+    let picture = coloured(&view, [2.0, 1.6], [1.0; 3]);
     let white = colour::white(&picture).unwrap();
     println!("{white:?}");
     assert!((white.gain[0] / 2.0 - 1.0).abs() < 0.02 && (white.gain[2] / 1.6 - 1.0).abs() < 0.02);
@@ -338,8 +342,13 @@ fn finds_white_from_known_star_colours() {
     assert!(colour::white(&Linear { finished: true, ..picture.clone() }).is_none());
     assert!(colour::white(&Linear { trails: true, ..picture.clone() }).is_none());
     // The mirrored sky of a telescope works too.
-    let mirrored = colour::white(&coloured(&View { mirrored: true, ..view.clone() }, [2.0, 1.6])).unwrap();
+    let mirrored = colour::white(&coloured(&View { mirrored: true, ..view.clone() }, [2.0, 1.6], [1.0; 3])).unwrap();
     assert!((mirrored.gain[0] / 2.0 - 1.0).abs() < 0.02);
+    // A lens draws the colours with different widths. The factors must not follow the sharpness.
+    let wide = coloured(&view, [2.0, 1.6], [1.2, 1.3, 1.6]);
+    let fringed = colour::white(&wide).unwrap();
+    println!("{fringed:?}");
+    assert!((fringed.gain[0] / 2.0 - 1.0).abs() < 0.03 && (fringed.gain[2] / 1.6 - 1.0).abs() < 0.03);
     // Stars at places that no catalogue has give no answer.
     let mut other = picture;
     for plane in &mut other.rgb {

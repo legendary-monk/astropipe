@@ -130,11 +130,18 @@ impl Plate {
 
     /// Stars of the sky in pixels of the picture, brightest first, and the landscape.
     pub fn stars(self) -> (Vec<Spot>, Option<Ground>) {
+        let (spots, ground, _) = self.measured();
+        (spots, ground)
+    }
+
+    /// The same, and the typical width of a star in pixels.
+    pub fn measured(self) -> (Vec<Spot>, Option<Ground>, f64) {
         let (w, h, f) = (self.width as f64, self.height as f64, self.factor as f64);
         let stars = analyse(&self.frame).0.stars;
         let full = |v: f32| (v as f64 + 0.5) * f - 0.5;
         let spots = stars.iter().map(|s| [full(s.x), full(s.y), s.flux as f64]);
         let sky = |s: &Spot| self.ground.as_ref().is_none_or(|g| !g.hides(s[0] / w, s[1] / h));
-        (spots.filter(sky).collect(), self.ground)
+        let width = median(&mut stars.iter().map(|s| s.fwhm).collect::<Vec<_>>()) as f64 * f;
+        (spots.filter(sky).collect(), self.ground, width)
     }
 }
