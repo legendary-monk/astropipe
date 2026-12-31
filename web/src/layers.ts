@@ -42,7 +42,7 @@ export const isGrey = ({ at, noise }: { at: Lch; noise: number }) => at[1] < Mat
 export const neutralArea = (at: Lch): Effect => ({ kind: "neutral", at, amount: 0.8, light: 0.08 });
 export type Kind = Effect["kind"];
 export type Blend = "normal" | "lighten" | "darken" | "screen" | "multiply" | "overlay" | "light" | "colour";
-export type Area = "all" | "stars" | "giants" | "nebula" | "sky" | "bright";
+export type Area = "all" | "stars" | "giants" | "nebula" | "sky" | "bright" | "milkyway";
 /** `fill` covers the area inside the line. */
 export type Stroke = { r: number; erase: boolean; fill: boolean; strength: number; soft?: number; points: Point[] };
 /** A mask without strokes acts everywhere. This stroke has no points, so a mask with it acts nowhere until the user paints. */
@@ -59,7 +59,7 @@ export const BLENDS: [Blend, string][] = [
 ];
 export const AREAS: [Area, string][] = [
   ["all", "Everywhere"], ["stars", "All stars"], ["giants", "Bright stars"],
-  ["nebula", "Nebulae"], ["sky", "Empty sky"], ["bright", "Bright areas"],
+  ["nebula", "Nebulae"], ["sky", "Empty sky"], ["bright", "Bright areas"], ["milkyway", "Milky Way"],
 ];
 
 /** `from` is the lowest slider position, `unit` the number shown at 1. */
@@ -248,6 +248,18 @@ export const topOf = (layers: Layer[]) => {
 
 const all = (points: Point[]): Effect => ({ kind: "curves", points: [points, line(), line(), line()] });
 
+/** Takes the haze away beside the Milky Way, and gives its faint light more contrast. The stars show where it is. */
+export function milkyWay(sky: number): Layer[] {
+  const s = Math.min(sky, 0.3), beside = { area: "milkyway", invert: true } as const;
+  return [
+    layer(KINDS.away.start()),
+    layer({ ...all([[0, 0], [0.85 * s, 0.85 * s], [s, 0.93 * s], [s + 0.19, s + 0.005], [0.7, 0.5], [1, 1]]), keep: true } as Effect, "Haze beside the Milky Way", beside),
+    layer(colour({ saturation: -0.7, calm: false }), "Grey sky beside it", beside),
+    layer({ ...all([[0, 0], [s, 0.5 * s], [s + 0.025, s + 0.025], [s + 0.09, s + 0.17], [0.6, 0.68], [1, 1]]), keep: true } as Effect, "Milky Way contrast"),
+    layer(KINDS.back.start()),
+  ];
+}
+
 /** Each action adds ordinary layers, so every step stays open to change. A number is the width of
  *  a black border. `sky` is the brightness of the empty sky. */
 export const ACTIONS: { group: string; items: [string, (sky: number) => Layer[] | number][] }[] = [
@@ -272,6 +284,7 @@ export const ACTIONS: { group: string; items: [string, (sky: number) => Layer[] 
     ["Horizontal banding reduction", () => [layer({ kind: "banding", rows: 1, columns: 0 }, "Horizontal banding")]],
     ["Vertical banding reduction", () => [layer({ kind: "banding", rows: 0, columns: 1 }, "Vertical banding")]],
   ] },
+  { group: "Milky Way", items: [["Isolate the Milky Way", milkyWay]] },
   { group: "Nebulae and galaxies", items: [
     ["Edit without the stars", () => [layer(KINDS.away.start()), layer(KINDS.back.start())]],
     ["Deep nebula, stars apart", (sky) => [

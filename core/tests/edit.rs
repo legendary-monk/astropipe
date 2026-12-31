@@ -1,10 +1,10 @@
 use std::io::Cursor;
 
-use astro_core::edit::{Edit, Look, Picture};
+use astro_core::edit::{Edit, Look, Picture, Preview};
 use astro_core::export;
 use astro_core::frame::Source;
 use astro_core::landscape::compose::Field;
-use astro_core::linear::Linear;
+use astro_core::linear::{Linear, Rect};
 use astro_synth::rng::Rng;
 use image::{ImageDecoder, ImageReader};
 
@@ -389,4 +389,98 @@ fn a_tilt_turns_around_the_centre() {
         // The corners have no picture.
         assert_eq!(edit.render(&look(15.0, turn)).rgb[..3], [0; 3]);
     }
+}
+
+/// Burnt stars at x = 400 (white) and x = 200 (red, burnt in red only), recorded with the colours of a phone
+/// camera. `glow` is sky light on the right side that the stack does not contain. Returns the colours of both
+/// stars in the full picture and in the zoomed view, in the light as recorded.
+fn burnt_stars(glow: f32) -> [[[f32; 3]; 2]; 2] {
+    let mut linear = stack(0.0, 0.0);
+    linear.source.to_srgb = Some([[1.65, -0.6, -0.05], [-0.13, 1.37, -0.24], [0.02, -0.5, 1.48]]);
+    let light = |x: usize| if x > 280 { glow } else { 0.0 };
+    for y in 0..H {
+        for x in 0..W {
+            let near = |cx: f32| (x as f32 - cx).hypot(y as f32 - 200.0) < 7.0;
+            for (c, p) in linear.rgb.iter_mut().enumerate() {
+                if near(400.0) {
+                    p[y * W + x] = [0.97, 0.99, 0.96][c] - light(x);
+                } else if near(200.0) {
+                    p[y * W + x] = [0.97, 0.3, 0.1][c];
+                }
+            }
+        }
+    }
+    if glow > 0.0 {
+        let v = (0..W / 16 * (H / 16)).map(|i| light(i % (W / 16) * 16 + 8)).collect();
+        let field = Field::new(16, W / 16, v);
+        linear.light = Some([field.clone(), field.clone(), field]);
+    }
+    let look = Look { linear: true, levels: half(), ..Look::default() };
+    let edit = Edit::new(linear.clone());
+    let p = edit.render(&look);
+    let mut preview = Preview::new(edit.reduced(2));
+    let zoomed = [400, 200].map(|x| {
+        let area = Rect { x: x - 20, y: 180, width: 40, height: 40 };
+        let around = preview.detail_area(area);
+        let cut = |p: &Vec<f32>| {
+            let rows = p.chunks(W).skip(around.y).take(around.height);
+            rows.flat_map(|r| &r[around.x..around.x + around.width]).copied().collect()
+        };
+        let planes = linear.rgb.iter().chain(&linear.variance).map(cut).collect();
+        patch(&preview.detail(&look, area, planes).expect("the planes fit"), 15, 15)
+    });
+    [[395, 195].map(|x| patch(&p, x, 195)), zoomed]
+}
+
+/// A burnt star is white without the brightness curve too, although the white balance has other factors for
+/// red and blue. A red star that is burnt in red only stays red. The zoomed view shows the same colours.
+#[test]
+fn a_burnt_star_is_white_in_the_light_as_recorded() {
+    for [white, red] in burnt_stars(0.0) {
+        println!("white {white:?}, red {red:?}");
+        assert!(white.iter().all(|v| (v - white[1]).abs() < 0.02), "{white:?}");
+        assert!(red[1] < 0.5 * red[0] && red[2] < red[1], "{red:?}");
+    }
+    let [full, zoomed] = burnt_stars(0.4);
+    println!("with sky light: {full:?}, zoomed {zoomed:?}");
+    assert!(full.as_flattened().iter().zip(zoomed.as_flattened()).all(|(a, b)| (a - b).abs() < 0.05));
+}
+
+/// Output below white, so that differences show.
+fn half() -> [[f32; 3]; 4] {
+    [[0.0, 0.7, 1.0], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0]]
+}
+
+/// Between the stars of a dense field, the noise reduction leaves no black holes.
+#[test]
+fn a_dense_star_field_gets_no_dark_spots() {
+    let mut rng = Rng::new(11);
+    let mut linear = stack(0.0, 0.0);
+    for n in 0..3000 {
+        let (x, y) = (4.0 + rng.uniform() as f32 * (W - 9) as f32, 4.0 + rng.uniform() as f32 * (H - 9) as f32);
+        let peak = 0.0008 * (n as f32 / 3000.0 + 0.002).powf(-0.95);
+        for i in 0..81 {
+            let (px, py) = (x as usize + i % 9 - 4, y as usize + i / 9 - 4);
+            let d2 = (px as f32 - x).powi(2) + (py as f32 - y).powi(2);
+            linear.rgb.iter_mut().for_each(|p| p[py * W + px] += peak * (-d2 / 3.6).exp());
+        }
+    }
+    // More contrast than usual, as a person adds it.
+    let strong = [[0.08, 0.4, 0.9], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0], [0.0, 0.5, 1.0]];
+    let p = Edit::new(linear).render(&Look { levels: strong, ..Look::default() });
+    let light: Vec<f32> = p.rgb.chunks(3).map(|v| v.iter().map(|v| *v as f32).sum::<f32>() / 3.0 / 65535.0).collect();
+    // A small place that has less than half of the light around it.
+    let mean = |x: usize, y: usize| (0..9).map(|i| light[(y + i / 3 - 1) * W + x + i % 3 - 1]).sum::<f32>() / 9.0;
+    let (mut holes, mut all) = (0, 0);
+    for y in (20..H - 20).step_by(2) {
+        for x in (20..W - 20).step_by(2) {
+            let mut near: Vec<f32> = (0..225).map(|i| light[(y + i / 15 * 2 - 14) * W + x + i % 15 * 2 - 14]).collect();
+            near.sort_by(f32::total_cmp);
+            holes += usize::from(mean(x, y) < 0.5 * near[112]);
+            all += 1;
+        }
+    }
+    let holes = holes as f32 / all as f32;
+    println!("holes {:.2} %", 100.0 * holes);
+    assert!(holes < 0.005, "{holes}");
 }
