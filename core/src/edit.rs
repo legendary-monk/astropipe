@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyse::median;
 use crate::deblur::{Blocked, Change, Measured, Shape};
+use crate::even::Haze;
 use crate::flat::Flat;
 use crate::glow::Lamps;
 use crate::landscape::compose::Field;
@@ -16,7 +17,7 @@ use crate::layers::{self, Area, Cover, Dark, Effect, Kept, Layer};
 use crate::linear::{Linear, Rect};
 use crate::par;
 use crate::pick::{self, Pick};
-use crate::starmap::colour;
+use crate::starmap::{Solution, colour};
 use crate::surface::Surface;
 
 /// Slider positions from 0 to 1. The default is the automatic result.
@@ -27,6 +28,9 @@ pub struct Look {
     pub stretch: f32,
     /// How much of the sky gradient is removed.
     pub background: f32,
+    /// How closely the sky gradient follows the sky outside of the Milky Way. Works only after
+    /// [`Edit::locate`].
+    pub haze: f32,
     pub colour: f32,
     /// Noise reduction strength.
     pub noise: f32,
@@ -74,6 +78,7 @@ impl Default for Look {
         Look {
             stretch: 0.5,
             background: 1.0,
+            haze: 1.0,
             colour: 0.5,
             noise: 0.5,
             stars: 0.5,
@@ -137,6 +142,9 @@ pub struct Edit {
     /// Light loss of the lens, and the sky gradient after its correction.
     #[serde(default)]
     flat: Option<(Flat, [Surface; 3])>,
+    /// Uneven light around the Milky Way. Needs the place of the picture on the sky.
+    #[serde(default)]
+    haze: Option<Haze>,
     /// Pixels of the full picture per pixel of this copy.
     #[serde(default = "one")]
     scale: usize,
@@ -289,6 +297,7 @@ impl Edit {
             steps,
             to_srgb: source.to_srgb,
             flat,
+            haze: None,
             scale: 1,
             finished: finished.then_some(gain),
             land,
@@ -309,6 +318,19 @@ impl Edit {
             out.lamps = lamps;
         }
         out
+    }
+
+    /// Measures the uneven light around the Milky Way. `map` tells where the full picture points on the sky.
+    /// Returns nothing when the picture has a landscape or lines instead of stars, or shows too little dark sky.
+    pub fn locate(&mut self, map: &Solution) -> Option<&Haze> {
+        let plain = self.land.is_empty() && self.light.is_none() && !self.trails;
+        self.haze = plain.then(|| Haze::find(&self.planes, [self.width, self.height], self.scale, map)).flatten();
+        self.haze.as_ref()
+    }
+
+    /// Takes the answer of [`Self::locate`] for the same picture in another size.
+    pub fn set_haze(&mut self, haze: Haze) {
+        self.haze = Some(haze);
     }
 
     /// Tells which pixels are too bright for the sensor.
@@ -393,6 +415,7 @@ impl Edit {
             steps: self.steps.clone(),
             to_srgb: self.to_srgb,
             flat: self.flat.clone(),
+            haze: self.haze.clone(),
             scale: self.scale * factor,
             finished: self.finished,
             tone: self.tone,
@@ -448,8 +471,11 @@ impl Edit {
             }
             self.correct(flat, 1, &mut noise, amount);
         }
-        for (p, sky) in rgb.iter_mut().zip(&sky) {
-            self.subtract(sky, p, look.background.clamp(0.0, 1.0));
+        for (c, (p, sky)) in rgb.iter_mut().zip(&sky).enumerate() {
+            let part = look.haze.clamp(0.0, 1.0);
+            // The corner repair changes the light that the haze was measured in.
+            let haze = self.haze.as_ref().filter(|_| part > 0.0 && look.corners == 0.0);
+            self.subtract(sky, haze.map(|h| (h, c, part)), p, look.background.clamp(0.0, 1.0));
         }
         denoise(&mut rgb, &noise, w, h, look.noise, (&self.steps, place), &mut common.tint);
         drop(noise);
@@ -484,15 +510,18 @@ impl Edit {
         rgb
     }
 
-    /// Removes the sky gradient.
-    fn subtract(&self, sky: &Surface, plane: &mut [f32], amount: f32) {
+    /// Removes the sky gradient. `haze` is the closer measurement with its colour and its share.
+    fn subtract(&self, sky: &Surface, haze: Option<(&Haze, usize, f32)>, plane: &mut [f32], amount: f32) {
         let [x0, y0, w, h] = self.place();
         let mean = sky.mean();
+        let at = |p: usize| (p as f32 + 0.5) * self.scale as f32 - 0.5;
         par::rows(plane, self.width, |y, row| {
             let v = (2 * (y + y0) + 1) as f64 / h as f64 - 1.0;
             for (x, p) in row.iter_mut().enumerate() {
                 let u = (2 * (x + x0) + 1) as f64 / w as f64 - 1.0;
-                *p -= (mean + amount as f64 * (sky.at(u, v) - mean)) as f32;
+                let light = (mean + amount as f64 * (sky.at(u, v) - mean)) as f32;
+                let close = haze.map_or(0.0, |(h, c, part)| part * (h.at(c, at(x + x0), at(y + y0), amount) - light));
+                *p -= light + close;
             }
         });
     }
@@ -1680,6 +1709,18 @@ impl Preview {
         Look { layers: look.layers[..n].to_vec(), turn, tilt, crop, frame, ..look.clone() }
     }
 
+    /// See [`Edit::locate`].
+    pub fn locate(&mut self, map: &Solution) -> Option<&Haze> {
+        (self.base, self.below, self.ready) = (None, None, None);
+        self.edit.locate(map)
+    }
+
+    /// See [`Edit::set_haze`].
+    pub fn set_haze(&mut self, haze: Haze) {
+        (self.base, self.below, self.ready) = (None, None, None);
+        self.edit.set_haze(haze);
+    }
+
     fn base(&mut self, look: &Look) -> &Planes {
         &self.start(look).1
     }
@@ -1773,6 +1814,7 @@ impl Preview {
             land,
             steps: old.steps.clone(),
             flat: old.flat.clone(),
+            haze: old.haze.clone(),
             light: old.light.clone(),
             shape: old.shape.clone(),
             lamps: old.lamps.clone(),

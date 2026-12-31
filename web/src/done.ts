@@ -2,6 +2,7 @@
 import { BINS } from "./charts";
 import { $, clamp, element } from "./dom";
 import { develop, download } from "./files";
+import { findHaze } from "./haze";
 import type { FileKind } from "./files";
 import { listRejected } from "./live";
 import { Model } from "./model";
@@ -12,6 +13,9 @@ import type { Result } from "./store";
 export class Done {
   private result: Result | undefined;
   private saving = false;
+  private search: AbortController | undefined;
+  /** Ends when the haze is measured. A file that starts earlier would look different from the editor. */
+  private haze: Promise<void> | undefined;
 
   constructor() {
     const cut = $<HTMLInputElement>("cut"), frame = $("against");
@@ -45,19 +49,9 @@ export class Done {
   /** Draws the picture with the automatic look, or with the edits when there are some. `before` is one
    *  photo, `gain` how many times lower the noise is. */
   async fill(r: Result, before: HTMLCanvasElement, gain: number | undefined) {
-    const remote = new Remote();
-    try {
-      await remote.call("openPreview", r.dir, r.preview);
-      const bytes = await remote.call("render", JSON.stringify(new Model(r.dir).look));
-      const [width, height] = new Uint32Array(bytes, 0, 2) as unknown as [number, number];
-      const view = $<HTMLCanvasElement>("stacked");
-      [view.width, view.height] = [width, height];
-      view.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(bytes, 12 + 24 * BINS), width), 0, 0);
-      $("done").style.setProperty("--shape", String(width / height));
-    } finally {
-      // The files need the memory.
-      remote.close();
-    }
+    this.search?.abort();
+    this.haze = undefined;
+    await this.draw(r);
     this.result = r;
     const one = $<HTMLCanvasElement>("one-photo"), { summary: s } = r;
     [one.width, one.height] = [before.width, before.height];
@@ -80,6 +74,29 @@ export class Done {
     $("saved").textContent = "";
     $<HTMLInputElement>("cut").value = "24";
     $("cut").dispatchEvent(new Event("input"));
+    this.haze = this.clear(r).catch(() => {});
+  }
+
+  private async draw(r: Result) {
+    const remote = new Remote();
+    try {
+      await remote.call("openPreview", r.dir, r.preview);
+      const bytes = await remote.call("render", JSON.stringify(new Model(r.dir).look));
+      const [width, height] = new Uint32Array(bytes, 0, 2) as unknown as [number, number];
+      const view = $<HTMLCanvasElement>("stacked");
+      [view.width, view.height] = [width, height];
+      view.getContext("2d")!.putImageData(new ImageData(new Uint8ClampedArray(bytes, 12 + 24 * BINS), width), 0, 0);
+      $("done").style.setProperty("--shape", String(width / height));
+    } finally {
+      // The files need the memory.
+      remote.close();
+    }
+  }
+
+  /** Removes the haze around the Milky Way. The page is ready before, and its picture changes later. */
+  private async clear(r: Result) {
+    const search = (this.search = new AbortController());
+    if ((await findHaze(r, search.signal)) && !search.signal.aborted) await this.draw(r);
   }
 
   /** One line for each photo. The ones that are not in the stack are orange. */
@@ -95,6 +112,7 @@ export class Done {
     const say = (text: string) => ($("saved").textContent = text);
     say(`Preparing the ${name} in full size`);
     try {
+      if (kind === "tiff") await this.haze;
       download(await develop(r, kind, new Model(r.dir).look));
       say(`The ${name} is in your downloads.`);
     } catch (e) {

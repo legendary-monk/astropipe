@@ -8,6 +8,7 @@ pub mod deblur;
 pub mod decode;
 pub mod defects;
 pub mod edit;
+pub mod even;
 pub mod export;
 pub mod flat;
 pub mod frame;

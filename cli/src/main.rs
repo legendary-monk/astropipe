@@ -52,6 +52,7 @@ Stacking:
 Editing:
   --stretch V        0 to 1, default 0.5
   --background V     0 to 1, default 1
+  --haze V           with --map: removes haze around the Milky Way, 0 to 1, default 1
   --colour V         0 to 1, default 0.5
   --noise V          0 to 1, default 0.5
   --stars V          0 to 1, default 0.5
@@ -194,6 +195,7 @@ fn start() -> Result<(), String> {
             }
             "--stretch" => &mut look.stretch,
             "--background" => &mut look.background,
+            "--haze" => &mut look.haze,
             "--colour" => &mut look.colour,
             "--noise" => &mut look.noise,
             "--stars" => &mut look.stars,
@@ -290,6 +292,7 @@ fn start() -> Result<(), String> {
             if track.clock == Clock::Order { ". The photos have no exact times, so their order counts" } else { "" };
         eprintln!("  the comet moves {:.0} pixels against the stars, {way}{clock}", track.length);
     }
+    let mut place = None;
     if map {
         // A stack without a map is still a good stack.
         match sky(&session, &read(&files[session.plan.reference])?) {
@@ -299,6 +302,7 @@ fn start() -> Result<(), String> {
                 let text = serde_json::json!({ "solution": found, "chart": chart }).to_string();
                 std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
                 describe(&found, &chart);
+                place = Some(found);
             }
             Err(e) => eprintln!("No star map. {e}"),
         }
@@ -320,7 +324,10 @@ fn start() -> Result<(), String> {
             std::fs::write(&path, linear).map_err(|e| format!("{}: {e}", path.display()))
         },
         || {
-            let edit = Edit::new(session.linear);
+            let mut edit = Edit::new(session.linear);
+            if place.as_ref().is_some_and(|map| edit.locate(map).is_some()) {
+                eprintln!("Milky Way haze: removed, --haze 0 keeps it");
+            }
             if let Some(why) = edit.star_shape().err().filter(|_| look.deblur > 0.0) {
                 eprintln!("No deblurring: {why}");
             }

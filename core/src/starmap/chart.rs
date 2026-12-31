@@ -85,6 +85,14 @@ struct Data {
     objects: Vec<Listed>,
 }
 
+/// Direction and long diameter, in minutes of arc, of every nebula and galaxy.
+pub(super) fn glowing() -> impl Iterator<Item = (V3, f64)> {
+    let data = serde_json::from_str::<Data>(include_str!("data/chart.json")).ok();
+    let kinds = ["nebula", "galaxy", "remnant"];
+    let all = data.into_iter().flat_map(|d| d.objects).filter(move |o| kinds.contains(&o.2.as_str()));
+    all.map(|(_, _, _, ra, dec, long, ..)| (direction(ra, dec), long))
+}
+
 /// Room next to the edge in which a name would be cut.
 const EDGE: f64 = 0.03;
 

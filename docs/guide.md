@@ -48,6 +48,7 @@ A steep stretch makes colours pale. The switch "Keep the colours" holds them, an
 | Tool | Why a general photo editor does not have it |
 |---|---|
 | Light pollution removal | Fits the sky glow and ignores nebulae |
+| Milky Way haze | In a wide picture, the star map tells the app where the Milky Way is. Everywhere else the sky is made even, so grey and coloured patches go away. It works by itself a moment after the picture opens. Zero brings the haze back |
 | Dark corner repair | Learns the lens loss from the sky, without flat frames. It is on by itself only for a photo from a lens of 60 mm or shorter |
 | Colour | Balanced on the stars, not on grey objects. In a wide picture the app finds the place on the sky and compares about 200 stars with their known colours. In a small field, or when the place stays unknown, the average star counts as white |
 | Faint detail | Curve that lifts nebulae and keeps star colours |

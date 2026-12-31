@@ -345,8 +345,9 @@ export function basePanel(s: Studio): Panel {
       if (done) model.commit(t.label);
       s.update();
     });
-    own.input.disabled = !fits(t.key);
     sync.push(() => {
+      // The haze of the Milky Way is measured after the picture opens.
+      own.input.disabled = !fits(t.key);
       own.show(model.look[t.key] - (t.middle ? 0.5 : 0));
       own.box.hidden = (!fits(t.key) && !why(t.key)) || (model.look.linear && NEED_CURVE.includes(t.key));
     });

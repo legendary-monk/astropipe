@@ -576,6 +576,19 @@ async function orion(file) {
   await page.keyboard.press("0");
   await detail.waitFor({ state: "hidden" });
 
+  // The haze around the Milky Way is gone without a touch, and its slider brings it back.
+  const haze = page.locator("#haze");
+  await page.waitForFunction(() => document.querySelector("#haze")?.checkVisibility() && !document.querySelector("#haze").disabled, null, { timeout: 30_000 });
+  assert.equal(await haze.inputValue(), "1");
+  const drawn = () => page.evaluate(() => document.querySelector("#view").toDataURL());
+  const even = await drawn();
+  await haze.fill("0");
+  await e.idle();
+  assert.notEqual(await drawn(), even);
+  await haze.fill("1");
+  await e.idle();
+  assert.equal(await drawn(), even);
+
   await page.locator("#map").click();
   await page.locator("#map-on").click();
   await page.locator("#starmap").waitFor({ timeout: 30_000 });
@@ -592,7 +605,15 @@ async function orion(file) {
 async function mapFaults(file) {
   const page = await window({ viewport: { width: 1440, height: 900 } });
   const e = editor(page), over = (worker) => new Promise((done) => worker.on("close", done));
+  // The removal of haze has already searched the place in the sky. Without its answer, the map searches again.
   const search = async () => {
+    await page.waitForFunction(async () => {
+      const root = await navigator.storage.getDirectory(), { result } = JSON.parse(await (await (await (await root.getDirectoryHandle("state")).getFileHandle("state.json")).getFile()).text());
+      const folder = await root.getDirectoryHandle(result.dir);
+      if (!(await folder.getFileHandle("haze.json").catch(() => undefined))) return false;
+      await folder.removeEntry("sky.json").catch(() => {});
+      return true;
+    });
     await page.locator("#map").click();
     const [worker] = await Promise.all([page.waitForEvent("worker"), page.locator("#map-on").click()]);
     return over(worker);

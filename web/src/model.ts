@@ -45,7 +45,8 @@ export class Model {
   constructor(private id: string, readonly auto: Look = AUTO) {
     const old = localStorage.getItem(`look ${id}`);
     this.untouched = !old;
-    this.look = { ...auto, ...modern(JSON.parse(old ?? "{}") as Partial<Look>) };
+    // Edits of older versions were made without the haze removal, so they keep their picture.
+    this.look = { ...auto, ...(old ? { haze: 0 } : {}), ...modern(JSON.parse(old ?? "{}") as Partial<Look>) };
     this.snapshots = JSON.parse(localStorage.getItem(`snapshots ${id}`) ?? "[]") as { name: string; look: Look }[];
     this.steps = [{ look: this.look, label: "Open" }];
     this.selected = this.look.layers.length - 1;

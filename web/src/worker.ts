@@ -142,6 +142,9 @@ async function join(dir: string, job: string, area: string, parts: Part[]): Prom
 /** A piece of a finished stack and its start in the full plane. */
 export type Part = { piece: number; start: number };
 /** A small text file, or nothing when it does not exist. */
+/** Content of `haze.json` for a picture without a haze that can be measured. */
+const NONE = "null";
+
 async function text(dir: string, name: string): Promise<string | undefined> {
   try {
     const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir);
@@ -373,8 +376,39 @@ const api = {
       land: room.has_land(), trails: room.has_trails(), lamps: room.has_lamps(),
       shape: JSON.parse(room.star_shape()) as StarShape,
     };
+    const haze = await text(dir, "haze.json");
+    if (haze && haze !== NONE) room.set_haze(haze);
     easel = room.preview();
-    return facts;
+    return { ...facts, haze: !!haze && haze !== NONE };
+  },
+  /** Measures the haze around the Milky Way and saves the answer next to the picture. `header` belongs to the
+   *  full picture, `preview` to the small copy. Needs a fresh worker, because it reads the full picture. */
+  async findHaze(dir: string, header: string, preview: string, measured?: string): Promise<boolean> {
+    const old = await text(dir, "haze.json");
+    if (old) return old !== NONE;
+    const finish = async (found: string) => {
+      await save(dir, "haze.json", 1, () => new TextEncoder().encode(found));
+      return found !== NONE;
+    };
+    const { lens, focal } = JSON.parse((await text(dir, "hints.json")) ?? "{}") as { lens?: number | null; focal?: number | null };
+    const { plan } = JSON.parse((await text(dir, "plan.json")) ?? "{}") as { plan?: { width: number; camera: { f: number } } };
+    // A long lens shows too little sky, and the search would only cost time.
+    if ((lens ?? 0) > 60 || (focal ?? 0) > 1.6 || (plan && plan.camera.f > 1.9 * plan.width)) return finish(NONE);
+    const room = Darkroom.from_header(preview);
+    if (room.has_land() || room.has_trails()) return finish(NONE);
+    let solution: SkySolution;
+    try {
+      solution = await api.findSky(dir, header, measured);
+    } catch {
+      return finish(NONE);
+    }
+    await restore(dir, "preview.bin", room.count(), (i) => view(room.plane(i)));
+    return finish(room.preview().locate(JSON.stringify(solution)) ?? NONE);
+  },
+  /** Shows the answer of `findHaze` in the open preview. */
+  async useHaze(dir: string) {
+    const haze = await text(dir, "haze.json");
+    if (haze && haze !== NONE) easel!.set_haze(haze);
   },
   render: (look: string, layer?: number): ArrayBuffer => easel!.render(look, layer).buffer as ArrayBuffer,
   stages: (look: string): ArrayBuffer => easel!.stages(look).buffer as ArrayBuffer,
@@ -406,8 +440,10 @@ const api = {
   async develop(dir: string, header: string, kind: "jpeg" | "tiff" | "fits" | "tiff32", look: string): Promise<ArrayBuffer> {
     const master = Master.from_header(header);
     await restore(dir, "master.bin", master.count(), (i) => view(master.plane(i)));
-    const bytes = kind === "fits" || kind === "tiff32" ? master[kind]() : master.edit()[kind](look);
-    return bytes.buffer as ArrayBuffer;
+    if (kind === "fits" || kind === "tiff32") return master[kind]().buffer as ArrayBuffer;
+    const room = master.edit(), haze = await text(dir, "haze.json");
+    if (haze && haze !== NONE) room.set_haze(haze);
+    return room[kind](look).buffer as ArrayBuffer;
   },
 
   // ------------------------------------------------------------------- star map
