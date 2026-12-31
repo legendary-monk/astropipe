@@ -681,6 +681,60 @@ function plainTiff(width, height, value) {
   return out;
 }
 
+/** The removal of haze after a search without a network, and with a snapshot of an older version. */
+async function hazeFaults(sky, other) {
+  const page = await window({ viewport: { width: 1440, height: 900 }, serviceWorkers: "block" });
+  const e = editor(page);
+  const again = async () => {
+    await page.goto(address);
+    await page.getByText("Continue with last picture").click();
+    await e.idle();
+  };
+  /** Name of the folder and content of the saved answer. */
+  const answer = () => page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory(), read = async (dir, name) => (await (await dir.getFileHandle(name)).getFile()).text();
+    const { result } = JSON.parse(await read(await root.getDirectoryHandle("state"), "state.json"));
+    return [result.dir, await read(await root.getDirectoryHandle(result.dir), "haze.json").catch(() => undefined)];
+  });
+  const until = async (done) => {
+    for (let i = 0; !(await done()); i++) {
+      assert(i < 300, "the search for haze ends");
+      await page.waitForTimeout(100);
+    }
+  };
+
+  // This picture needs the faint stars. Without them the search stays open, and the next visit repeats it.
+  let missed = 0;
+  await page.route("**/stars-deep*", (route) => (missed++, route.abort()));
+  await open(page, other);
+  await until(() => missed);
+  await until(() => page.workers().length === 1);
+  assert.equal((await answer())[1], undefined);
+  await page.unroute("**/stars-deep*");
+  await again();
+  await until(async () => (await answer())[1] === "null");
+
+  // A snapshot of an older version keeps its picture, which has the haze.
+  await open(page, sky);
+  await page.getByRole("button", { name: "Automatic The app" }).click();
+  await e.show("base");
+  await until(() => page.locator("#haze").isEnabled());
+  const [dir] = await answer();
+  // The page saves the look when it ends.
+  await again();
+  await page.evaluate((dir) => {
+    const look = JSON.parse(localStorage.getItem(`look ${dir}`));
+    delete look.haze;
+    localStorage.setItem(`snapshots ${dir}`, JSON.stringify([{ name: "Old state", look }]));
+  }, dir);
+  await again();
+  await e.show("base");
+  assert.equal(await page.locator("#haze").inputValue(), "1");
+  await e.tap("Old state");
+  assert.equal(await page.locator("#haze").inputValue(), "0");
+  await page.context().close();
+}
+
 /** 16-bit photos can hold the light itself. The app asks once, and the answer reaches the measurement. */
 async function linearPhotos() {
   let seed = 7;
@@ -1297,6 +1351,7 @@ try {
 
   await linearPhotos();
   if (process.env.ORION) await mapFaults(process.env.ORION);
+  if (process.env.ORION) await hazeFaults(process.env.ORION, reference);
   if (process.env.LANDSCAPE && process.env.DARKS) await badFiles(process.env.LANDSCAPE, readdirSync(process.env.DARKS).map((n) => join(process.env.DARKS, n)));
   if (process.env.LANDSCAPE) await landscape(process.env.LANDSCAPE, process.env.DARKS);
   if (process.env.ORION) await orion(process.env.ORION);
