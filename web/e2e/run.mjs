@@ -605,6 +605,7 @@ async function orion(file) {
 async function mapFaults(file) {
   const page = await window({ viewport: { width: 1440, height: 900 } });
   const e = editor(page), over = (worker) => new Promise((done) => worker.on("close", done));
+  // Starts the search and returns while it runs. `done` waits for the end of its worker.
   // The removal of haze has already searched the place in the sky. Without its answer, the map searches again.
   // The state can still name the picture before this one, so its folder has to be a new one.
   let last = "";
@@ -619,29 +620,32 @@ async function mapFaults(file) {
     }, last);
     last = await folder.jsonValue();
     await page.locator("#map").click();
-    const [worker] = await Promise.all([page.waitForEvent("worker"), page.locator("#map-on").click()]);
-    return over(worker);
+    // The message can be gone after some tenths of a second, so the tap itself reads it.
+    const [end, message] = await Promise.all([
+      page.waitForEvent("worker").then((worker) => ({ done: over(worker) })),
+      page.locator("#map-on").evaluate((button) => (button.click(), document.querySelector("#say").textContent)),
+    ]);
+    assert.equal(message, "Finding the place in the sky");
+    return end;
   };
   await open(page, file);
   await page.getByRole("button", { name: "Automatic The app" }).click();
   await e.idle();
   // Off again before the search ends.
-  const first = search();
-  await visible(page, "Finding the place in the sky");
+  const first = await search();
   await page.locator("#map-on").click();
-  await first;
+  await first.done;
   await e.idle();
   assert(!(await page.locator("#starmap").isVisible()), "the switch is off");
   // The user leaves the picture during the search.
   await open(page, file);
-  const second = search();
-  await visible(page, "Finding the place in the sky");
+  const second = await search();
   await page.keyboard.press("Escape");
   await open(page, file);
-  await second;
+  await second.done;
   assert(!(await page.locator("#starmap").isVisible()), "a new picture starts without a map");
 
-  await search();
+  await (await search()).done;
   await page.keyboard.press("Escape");
   await page.locator("#starmap").waitFor();
   await e.tap("Crop");
