@@ -495,6 +495,10 @@ const DOUBT: f32 = 2.8;
 /// The method needs positive values. Its zero lies this many times the noise below the sky.
 const BELOW: f32 = 6.0;
 
+/// Distance from a burnt pixel where the change starts, and where it is complete, in pixels of the full picture.
+/// Tiles know at least this much of their surroundings.
+const HALO: [f32; 2] = [8.0, 16.0];
+
 /// Left and top edge, width and the change of each pixel.
 type Patch = (usize, usize, usize, Planes);
 
@@ -527,6 +531,8 @@ struct Work<'a, B> {
     w: usize,
     h: usize,
     place: [usize; 4],
+    /// [`HALO`] in pixels of this copy.
+    halo: [f32; 2],
     kernels: Kernels,
     /// Sky level in blocks of [`CELL`] pixels.
     level: Planes,
@@ -564,7 +570,8 @@ impl Shape {
             level[c] = open_levels(&rgb[c], &burnt, w, h);
         }
         let kernels = Kernels::new(self, scale);
-        let mut work = Work { rgb, sigma, burnt, w, h, place, kernels, level, cols, calm: [1.0; 3] };
+        let halo = HALO.map(|v| v / scale as f32);
+        let mut work = Work { rgb, sigma, burnt, w, h, place, halo, kernels, level, cols, calm: [1.0; 3] };
         let (across, down) = (w.div_ceil(TILE), h.div_ceil(TILE));
         // The quietest tiles show the noise of a step. This covers any relation between the pixels.
         let sample = (across * down / 200).max(1);
@@ -726,7 +733,12 @@ impl<B: Fn(usize) -> bool + Sync> Work<'_, B> {
         active.fill(0.0);
         changing.iter().for_each(|&at| active[at..][..LANE].fill(1.0));
         let around = lanes(&highest(&active, side, side, r), side, edges.0);
-        let floor = [0, 1, 2].map(|c| darkest(&t.light[c], side, r.max(2)));
+        // Seen from the sky, because the zero of each pixel depends on its own noise.
+        let floor = [0, 1, 2].map(|c| {
+            let above: Vec<f32> = t.light[c].iter().zip(&t.noise[c]).map(|(v, s)| v - BELOW * s).collect();
+            let low = darkest(&above, side, r.max(2));
+            low.iter().zip(&t.noise[c]).map(|(v, s)| (v + BELOW * s).max(1e-9)).collect::<Vec<_>>()
+        });
         let mut now = t.light.each_ref().map(|p| p.iter().map(|v| v.max(1e-9)).collect::<Vec<_>>());
         let mut model = now.clone();
         let mut step: Planes = [0; 3].map(|_| vec![0f32; side * side]);
@@ -773,6 +785,16 @@ impl<B: Fn(usize) -> bool + Sync> Work<'_, B> {
         let (tw, th) = ((self.w - tx * TILE).min(TILE), (self.h - ty * TILE).min(TILE));
         let mut out: Planes = [0; 3].map(|_| vec![0f32; tw * th]);
         const NEAR: usize = 3;
+        // A burnt star is flat and its halo is wide, so it does not have the measured shape. The model would cut dark
+        // places out of the halo.
+        let place = |i: usize| {
+            let from = |p: usize, t: usize, n: usize| (t * TILE + p).saturating_sub(m).min(n - 1);
+            from(i / side, ty, self.h) * self.w + from(i % side, tx, self.w)
+        };
+        let burnt: Vec<bool> = (0..side * side).map(|i| t.valid[i] == 0.0 && (self.burnt)(place(i))).collect();
+        let [near, full] = self.halo;
+        let far = distance(&burnt, side, full.ceil() as usize);
+        let away = |i: usize| ((far[i] - near) / (full - near)).clamp(0.0, 1.0);
         for y in 0..th {
             for x in 0..tw {
                 let i = (y + m) * side + x + m;
@@ -782,12 +804,40 @@ impl<B: Fn(usize) -> bool + Sync> Work<'_, B> {
                 let near =
                     (y + m - NEAR..=y + m + NEAR).flat_map(|j| &t.valid[j * side + x + m - NEAR..][..2 * NEAR + 1]);
                 let share = near.sum::<f32>() / (2 * NEAR + 1).pow(2) as f32;
-                let k = ((share - 0.6) / 0.4).clamp(0.0, 1.0);
+                let k = ((share - 0.6) / 0.4).clamp(0.0, 1.0) * away(i);
                 (0..3).for_each(|c| out[c][y * tw + x] = k * (now[c][i] - t.light[c][i]));
             }
         }
         Some((tx * TILE, ty * TILE, tw, out))
     }
+}
+
+/// Distance of each pixel to the next place, in pixels. Places further away than `most` count as `most`.
+fn distance(places: &[bool], side: usize, most: usize) -> Vec<f32> {
+    if !places.contains(&true) {
+        return vec![most as f32; side * side];
+    }
+    // First along each row, from both sides. A landscape fills whole tiles, so the time must not grow with its size.
+    let mut row = vec![most; side * side];
+    for (row, places) in row.chunks_mut(side).zip(places.chunks(side)) {
+        let mut pass = |ids: &mut dyn Iterator<Item = usize>| {
+            let mut d = most;
+            for x in ids {
+                d = if places[x] { 0 } else { (d + 1).min(most) };
+                row[x] = row[x].min(d);
+            }
+        };
+        pass(&mut (0..side));
+        pass(&mut (0..side).rev());
+    }
+    let mut out = vec![0f32; side * side];
+    for (i, v) in out.iter_mut().enumerate() {
+        let (x, y) = (i % side, i / side);
+        let rows = y.saturating_sub(most)..(y + most + 1).min(side);
+        let next = rows.map(|j| row[j * side + x].pow(2) + j.abs_diff(y).pow(2)).min().unwrap_or(0);
+        *v = (next as f32).sqrt().min(most as f32);
+    }
+    out
 }
 
 /// A blur over about five pixels in each direction.
@@ -815,5 +865,5 @@ fn darkest(plane: &[f32], side: usize, r: usize) -> Vec<f32> {
         }
     }
     let low = lowest(&soft, side, side, r);
-    low.iter().zip(plane).map(|(l, v)| l.min(*v).max(1e-9)).collect()
+    low.iter().zip(plane).map(|(l, v)| l.min(*v)).collect()
 }
