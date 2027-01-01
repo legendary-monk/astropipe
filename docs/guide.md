@@ -104,7 +104,7 @@ More tools after the first stack:
 | Follow a comet | You mark the comet in two photos. The comet and the stars are both sharp |
 | Aligned photos | Saves each photo with the same position and brightness, for a time-lapse |
 | Star map | Finds the place of the picture in the sky without a network, and draws constellations, names, nebulae and a grid |
-| Deblur | Makes stars smaller and rounder, from their measured shape. No neural network |
+| Deblur | Makes stars smaller and rounder, from their measured shape. Burnt stars keep their size. No neural network |
 | Star glow | Decoration: a soft halo around bright stars |
 
 Stacking needs up to 2 GB of free storage for 12 MP photos.

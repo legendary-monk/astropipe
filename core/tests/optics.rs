@@ -410,6 +410,37 @@ fn detail_view_equals_the_file() {
     }
 }
 
+/// The typical star is a short line here, but two bright stars are round and one of them is burnt. The method then
+/// takes too much light from two sides of them. No place may become darker than the sky.
+#[test]
+fn deblurring_cuts_no_holes_beside_bright_stars() {
+    let mut sky = Sky::new(3.0, 0.45, 4);
+    let spots = [(300.0, 350.0, 6.0), (600.0, 350.0, 90.0)];
+    sky.stars.retain(|s| spots.iter().all(|p| (s.x - p.0).hypot(s.y - p.1) > 60.0));
+    let mut l = sky.stack();
+    let round = moffat(3.6, [0.0; 2]);
+    for (x, y, flux) in spots {
+        for i in 0..W * H {
+            let light = (flux * round((i % W) as f64 - x, (i / W) as f64 - y)) as f32;
+            for c in 0..3 {
+                l.rgb[c][i] = (l.rgb[c][i] + light).min(1.0);
+                l.variance[c][i] += light * 2e-5;
+            }
+        }
+    }
+    let darkest = |deblur: f32| {
+        let (rgb, level) = light(&sky, &l, deblur);
+        spots.map(|(x, y, _)| {
+            let ids = (0..W * H).filter(|i| (4.0..16.0).contains(&((i % W) as f64 - x).hypot((i / W) as f64 - y)));
+            let mean = |i: usize| (0..9).map(|k| rgb[1][i + k / 3 * W + k % 3 - W - 1]).sum::<f32>() / 9.0 - level;
+            ids.map(mean).fold(f32::MAX, f32::min) / NOISE as f32
+        })
+    };
+    let (before, after) = (darkest(0.0), darkest(1.0));
+    println!("darkest place in units of the noise {before:?}, deblurred {after:?}");
+    assert!(before.iter().zip(after).all(|(b, a)| a > b - 1.0));
+}
+
 /// The noise reduction would take stronger grain for faint stars and leave specks around each bright star.
 #[test]
 fn deblurring_leaves_no_specks_around_bright_stars() {
