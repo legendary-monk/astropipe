@@ -683,6 +683,11 @@ impl Easel {
         self.0.locate(&parse::<Solution>(solution)?).map(json).transpose()
     }
 
+    /// Tells if [`Self::locate`] finds nothing because the picture shows too little dark sky.
+    pub fn no_room(&self, solution: &str) -> Outcome<bool> {
+        Ok(self.0.no_room(&parse::<Solution>(solution)?))
+    }
+
     /// Takes the answer of [`Self::locate`] for the same picture.
     pub fn set_haze(&mut self, haze: &str) -> Outcome<()> {
         self.0.set_haze(parse(haze)?);

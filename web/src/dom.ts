@@ -82,12 +82,13 @@ export function slider(id: string, r: Range, entered: (value: number, done: bool
   };
   input.onchange = () => entered(input.valueAsNumber, true);
   const box = row("f", element("label", { htmlFor: id, textContent: r.label }), value, input);
+  const help = element("small", { id: `${id}-help`, textContent: r.help ?? "" });
   if (r.help) {
-    box.append(element("small", { id: `${id}-help`, textContent: r.help }));
+    box.append(help);
     input.setAttribute("aria-describedby", `${id}-help`);
   }
   return {
-    box, input,
+    box, input, help,
     show(v: number) {
       input.valueAsNumber = v;
       mark();

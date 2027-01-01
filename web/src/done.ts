@@ -96,7 +96,7 @@ export class Done {
   /** Removes the haze around the Milky Way. The page is ready before, and its picture changes later. */
   private async clear(r: Result) {
     const search = (this.search = new AbortController());
-    if ((await findHaze(r, search.signal)) && !search.signal.aborted) await this.draw(r);
+    if ((await findHaze(r, search.signal)) === "found" && !search.signal.aborted) await this.draw(r);
   }
 
   /** One line for each photo. The ones that are not in the stack are orange. */

@@ -324,9 +324,19 @@ impl Edit {
     /// Measures the uneven light around the Milky Way. `map` tells where the full picture points on the sky.
     /// Returns nothing when the picture has a landscape or lines instead of stars, or shows too little dark sky.
     pub fn locate(&mut self, map: &Solution) -> Option<&Haze> {
-        let plain = self.land.is_empty() && self.light.is_none() && !self.trails;
-        self.haze = plain.then(|| Haze::find(&self.planes, [self.width, self.height], self.scale, map)).flatten();
+        self.haze =
+            self.plain().then(|| Haze::find(&self.planes, [self.width, self.height], self.scale, map)).flatten();
         self.haze.as_ref()
+    }
+
+    /// Tells if [`Self::locate`] finds nothing because the picture shows too little dark sky.
+    pub fn no_room(&self, map: &Solution) -> bool {
+        self.plain() && Haze::no_room([self.width, self.height], map)
+    }
+
+    /// True without a landscape and without star trails.
+    fn plain(&self) -> bool {
+        self.land.is_empty() && self.light.is_none() && !self.trails
     }
 
     /// Takes the answer of [`Self::locate`] for the same picture in another size.
@@ -1744,6 +1754,11 @@ impl Preview {
     pub fn locate(&mut self, map: &Solution) -> Option<&Haze> {
         (self.base, self.below, self.ready) = (None, None, None);
         self.edit.locate(map)
+    }
+
+    /// See [`Edit::no_room`].
+    pub fn no_room(&self, map: &Solution) -> bool {
+        self.edit.no_room(map)
     }
 
     /// See [`Edit::set_haze`].

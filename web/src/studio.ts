@@ -148,13 +148,22 @@ export class Studio {
     if (!haze) this.clearing = this.clear().catch(() => {});
   }
 
+  /** The Milky Way fills so much of the picture that its haze cannot be measured. */
+  crowded = false;
+
   /** Ends with the search for haze. The star map waits for it, because both save the place in the sky. */
   private clearing: Promise<void> | undefined;
 
   /** Finds the haze around the Milky Way. The picture is ready before, and changes when the answer is there. */
   private async clear() {
     const found = await findHaze(this.file, this.end.signal);
-    if (!found || this.end.signal.aborted) return;
+    if (this.end.signal.aborted) return;
+    if (found === "crowded") {
+      this.crowded = true;
+      this.update();
+      if (this.model.untouched && !this.map.searching) say("Haze stays: too little dark sky beside the Milky Way");
+    }
+    if (found !== "found") return;
     await this.remote.call("useHaze", this.file.dir);
     if (this.end.signal.aborted) return;
     this.has.haze = true;
