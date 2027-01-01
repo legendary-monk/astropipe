@@ -171,11 +171,11 @@ Limits:
 A smooth surface cannot tell a ring of the lens from the Milky Way, so the light pollution removal of the editor is stiff, and patches stay. The star map knows where the Milky Way is. With it, the editor measures the haze more closely (`core/src/even.rs`):
 
 1. Measure the level of the sky between the stars in 64 x 48 cells.
-2. Fit three things at the same time: rings around the middle of the lens, a smooth surface, and the typical light of the Milky Way. The Milky Way has the same strength in all colours. Coloured light with its shape is haze.
-3. Follow what is left closely where the sky is dark. Inside the Milky Way, correct only the colour, because clouds of stars and dark lanes are real.
+2. Fit three things at the same time: rings around the middle of the lens, a smooth surface, and the typical light of the Milky Way. The Milky Way is white to yellow. Any other colour with its shape is haze.
+3. Follow what is left closely where the sky is dark. Inside the Milky Way, correct only colours that it does not have, because clouds of stars and dark lanes are real.
 4. Subtract all but the light of the Milky Way.
 
-The rule only subtracts smooth light. It draws no Milky Way: only light that the photos recorded stays. It runs for fields of 30 degrees and more without a landscape, when at least 30 % of the picture is outside of the Milky Way.
+The rule only subtracts smooth light. It draws no Milky Way: only light that the photos recorded stays. It runs for fields of 30 degrees and more without a landscape, when at least 30 % of the picture is outside of the Milky Way. With less dark sky, the editor says so.
 
 Eight phone sessions, 25 photos each, with values three times coarser than in the files of the phone. Uneven sky more than 20 degrees from the Milky Way, in steps of the finished JPEG (0 to 255):
 
@@ -194,6 +194,7 @@ These photos show no bright Milky Way. So one was added to four of the stacks, w
 
 Limits:
 
+- Yellow town light exactly over the Milky Way keeps a part of its colour: 32 to 45 % in tests with real photos and an added Milky Way. Without this, the Milky Way itself becomes grey.
 - Haze that lies over the Milky Way and has its shape cannot be told apart from it. In a synthetic scene without a Milky Way, 17 % of the haze strength stayed in its place.
 - Weak wide light outside of the Milky Way goes away too, such as the zodiacal light or large faint nebulae. The Magellanic Clouds, Andromeda and the nebulae of the star map are protected when they are larger than one degree.
 - No real session with a bright Milky Way was tested in full quality, only a screenshot of one.

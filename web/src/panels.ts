@@ -336,9 +336,9 @@ export function basePanel(s: Studio): Panel {
     row("looks", ...([["stars", "Stars", "Size and brightness"], ["nebula", "Nebula", "Contrast and faint detail"], ["core", "Bright cores", "Hold back the light"], ["colour", "Colour", "Strength and warmth"]] as const).map(([kind, name, help]) => card(name, help, () => s.addLayer(kind)))));
   const sync: (() => void)[] = [];
   const fits = (key: string) => s.has[key as keyof typeof s.has] ?? true;
-  // Deblur says what it measured, or why it cannot work.
+  // Deblur says what it measured, or why it cannot work. Haze removal says why it cannot work.
   const { starShape: shape } = s;
-  const why = (key: string) => (key !== "deblur" ? undefined : typeof shape === "string" ? shape : `Makes stars smaller and rounder, from ${shape.centre.toFixed(1)} to ${shape.goal.toFixed(1)} pixels at 100. Uses their measured shape and invents nothing. Zoom in to see it.`);
+  const why = (key: string) => (key === "haze" && s.crowded ? "The Milky Way fills most of this picture. There is too little dark sky beside it to measure the haze." : key !== "deblur" ? undefined : typeof shape === "string" ? shape : `Makes stars smaller and rounder, from ${shape.centre.toFixed(1)} to ${shape.goal.toFixed(1)} pixels at 100. Uses their measured shape and invents nothing. Zoom in to see it.`);
   const groups = GROUPS.filter((g) => g.tools.some((t) => fits(t.key))).map(({ label, tools }) => element("div", { className: "group" }, element("h3", { textContent: label }), ...tools.map((t) => {
     const own = slider(t.key, { label: t.label, help: why(t.key) ?? t.help, step: 0.02, ...(t.middle ? { from: -0.5, to: 0.5 } : { to: t.to ?? 1 }) }, (v, done) => {
       model.try({ [t.key]: v + (t.middle ? 0.5 : 0) });
@@ -348,6 +348,7 @@ export function basePanel(s: Studio): Panel {
     sync.push(() => {
       // The haze of the Milky Way is measured after the picture opens.
       own.input.disabled = !fits(t.key);
+      own.help.textContent = why(t.key) ?? t.help ?? "";
       own.show(model.look[t.key] - (t.middle ? 0.5 : 0));
       own.box.hidden = (!fits(t.key) && !why(t.key)) || (model.look.linear && NEED_CURVE.includes(t.key));
     });

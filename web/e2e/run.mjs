@@ -606,14 +606,18 @@ async function mapFaults(file) {
   const page = await window({ viewport: { width: 1440, height: 900 } });
   const e = editor(page), over = (worker) => new Promise((done) => worker.on("close", done));
   // The removal of haze has already searched the place in the sky. Without its answer, the map searches again.
+  // The state can still name the picture before this one, so its folder has to be a new one.
+  let last = "";
   const search = async () => {
-    await page.waitForFunction(async () => {
+    const folder = await page.waitForFunction(async (last) => {
       const root = await navigator.storage.getDirectory(), { result } = JSON.parse(await (await (await (await root.getDirectoryHandle("state")).getFileHandle("state.json")).getFile()).text());
+      if (result.dir === last) return false;
       const folder = await root.getDirectoryHandle(result.dir);
       if (!(await folder.getFileHandle("haze.json").catch(() => undefined))) return false;
       await folder.removeEntry("sky.json").catch(() => {});
-      return true;
-    });
+      return result.dir;
+    }, last);
+    last = await folder.jsonValue();
     await page.locator("#map").click();
     const [worker] = await Promise.all([page.waitForEvent("worker"), page.locator("#map-on").click()]);
     return over(worker);
@@ -732,6 +736,18 @@ async function hazeFaults(sky, other) {
   assert.equal(await page.locator("#haze").inputValue(), "1");
   await e.tap("Old state");
   assert.equal(await page.locator("#haze").inputValue(), "0");
+
+  // With too little dark sky, the slider is off and says why.
+  await page.evaluate(async (dir) => {
+    const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(dir);
+    const file = await (await folder.getFileHandle("haze.json")).createWritable();
+    await file.write('"crowded"');
+    await file.close();
+  }, dir);
+  await again();
+  await e.show("base");
+  await visible(page, "There is too little dark sky beside it");
+  assert(await page.locator("#haze").isDisabled());
   await page.context().close();
 }
 

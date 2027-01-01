@@ -24,6 +24,9 @@ const RINGS: usize = 9;
 const TERMS: usize = RINGS + 9;
 /// Position of the light of the Milky Way.
 const MILKY: usize = TERMS - 1;
+/// Colours that the Milky Way can have, from white to the yellow light near its centre: difference between red, green
+/// or blue and their mean, as a part of the light.
+const WARM: [[f64; 2]; 3] = [[0.0, 0.17], [0.0, 0.06], [-0.23, 0.0]];
 /// Reach of the fine part, in cells. Nebulae that no list knows are smaller.
 const REACH: f32 = 3.5;
 
@@ -38,14 +41,12 @@ impl Haze {
     /// `planes` holds the light of a copy with `scale` pixels of the full picture for each pixel, and `map` the
     /// place of the full picture. Nothing when the picture shows too little dark sky.
     pub fn find(planes: &[Vec<f32>; 3], [w, h]: [usize; 2], scale: usize, map: &Solution) -> Option<Haze> {
-        if map.field[0].max(map.field[1]) < WIDE {
+        if !wide(map) {
             return None;
         }
-        let size = w.max(h).div_ceil(CELLS);
-        let (cols, rows) = (w.div_ceil(size), h.div_ceil(size));
-        // The field can end after the picture, the band ends with it. The difference is less than a cell.
-        let open: Vec<f32> = map.band(cols, rows).into_iter().map(|b| 1.0 - b).collect();
-        if open.iter().sum::<f32>() < LEAST * open.len() as f32 {
+        let [size, cols, rows] = grid([w, h]);
+        let open = open_sky(map, cols, rows);
+        if crowded(&open) {
             return None;
         }
         let zoom = scale as f64;
@@ -70,20 +71,54 @@ impl Haze {
             })
             .collect();
         let level = [0, 1, 2].map(|c| levels(&planes[c], w, h, size, cols));
-        // The Milky Way is white. A colour that has its shape comes from the haze.
-        let light = [0, 1, 2].map(|c| fit(&level[c], &open, &basis, None).1[MILKY]);
-        let light = (light.iter().sum::<f64>() / 3.0).max(0.0);
-        let mut sky = [0, 1, 2].map(|c| fit(&level[c], &open, &basis, Some(light)).0);
+        // The Milky Way is white to yellow. Any other colour that has its shape comes from the haze.
+        let found = [0, 1, 2].map(|c| fit(&level[c], &open, &basis, None).1[MILKY]);
+        let light = (found.iter().sum::<f64>() / 3.0).max(0.0);
+        let warm = true_tint(found.map(|v| v - light), light);
+        let mut sky = [0, 1, 2].map(|c| fit(&level[c], &open, &basis, Some(light + warm[c])).0);
         follow(&level, &open, &milky.iter().map(|m| m * light as f32).collect::<Vec<_>>(), &mut sky, cols);
         let dark = open.iter().sum::<f32>();
         let mean = [0, 1, 2].map(|c| sky[c].iter().zip(&open).map(|(s, o)| s * o).sum::<f32>() / dark);
         Some(Haze { fields: sky.map(|s| Field::new(size * scale, cols, s)), mean })
     }
 
+    /// True when [`Self::find`] stops only because the Milky Way or large nebulae fill too much of the picture.
+    pub fn no_room(size: [usize; 2], map: &Solution) -> bool {
+        let [_, cols, rows] = grid(size);
+        wide(map) && crowded(&open_sky(map, cols, rows))
+    }
+
     /// The light in a pixel of the full picture: always the mean, and `amount` of the uneven part.
     pub fn at(&self, c: usize, x: f32, y: f32, amount: f32) -> f32 {
         self.mean[c] + amount * (self.fields[c].read(x, y) - self.mean[c])
     }
+}
+
+fn wide(map: &Solution) -> bool {
+    map.field[0].max(map.field[1]) >= WIDE
+}
+
+/// Side of a cell in pixels, columns and rows.
+fn grid([w, h]: [usize; 2]) -> [usize; 3] {
+    let size = w.max(h).div_ceil(CELLS);
+    [size, w.div_ceil(size), h.div_ceil(size)]
+}
+
+/// How much of each cell is dark sky. The field can end after the picture, the band ends with it. The
+/// difference is less than a cell.
+fn open_sky(map: &Solution, cols: usize, rows: usize) -> Vec<f32> {
+    map.band(cols, rows).into_iter().map(|b| 1.0 - b).collect()
+}
+
+fn crowded(open: &[f32]) -> bool {
+    open.iter().sum::<f32>() < LEAST * open.len() as f32
+}
+
+/// The part of a tint that belongs to the Milky Way when its light is this strong. It never changes the brightness.
+fn true_tint(all: [f64; 3], light: f64) -> [f64; 3] {
+    let own = [0, 1, 2].map(|c| all[c].clamp(WARM[c][0] * light, WARM[c][1] * light));
+    let mean = own.iter().sum::<f64>() / 3.0;
+    own.map(|v| v - mean)
 }
 
 /// Level of the sky between the stars in each cell.
@@ -146,7 +181,7 @@ fn fit(level: &[f32], open: &[f32], basis: &[[f64; TERMS]], light: Option<f64>) 
 }
 
 /// Adds what [`fit`] leaves. Brightness counts only where the sky is dark, because the Milky Way has clouds
-/// and dark lanes. A wide patch of colour is haze everywhere.
+/// and dark lanes. A wide patch of colour is haze everywhere, but not the yellow light of the Milky Way.
 fn follow(level: &[Vec<f32>; 3], open: &[f32], milky: &[f32], sky: &mut [Vec<f32>; 3], cols: usize) {
     let n = open.len();
     let reach = (3.0 * REACH) as usize;
@@ -176,8 +211,14 @@ fn follow(level: &[Vec<f32>; 3], open: &[f32], milky: &[f32], sky: &mut [Vec<f32
         let cap = |v: &[f32]| 3.0 * 1.4826 * median(&mut v.iter().map(|v| v.abs()).collect::<Vec<_>>());
         let most = cap(&grey);
         let light = smooth(&grey.iter().map(|v| v.min(most)).collect::<Vec<_>>(), &|i| open[i]);
+        let warm: Vec<[f64; 3]> = (0..n)
+            .map(|i| {
+                let light = (1.0 - open[i]) * (milky[i] + grey[i]).max(0.0);
+                true_tint([0, 1, 2].map(|c| (rest[c][i] - grey[i]) as f64), light as f64)
+            })
+            .collect();
         for c in 0..3 {
-            let tint: Vec<f32> = rest[c].iter().zip(&grey).map(|(r, g)| r - g).collect();
+            let tint: Vec<f32> = (0..n).map(|i| rest[c][i] - grey[i] - warm[i][c] as f32).collect();
             let most = cap(&tint);
             let tint = smooth(&tint.iter().map(|v| v.min(most)).collect::<Vec<_>>(), &|_| 1.0);
             (0..n).for_each(|i| sky[c][i] += tint[i] + open[i] * light[i]);
